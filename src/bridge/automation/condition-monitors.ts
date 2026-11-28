@@ -5,6 +5,36 @@ import path from 'node:path';
 import { CODELARK_HOME } from '../../configuration/paths.js';
 
 const CONDITION_MONITORS_PATH = path.join(CODELARK_HOME, 'data', 'condition-monitors.json');
+const MAX_FINISHED_CONDITION_MONITORS = 200;
+
+let cachedTasksRevision: string | null = null;
+let cachedTasks: Record<string, ConditionMonitorTask> | null = null;
+
+function fileRevision(filePath: string): string | null {
+  try {
+    const stat = fs.statSync(filePath, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return null;
+  }
+}
+
+function pruneFinishedTasks(tasks: Record<string, ConditionMonitorTask>): Record<string, ConditionMonitorTask> {
+  const entries = Object.entries(tasks);
+  const finished = entries.filter(([, task]) => task.status !== 'running');
+  if (finished.length <= MAX_FINISHED_CONDITION_MONITORS) return tasks;
+  finished.sort((left, right) => {
+    const rightTime = Date.parse(right[1].updatedAt || right[1].createdAt) || 0;
+    const leftTime = Date.parse(left[1].updatedAt || left[1].createdAt) || 0;
+    return rightTime - leftTime;
+  });
+  const keep = new Set(finished.slice(0, MAX_FINISHED_CONDITION_MONITORS).map(([id]) => id));
+  const next: Record<string, ConditionMonitorTask> = {};
+  for (const [id, task] of entries) {
+    if (task.status === 'running' || keep.has(id)) next[id] = task;
+  }
+  return next;
+}
 
 export type ConditionMonitorStatus = 'running' | 'completed' | 'cancelled';
 
@@ -42,20 +72,38 @@ function nowIso(): string {
 }
 
 function readTaskMap(): Record<string, ConditionMonitorTask> {
+  const revision = fileRevision(CONDITION_MONITORS_PATH);
+  if (revision === null) {
+    cachedTasksRevision = null;
+    cachedTasks = null;
+    return {};
+  }
+  if (cachedTasks && cachedTasksRevision === revision) return { ...cachedTasks };
   try {
     const parsed = JSON.parse(fs.readFileSync(CONDITION_MONITORS_PATH, 'utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as Record<string, ConditionMonitorTask>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      cachedTasksRevision = null;
+      cachedTasks = null;
+      return {};
+    }
+    cachedTasks = parsed as Record<string, ConditionMonitorTask>;
+    cachedTasksRevision = revision;
+    return { ...cachedTasks };
   } catch {
+    cachedTasksRevision = null;
+    cachedTasks = null;
     return {};
   }
 }
 
 function writeTaskMap(tasks: Record<string, ConditionMonitorTask>): void {
+  const bounded = pruneFinishedTasks(tasks);
   fs.mkdirSync(path.dirname(CONDITION_MONITORS_PATH), { recursive: true });
   const temporary = `${CONDITION_MONITORS_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(temporary, JSON.stringify(tasks, null, 2), 'utf8');
+  fs.writeFileSync(temporary, JSON.stringify(bounded, null, 2), 'utf8');
   fs.renameSync(temporary, CONDITION_MONITORS_PATH);
+  cachedTasks = { ...bounded };
+  cachedTasksRevision = fileRevision(CONDITION_MONITORS_PATH);
 }
 
 export function listConditionMonitorTasks(options: {

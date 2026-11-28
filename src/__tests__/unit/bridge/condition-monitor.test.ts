@@ -11,6 +11,7 @@ import {
   cancelConditionMonitorTask,
   createConditionMonitorTask,
   getConditionMonitorTask,
+  listConditionMonitorTasks,
   _testOnly as taskTestOnly,
 } from '../../../bridge/automation/condition-monitors.js';
 import { runConditionMonitorTick } from '../../../bridge/automation/condition-monitor-runner.js';
@@ -223,5 +224,66 @@ describe('condition monitor lifecycle', () => {
     bridgeTestOnly.startPersistedConditionMonitors();
     await waitFor(() => getConditionMonitorTask(task.id)?.status === 'completed');
     assert.equal(fs.readFileSync(notificationFile, 'utf8'), 'sent');
+  });
+
+  it('prunes old finished monitors on write while keeping all running monitors and observing external edits', () => {
+    const seeded: Record<string, any> = {};
+    for (let i = 0; i < 230; i++) {
+      const id = `done-${String(i).padStart(3, '0')}`;
+      const ts = new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
+      seeded[id] = {
+        id,
+        ownerInternalChatId: 'owner-chat',
+        ownerBridgeSessionId: 'owner-session',
+        label: id,
+        scriptPath: '/tmp/done.py',
+        pythonExecutable: process.execPath,
+        intervalSeconds: 60,
+        timeoutSeconds: 10,
+        status: i % 2 === 0 ? 'completed' : 'cancelled',
+        createdAt: ts,
+        updatedAt: ts,
+        checkedCount: 1,
+      };
+    }
+    seeded['running-1'] = {
+      id: 'running-1',
+      ownerInternalChatId: 'owner-chat',
+      ownerBridgeSessionId: 'owner-session',
+      label: 'keep running',
+      scriptPath: '/tmp/running.py',
+      pythonExecutable: process.execPath,
+      intervalSeconds: 60,
+      timeoutSeconds: 10,
+      status: 'running',
+      createdAt: '2025-01-01T00:00:00.000Z',
+      updatedAt: '2025-01-01T00:00:00.000Z',
+      checkedCount: 0,
+    };
+    fs.mkdirSync(path.dirname(taskTestOnly.path), { recursive: true });
+    fs.writeFileSync(taskTestOnly.path, JSON.stringify(seeded, null, 2), 'utf8');
+
+    // Cache picks up external file writes
+    assert.equal(listConditionMonitorTasks().length, 231);
+    assert.equal(getConditionMonitorTask('running-1')?.status, 'running');
+
+    // Next write prunes finished tasks to 200 most recent while keeping all running tasks
+    const created = createConditionMonitorTask({
+      ownerInternalChatId: 'owner-chat',
+      ownerBridgeSessionId: 'owner-session',
+      label: 'trigger prune',
+      scriptPath: '/tmp/new.py',
+      pythonExecutable: process.execPath,
+      intervalSeconds: 60,
+      timeoutSeconds: 10,
+    });
+    const persisted = JSON.parse(fs.readFileSync(taskTestOnly.path, 'utf8')) as Record<string, any>;
+    assert.equal(Object.keys(persisted).length, 202);
+    assert.equal(persisted['running-1']?.status, 'running');
+    assert.equal(persisted[created.id]?.status, 'running');
+    assert.equal(persisted['done-000'], undefined);
+    assert.equal(persisted['done-029'], undefined);
+    assert.ok(persisted['done-030']);
+    assert.ok(persisted['done-229']);
   });
 });

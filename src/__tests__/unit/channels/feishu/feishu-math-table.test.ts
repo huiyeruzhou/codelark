@@ -121,3 +121,24 @@ it('retains every column and bold span when a table containing code pipes falls 
   assert.match(html, /<strong>能力未丢失（<code>Acc\|Box = 90.9%<\/code>！）<\/strong>/);
   assert.match(html, /<td><strong>第三列不能丢失<\/strong><\/td>/);
 });
+
+it('renders formula tables asynchronously off the main thread without blocking event-loop timers', async () => {
+  const dense = '| 方法 | 公式 | 说明 | 备注 |\n|---|---|---|---|\n'
+    + '| **对比组** | $\\frac{a_i+b_i}{2}$ | 中文说明文字与公式 $x_i^2$ 混合排版 | 结果稳定 |\n'.repeat(6);
+  let uploadedPng: Buffer | null = null;
+  const math = new FeishuCardMath(async (png) => {
+    uploadedPng = png;
+    return 'img_worker_table';
+  });
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 5);
+  try {
+    const output = children(await math.element({ tag: 'markdown', content: dense }));
+    assert.equal(output[0].tag, 'img');
+    assert.equal(output[0].img_key, 'img_worker_table');
+    assert.ok(uploadedPng && (uploadedPng as Buffer).subarray(1, 4).toString() === 'PNG');
+    assert.ok(ticks >= 1, 'main-thread timers must keep firing while the worker renders the formula table');
+  } finally {
+    clearInterval(timer);
+  }
+});

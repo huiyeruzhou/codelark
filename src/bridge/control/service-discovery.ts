@@ -357,7 +357,7 @@ export async function readBridgeRuntimeStatus(options: {
   if (!descriptor) return undefined;
   try {
     const payload = await requestDescriptor<{ ok: boolean; runtimeStatus?: BridgeRuntimeStatus }>(
-      descriptor, '/v1/runtime-status', undefined, options.timeoutMs ?? 500,
+      descriptor, '/v1/runtime-status', undefined, options.timeoutMs ?? 1_500,
     );
     const status = payload.runtimeStatus;
     if (!payload.ok || !status || !['app-server-auto', 'legacy'].includes(status.codexDefault)
@@ -401,7 +401,7 @@ async function discoverBridgeSessionsDetailed(options: {
   const results = await Promise.all(descriptors.map(async (descriptor) => {
     try {
       const query = options.query ? `?query=${encodeURIComponent(options.query)}` : '';
-      const payload = await requestDescriptor<{ sessions: DiscoveredBridgeSession[] }>(descriptor, `/v1/sessions${query}`, undefined, 500);
+      const payload = await requestDescriptor<{ sessions: DiscoveredBridgeSession[] }>(descriptor, `/v1/sessions${query}`, undefined, 3_000);
       return { sessions: payload.sessions, failure: null };
     } catch (error) {
       // A caller can run in a PID and network namespace that cannot observe

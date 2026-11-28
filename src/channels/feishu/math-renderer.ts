@@ -32,7 +32,8 @@ export function renderMathSvg(tex: string, display: boolean): { svg: string; wid
 
 export function renderMathPng(tex: string, display: boolean): Buffer {
   const { svg, width, height } = renderMathSvg(tex, display);
+  // MathJax emits pure SVG <path> glyphs with no <text>; skip scanning system fonts.
   return Buffer.from(new Resvg(`<svg xmlns="http://www.w3.org/2000/svg" width="${width + 16}" height="${height + 16}">${svg.replace('<svg ', '<svg x="8" y="8" ')}</svg>`, {
-    background: '#ffffff', fitTo: { mode: 'zoom', value: 2 },
+    background: '#ffffff', fitTo: { mode: 'zoom', value: 2 }, font: { loadSystemFonts: false },
   }).render().asPng());
 }

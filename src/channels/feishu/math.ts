@@ -1,7 +1,12 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { maskMarkdownCode } from '../../shared/markdown/code-mask.js';
 import { buildFencedCodeBlock } from '../../shared/markdown/fence.js';
 import { inlineMathMarkdown } from './math-inline.js';
 import { splitMathMarkdown } from './math-emphasis.js';
+import type { MathWorkerPayload, MathWorkerRequest, MathWorkerResponse } from './math-worker.js';
 import MarkdownIt from 'markdown-it';
 
 export interface MarkdownFormula { start: number; end: number; tex: string; display: boolean }
@@ -106,18 +111,110 @@ export function findMarkdownFormulas(text: string): MarkdownFormula[] {
 type FormulaImage = { key: string; width: number; height: number };
 type ImageCacheEntry = { promise: Promise<FormulaImage | null>; expiresAt: number };
 
+const MATH_WORKER_IDLE_MS = 30_000;
+type PendingWorkerJob = { resolve: (png: Buffer) => void; reject: (error: Error) => void };
+let mathWorker: Worker | null = null;
+let mathWorkerIdleTimer: ReturnType<typeof setTimeout> | null = null;
+let nextMathWorkerRequestId = 1;
+const pendingMathWorkerJobs = new Map<number, PendingWorkerJob>();
+
+function resolveMathWorkerPath(): string | null {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  for (const candidate of [path.resolve(here, 'math-worker.mjs'), path.resolve(here, 'math-worker.ts')]) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function clearMathWorkerIdleTimer(): void {
+  if (!mathWorkerIdleTimer) return;
+  clearTimeout(mathWorkerIdleTimer);
+  mathWorkerIdleTimer = null;
+}
+
+function scheduleMathWorkerIdleShutdown(): void {
+  clearMathWorkerIdleTimer();
+  if (!mathWorker || pendingMathWorkerJobs.size > 0) return;
+  mathWorker.unref();
+  mathWorkerIdleTimer = setTimeout(() => {
+    mathWorkerIdleTimer = null;
+    if (!mathWorker || pendingMathWorkerJobs.size > 0) return;
+    const worker = mathWorker;
+    mathWorker = null;
+    void worker.terminate();
+  }, MATH_WORKER_IDLE_MS);
+  mathWorkerIdleTimer.unref();
+}
+
+function failPendingMathWorkerJobs(error: Error): void {
+  const jobs = [...pendingMathWorkerJobs.values()];
+  pendingMathWorkerJobs.clear();
+  for (const job of jobs) job.reject(error);
+}
+
+function getMathWorker(): Worker | null {
+  if (mathWorker) return mathWorker;
+  const workerPath = resolveMathWorkerPath();
+  if (!workerPath) return null;
+  const worker = workerPath.endsWith('.ts')
+    ? new Worker(
+      `import('tsx/esm/api').then(({ register }) => { register(); return import(${JSON.stringify(pathToFileURL(workerPath).href)}); });`,
+      { eval: true },
+    )
+    : new Worker(workerPath);
+  worker.on('message', (response: MathWorkerResponse) => {
+    const job = pendingMathWorkerJobs.get(response.id);
+    if (!job) return;
+    pendingMathWorkerJobs.delete(response.id);
+    if ('error' in response) job.reject(new Error(response.error));
+    else job.resolve(Buffer.from(response.png));
+    scheduleMathWorkerIdleShutdown();
+  });
+  worker.on('error', (error) => {
+    if (mathWorker === worker) mathWorker = null;
+    clearMathWorkerIdleTimer();
+    failPendingMathWorkerJobs(error instanceof Error ? error : new Error(String(error)));
+  });
+  worker.on('exit', (code) => {
+    if (mathWorker === worker) mathWorker = null;
+    clearMathWorkerIdleTimer();
+    if (pendingMathWorkerJobs.size > 0) {
+      failPendingMathWorkerJobs(new Error(`Math worker exited unexpectedly (code=${code})`));
+    }
+  });
+  mathWorker = worker;
+  return worker;
+}
+
+async function renderMathInWorker(request: MathWorkerPayload): Promise<Buffer> {
+  const worker = getMathWorker();
+  if (!worker) {
+    return request.kind === 'table'
+      ? (await import('./math-table-renderer.js')).renderMathTablePng(request.table)
+      : (await import('./math-renderer.js')).renderMathPng(request.tex, request.display);
+  }
+  clearMathWorkerIdleTimer();
+  worker.ref();
+  const id = nextMathWorkerRequestId++;
+  return new Promise<Buffer>((resolve, reject) => {
+    pendingMathWorkerJobs.set(id, { resolve, reject });
+    const message: MathWorkerRequest = { ...request, id };
+    worker.postMessage(message);
+  });
+}
+
 /** One cache per bot: uploaded image keys cannot be shared between applications. */
 export class FeishuCardMath {
   private readonly images = new Map<string, ImageCacheEntry>();
   constructor(private readonly upload: (png: Buffer) => Promise<string>,
-    private readonly render = async (tex: string, display: boolean) => (await import('./math-renderer.js')).renderMathPng(tex, display)) {}
+    private readonly render = (tex: string, display: boolean) => renderMathInWorker({ kind: 'formula', tex, display })) {}
 
   private image(tex: string, display: boolean, table?: MarkdownMathTable): Promise<FormulaImage | null> {
     const key = `${table ? 'table' : display ? 'block' : 'inline'}:${tex}`;
     const cached = this.images.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.promise;
     const entry: ImageCacheEntry = { promise: Promise.resolve(null), expiresAt: Infinity };
-    const render = table ? import('./math-table-renderer.js').then(m => m.renderMathTablePng(table)) : this.render(tex, display);
+    const render = table ? renderMathInWorker({ kind: 'table', table }) : this.render(tex, display);
     entry.promise = render.then(async png => {
       const naturalWidth = png.readUInt32BE(16) / 2;
       const naturalHeight = png.readUInt32BE(20) / 2;

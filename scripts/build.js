@@ -53,6 +53,7 @@ async function build(entryPoint, outfile) {
 
 await build('src/entrypoints/daemon.ts', 'dist/daemon.mjs');
 await build('src/entrypoints/acp-host.ts', 'dist/acp-host.mjs');
+await build('src/channels/feishu/math-worker.ts', 'dist/math-worker.mjs');
 await build('src/operator-ui/server.ts', 'dist/ui-server.mjs');
 await build('src/entrypoints/cli.ts', 'dist/cli.mjs');
 await build('src/entrypoints/update-worker.ts', 'dist/update-global-codelark.mjs');
@@ -60,4 +61,4 @@ await mkdir('dist', { recursive: true });
 await copyFile('src/configuration/defaults.toml', 'dist/defaults.toml');
 
 // npm prepare also runs during `npm pack --json`; keep stdout machine-readable.
-console.error('Built dist/daemon.mjs, dist/acp-host.mjs, dist/ui-server.mjs, dist/cli.mjs, dist/update-global-codelark.mjs, dist/defaults.toml');
+console.error('Built dist/daemon.mjs, dist/acp-host.mjs, dist/math-worker.mjs, dist/ui-server.mjs, dist/cli.mjs, dist/update-global-codelark.mjs, dist/defaults.toml');
