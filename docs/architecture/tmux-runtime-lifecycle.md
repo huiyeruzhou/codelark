@@ -84,7 +84,7 @@ Codex 保留 `startCodexResumeTmuxSession` 和 `waitForCodexResumeTmuxReady` 作
 
 当用户把当前 Codex runtime 切到 `/provider tmux` 时，`src/bridge/command/provider-settings.ts` 先从 `BridgeSession.runtime.codex.threadId` 或 binding 推导已有 Codex thread。若没有 thread，会通过 `bootstrapCodexThreadLocally` 本地预创建 Codex thread，并把结果写回 `BridgeSession`。
 
-旧适配器先通过短命 stdio app-server 的 `config/read` 获取有效 `model_provider`（由 CLI 解析用户和项目配置），再用相同 provider 创建 bootstrap `exec`。占位请求只临时覆盖该 provider 的 base URL 为 loopback；内建 OpenAI 使用 `openai_base_url`。参数不写入用户配置，也不传给恢复后的 TUI。Codex 0.166 会拒绝 bootstrap 与恢复 provider 不一致的线程；无法读取有效配置时直接失败，不猜测 provider，也不发送占位请求到真实模型。两个短命子进程均在继续前完成关闭和输出管道清理。
+旧适配器先通过短命 stdio app-server 的 `config/read` 获取有效 `model_provider`（由 CLI 解析用户和项目配置），再用相同 provider 创建 bootstrap `exec`。占位请求只临时覆盖该 provider 的 base URL 为 loopback；内建 OpenAI 使用 `openai_base_url`。参数不写入用户配置，也不传给恢复后的 TUI。Codex 0.166 会拒绝 bootstrap 与恢复 provider 不一致的线程；无法读取有效配置时直接失败，不猜测 provider，也不发送占位请求到真实模型。两个短命子进程均在继续前完成关闭和输出管道清理。 `exec` 的 `thread.started` 只表示身份已分配，必须等同一 thread 的 JSONL 含有效 `session_meta` 后才交接；两步共用现有15秒启动截止时间，不另设2秒文件可见性窗口。超时会区分未收到身份与会话文件未就绪，并取消后续查找、完成子进程清理。
 
 完成 thread 解析后，`codexTmuxSessionName(threadId)` 生成 `codex_<threadId>`，`startCodexResumeTmuxSession` 用 `codex resume <threadId>` 启动 TUI。启动参数来自 `resolveSessionRuntimeConfig`，包括 model、sandbox、network、reasoning effort、mode 和 skipGitRepoCheck。
 

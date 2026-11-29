@@ -9,7 +9,6 @@ import { buildCodexTuiEnv, findSessionFileByThreadId } from './tmux-provider.js'
 
 const LOCAL_BOOTSTRAP_BASE_URL = 'http://127.0.0.1:9/v1';
 const LOCAL_BOOTSTRAP_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_THREAD_VISIBILITY_TIMEOUT_MS = 2_000;
 const BOOTSTRAP_THREAD_VISIBILITY_POLL_MS = 50;
 const LOCAL_BOOTSTRAP_PROMPT = 'CodeLark local thread bootstrap. This request is expected to fail before reaching a model.';
 
@@ -116,9 +115,12 @@ function readThreadIdFromCodexExecLine(line: string): string | null {
   }
 }
 
-async function waitForSessionFileByThreadId(threadId: string): Promise<string | null> {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < BOOTSTRAP_THREAD_VISIBILITY_TIMEOUT_MS) {
+async function waitForSessionFileByThreadId(
+  threadId: string,
+  deadline = Date.now() + LOCAL_BOOTSTRAP_TIMEOUT_MS,
+  isCancelled = () => false,
+): Promise<string | null> {
+  while (!isCancelled() && Date.now() < deadline) {
     const filePath = findSessionFileByThreadId(threadId);
     if (filePath && isBootstrapSessionFileReady(filePath, threadId)) return filePath;
     await delay(BOOTSTRAP_THREAD_VISIBILITY_POLL_MS);
@@ -335,7 +337,8 @@ export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstr
     let pending = '';
     let stderr = '';
     let settled = false;
-    let resolvingThread = false;
+    let resolvingThread: string | null = null;
+    const deadline = Date.now() + LOCAL_BOOTSTRAP_TIMEOUT_MS;
     let childClosed = false;
     const closed = new Promise<void>((resolveClose) => {
       child.once('close', () => { childClosed = true; resolveClose(); });
@@ -353,8 +356,10 @@ export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstr
     };
     const resolveAfterSessionFile = (foundThreadId: string) => {
       if (settled || resolvingThread) return;
-      resolvingThread = true;
-      void waitForSessionFileByThreadId(foundThreadId).then((foundSessionFile) => {
+      resolvingThread = foundThreadId;
+      // thread.started can precede the rollout writer. File readiness shares
+      // the existing bootstrap deadline rather than introducing an earlier one.
+      void waitForSessionFileByThreadId(foundThreadId, deadline, () => settled).then((foundSessionFile) => {
         if (!foundSessionFile) {
           finish(new Error(`本地 Codex thread bootstrap 已创建 thread ${foundThreadId}，但未找到可用 session JSONL。`));
           return;
@@ -363,8 +368,10 @@ export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstr
       }, (error: Error) => finish(error));
     };
     const timeout = setTimeout(() => {
-      finish(new Error(`本地 Codex thread bootstrap 超时：未收到 thread.started。${stderr.trim() ? `\n${stderr.trim()}` : ''}`));
-    }, LOCAL_BOOTSTRAP_TIMEOUT_MS);
+      finish(new Error(resolvingThread
+        ? `本地 Codex thread bootstrap 超时：已创建 thread ${resolvingThread}，但未找到可用 session JSONL。`
+        : `本地 Codex thread bootstrap 超时：未收到 thread.started。${stderr.trim() ? `\n${stderr.trim()}` : ''}`));
+    }, Math.max(0, deadline - Date.now()));
     timeout.unref?.();
 
     child.stdout?.on('data', (chunk) => {

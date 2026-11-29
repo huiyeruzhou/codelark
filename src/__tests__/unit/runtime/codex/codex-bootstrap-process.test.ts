@@ -13,8 +13,8 @@ function isAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-for (const mode of ['ready', 'missing', 'config-error']) {
-  const sessionReady = mode === 'ready';
+for (const mode of ['ready', 'delayed-ready', 'missing', 'config-error']) {
+  const sessionReady = mode === 'ready' || mode === 'delayed-ready';
   test(`bootstrap stops its processes when ${mode}`, {
     timeout: 25_000,
   }, async () => {
@@ -48,7 +48,7 @@ for (const mode of ['ready', 'missing', 'config-error']) {
         if (process.argv[process.argv.indexOf('--model') + 1] !== ${JSON.stringify(model)}) throw new Error('bootstrap changed the model argument');
         if (!process.argv.includes('model_provider="custom"')) throw new Error('bootstrap lost the effective provider');
         if (!process.argv.some(arg => arg.startsWith('model_providers={') && arg.includes('base_url="http://127.0.0.1:9/v1"'))) throw new Error('bootstrap did not redirect the custom provider');
-        if (${sessionReady}) fs.writeFileSync(${JSON.stringify(sessionFile)}, JSON.stringify({ type: 'session_meta', payload: { id: ${JSON.stringify(threadId)} } }) + '\\n');
+        if (${sessionReady}) setTimeout(() => fs.writeFileSync(${JSON.stringify(sessionFile)}, JSON.stringify({ type: 'session_meta', payload: { id: ${JSON.stringify(threadId)} } }) + '\\n'), ${mode === 'delayed-ready' ? 3500 : 0});
         console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(threadId)} }));
         }
         if (process.platform !== 'win32') process.on('SIGTERM', () => {});
