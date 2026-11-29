@@ -50,6 +50,8 @@ node --test --import tsx --test-timeout=15000 src/__tests__/e2e/mock-app/bridge/
 rm -rf "$tmp"
 ```
 
+Setup wizard 的外层测试预算必须覆盖其子进程：两次各15秒的环境探测共35秒，60秒脚本共65秒，显式开启的600秒交互脚本共605秒，包含清理余量。`t.signal` 传给子进程，测试取消时停止执行，不能让全局15秒默认预算先取消外层、子进程仍继续运行。子进程原有上限和功能断言保持独立。
+
 Setup wizard / lark-cli 真实本地 E2E 不访问飞书 OpenAPI，也不触碰真实 `~/.lark-cli` 或 `~/.codelark`。示例：
 
 ```bash

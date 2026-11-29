@@ -16,6 +16,7 @@ function runScript(options: {
   args?: string[];
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', options.script, ...(options.args || [])], {
@@ -27,6 +28,7 @@ function runScript(options: {
         NO_COLOR: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
+      signal: options.signal,
     });
     let stdout = '';
     let stderr = '';
@@ -54,6 +56,7 @@ function runSetupWizardEval(options: {
   code: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', '--eval', options.code], {
@@ -65,6 +68,7 @@ function runSetupWizardEval(options: {
         NO_COLOR: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
+      signal: options.signal,
     });
     let stdout = '';
     let stderr = '';
@@ -88,7 +92,8 @@ function runSetupWizardEval(options: {
   });
 }
 
-test('setup wizard tmux prerequisite check observes the isolated PATH', async () => {
+// Two evaluations each have a 15s subprocess budget. Let both finish and clean up.
+test('setup wizard tmux prerequisite check observes the isolated PATH', { timeout: 35_000 }, async (t) => {
   const runRoot = tempDir('clk-setup-wizard-tmux-check-local-e2e-');
   try {
     const fakeBin = path.join(runRoot, 'fake-bin');
@@ -112,6 +117,7 @@ test('setup wizard tmux prerequisite check observes the isolated PATH', async ()
 
     const available = await runSetupWizardEval({
       code,
+      signal: t.signal,
       env: { PATH: fakeBin },
     });
     assert.equal(available.code, 0, available.stderr);
@@ -119,6 +125,7 @@ test('setup wizard tmux prerequisite check observes the isolated PATH', async ()
 
     const missing = await runSetupWizardEval({
       code,
+      signal: t.signal,
       env: { PATH: emptyBin },
     });
     assert.equal(missing.code, 0, missing.stderr);
@@ -128,12 +135,14 @@ test('setup wizard tmux prerequisite check observes the isolated PATH', async ()
   }
 });
 
-test('setup wizard real script runs in an isolated local e2e home and cleans its run root', async () => {
+// The real script owns a 60s deadline; the outer test also allows cleanup.
+test('setup wizard real script runs in an isolated local e2e home and cleans its run root', { timeout: 65_000 }, async (t) => {
   const runRoot = tempDir('clk-setup-wizard-real-local-e2e-');
   fs.rmSync(runRoot, { recursive: true, force: true });
 
   const result = await runScript({
     script: 'scripts/setup-wizard-real-e2e.ts',
+    signal: t.signal,
     args: ['--run-root', runRoot],
     env: {
       CODELARK_SETUP_WIZARD_REAL_E2E: '1',
@@ -172,12 +181,13 @@ test('setup wizard real script runs in an isolated local e2e home and cleans its
   assert.notEqual(parsed.daemonPathHead, path.join(parsed.codelarkHome || '', 'runtime', 'bin'));
 });
 
-test('setup wizard real script can write Kimi as the configured runtime', async () => {
+test('setup wizard real script can write Kimi as the configured runtime', { timeout: 65_000 }, async (t) => {
   const runRoot = tempDir('clk-setup-wizard-real-kimi-local-e2e-');
   fs.rmSync(runRoot, { recursive: true, force: true });
 
   const result = await runScript({
     script: 'scripts/setup-wizard-real-e2e.ts',
+    signal: t.signal,
     args: ['--run-root', runRoot, '--runtime', 'kimi'],
     env: {
       CODELARK_SETUP_WIZARD_REAL_E2E: '1',
@@ -203,12 +213,13 @@ test('setup wizard real script can write Kimi as the configured runtime', async 
   assert.equal(fs.existsSync(runRoot), false);
 });
 
-test('setup wizard real script cleans its run root after a post-setup failure', async () => {
+test('setup wizard real script cleans its run root after a post-setup failure', { timeout: 65_000 }, async (t) => {
   const runRoot = tempDir('clk-setup-wizard-real-failure-local-e2e-');
   fs.rmSync(runRoot, { recursive: true, force: true });
 
   const result = await runScript({
     script: 'scripts/setup-wizard-real-e2e.ts',
+    signal: t.signal,
     args: ['--run-root', runRoot, '--simulate-failure-after-sync'],
     env: {
       CODELARK_SETUP_WIZARD_REAL_E2E: '1',
@@ -223,7 +234,7 @@ test('setup wizard real script cleans its run root after a post-setup failure', 
   assert.equal(fs.existsSync(runRoot), false);
 });
 
-test('interactive setup wizard e2e is registered under local e2e and remains explicitly gated', async (t) => {
+test('interactive setup wizard e2e is registered under local e2e and remains explicitly gated', { timeout: 605_000 }, async (t) => {
   if (process.env.CODELARK_SETUP_WIZARD_INTERACTIVE_LOCAL_E2E !== '1') {
     t.skip('set CODELARK_SETUP_WIZARD_INTERACTIVE_LOCAL_E2E=1 to run the interactive QR-code setup wizard flow');
     return;
@@ -239,6 +250,7 @@ test('interactive setup wizard e2e is registered under local e2e and remains exp
   try {
     const result = await runScript({
       script: 'scripts/setup-wizard-real-wizard-e2e.ts',
+      signal: t.signal,
       args: ['--run-root', runRoot, '--lark-cli-test-env-file', larkCliTestEnvFile],
       env: {
         CODELARK_SETUP_WIZARD_REAL_E2E: '1',
