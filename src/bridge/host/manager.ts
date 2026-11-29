@@ -3851,7 +3851,6 @@ function isThenSessionReadyForPrompt(sessionId: string): boolean {
   if (INTERACTIVE_RUNTIME.getActiveTask(sessionId)) return false;
   if (INTERACTIVE_RUNTIME.getQueuedCount(sessionId) > 0) return false;
   if (session.runtime_status === 'running' || session.runtime_status === 'queued' || session.runtime_status === 'unknown') return false;
-  if (session.health_status === 'failed') return false;
   if (session.health_status === 'running_active' || session.health_status === 'waiting_tool') return false;
   return true;
 }
@@ -3869,7 +3868,6 @@ function recordInteractiveHealthEndAndScheduleThen(
     if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle' || snapshot.submission) return;
   }
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(sessionId, outcome, detail);
-  if (outcome !== 'completed' && outcome !== 'aborted') return;
   const timer = setTimeout(() => {
     void runThenTaskQueueForSession(sessionId);
   }, 0);

@@ -26,7 +26,7 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 - 修改当前会话参数优先用 `/runtime`、`/provider`、`/model`、`/cd` 等会话级命令。
 - 修改全局默认值用 `/set`；卡片按 TOML section 写入 `~/.codelark/config.toml`。
 - `/reasoning` 会按当前 runtime 展示有效选项：Codex 到 `ultra`、Claude 到 `max`、Kimi 为 on/off、Cursor 为模型 effort；ZCode 不映射该命令，使用 ZCode 自己的原生命令。
-- `/every` 用于按固定间隔重复发送 prompt；`/then` 用于在当前会话 completed/interrupted 后发送一次后续 prompt。两者都支持列表卡片和卡片操作，`/then` 还支持通过卡片新建、修改和取消。
+- `/every` 用于按固定间隔重复发送 prompt；`/then` 用于在当前任务完成、失败或中断后发送一次后续 prompt。多条后续输入按创建顺序接续，其中一条失败也不会阻止下一条；`/then` 不会自动重发已经发送的输入。两者都支持列表卡片和卡片操作，`/then` 还支持通过卡片新建、修改和取消。
 - 开启 `/thread-mode` 后，`/every` 和 `/then` 每次触发都先发送一条新的文字标题，本次输入展示、模型卡片和最终回复都进入该标题的话题。重复定时任务每次创建新标题。自动创建新话题目前支持普通群共享会话的 thread 模式；隔离客服话题会在创建标题前明确拒绝，保持原会话。标题发送失败或没有返回消息 ID 时，本次不提交模型。关闭 thread 模式后继续按原方式在群中输出。
 - `/doctor` 可不带参数；也可使用 `/doctor bridge_id:d3c20e05 2026-06-04 17:48` 或 `/doctor d3c20e05 2026-06-04 17:48`，让当前会话读取结构化 JSONL `bridge.log` 时优先用目标 id 和时间点搜索，并优先检查 `level=ERROR/WARN`、`event`、`msg`、`chat`、`lane` 等字段。
 

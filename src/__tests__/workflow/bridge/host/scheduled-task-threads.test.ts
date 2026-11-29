@@ -41,10 +41,11 @@ async function until(predicate: () => boolean) {
   const end = Date.now() + 5_000;
   while (!predicate()) { assert(Date.now() < end, 'scheduled task did not reach expected state'); await new Promise(r => setTimeout(r, 20)); }
 }
-function fixture(thread = true, inputAddress = address) {
+function fixture(thread = true, inputAddress = address, streamChat?: (params: StreamChatParams) => ReadableStream<string>) {
   const calls: StreamChatParams[] = [];
   const store = initBridgeTestContext({ llm: { streamChat(params) {
     calls.push(params);
+    if (streamChat) return streamChat(params);
     return new ReadableStream({ start(controller) {
       controller.enqueue(sseEvent('text', `result: ${params.prompt}`));
       controller.enqueue(sseEvent('result', { session_id: 'scheduled-native-id' }));
@@ -65,6 +66,41 @@ function fixture(thread = true, inputAddress = address) {
 }
 beforeEach(() => { fs.rmSync(path.join(CODELARK_HOME, 'data'), { recursive: true, force: true }); fs.rmSync(path.join(CODELARK_HOME, 'config.toml'), { force: true }); });
 afterEach(() => _testOnly.resetStateForTests());
+
+it('runs queued /then inputs once in order after the current turn and a follow-up both fail', async () => {
+  const streams: ReadableStreamDefaultController<string>[] = [];
+  const f = fixture(false, address, () => new ReadableStream({ start(controller) { streams.push(controller); } }));
+  const current = f.send('initial turn', { messageId: 'om_initial' });
+  await until(() => streams.length === 1);
+  await f.send('/then first follow-up', { messageId: 'om_then_first' });
+  await f.send('/then second follow-up', { messageId: 'om_then_second' });
+  assert.equal(listThenTasks({ statuses: ['pending'] }).length, 2);
+  assert.deepEqual(f.calls.map(call => call.prompt), ['initial turn']);
+
+  streams[0].error(new Error('Cursor ACP (-32603): Internal error'));
+  await current;
+  await until(() => streams.length === 2);
+  assert.deepEqual(f.calls.map(call => call.prompt), ['initial turn', 'first follow-up']);
+  assert.equal(listThenTasks({ statuses: ['pending'] }).length, 1);
+
+  streams[1].error(new Error('follow-up failed'));
+  await until(() => streams.length === 3);
+  streams[2].enqueue(sseEvent('text', 'recovered after both failures'));
+  streams[2].enqueue(sseEvent('result', { session_id: 'scheduled-native-id' }));
+  streams[2].close();
+  await until(() => listThenTasks({ statuses: ['pending', 'running'] }).length === 0);
+  assert.deepEqual(f.calls.map(call => call.prompt), ['initial turn', 'first follow-up', 'second follow-up']);
+  assert(f.adapter.sent.some(message => message.text.includes('recovered after both failures')));
+});
+
+it('starts a newly created /then on an already failed idle session', async () => {
+  const f = fixture(false);
+  f.store.updateSession(f.binding.bridgeSessionId, { health_status: 'failed' });
+  await f.send('/then recover failed session');
+  await until(() => listThenTasks({ statuses: ['completed'] }).length === 1);
+  assert.deepEqual(f.calls.map(call => call.prompt), ['recover failed session']);
+  assert(f.adapter.sent.some(message => message.text.includes('result: recover failed session')));
+});
 
 for (const origin of ['om_topic_a', 'om_topic_b', undefined]) {
   it(`creates a fresh plain title for /then from ${origin || 'a root message'} and routes input and final output under it`, async () => {

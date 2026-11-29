@@ -83,7 +83,7 @@ export function buildThenTasksCommandResponse(
     return [
       '当前聊天没有待发送的 /then 后续输入。',
       '',
-      '`/then <prompt>` 会在当前会话转为 completed 或 interrupted 后，把 prompt 作为普通用户输入发送给 agent。',
+      '`/then <prompt>` 会在当前任务完成、失败或中断后，把 prompt 作为普通用户输入发送给 agent。',
       '`/then no <序号>` 取消尚未触发的后续输入；序号来自 `/then` 列表。',
     ].join('\n');
   }
@@ -93,7 +93,7 @@ export function buildThenTasksCommandResponse(
   const table = buildThenTaskCommandTableText(rows);
   const promptBlocks = tasks.map((task, index) => formatPromptBlock(index + 1, task.prompt, markdown));
   const footer = [
-    '`/then <prompt>` 添加后续输入；当前任务 completed/interrupted 后会按创建时间发送。',
+    '`/then <prompt>` 添加后续输入；当前任务完成、失败或中断后会按创建时间发送。',
     '`/then no <序号>` 删除尚未触发的后续输入；发送中的输入会尝试中止当前发送。',
   ];
 
@@ -144,7 +144,7 @@ export function buildThenTasksCommandCard(
 
   const card: OutboundRichCard = {
     title: `当前聊天 /then 后续输入（${tasks.length}）`,
-    subtitle: '这些 prompt 会在绑定会话转为 completed 或 interrupted 后，按创建时间发送给 agent。',
+    subtitle: '这些 prompt 会在绑定会话的当前任务完成、失败或中断后，按创建时间发送给 agent。',
     template: 'blue',
     table: tasks.length > 0
       ? {
@@ -227,7 +227,7 @@ export function buildThenTasksCommandCard(
 export function buildThenTaskFormCard(defaultPrompt = ''): OutboundRichCard {
   return {
     title: '新建 /then 后续输入',
-    subtitle: '输入 prompt 后，会在当前会话 completed/interrupted 后发送一次。',
+    subtitle: '输入 prompt 后，会在当前会话完成、失败或中断后发送一次。',
     template: 'blue',
     sections: [],
     form: {

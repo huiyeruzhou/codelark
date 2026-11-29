@@ -210,7 +210,7 @@ function handleThenCreateCommand(options: {
       '已创建 /then 后续输入',
       [
         ['Session', getSessionDisplayName(session.session, getSessionWorkingDirectory(session.session))],
-        ['触发时机', active ? '当前任务 completed/interrupted 后' : '当前会话空闲或已结束后尽快发送'],
+        ['触发时机', active ? '当前任务完成、失败或中断后' : '当前会话空闲或已结束后尽快发送'],
         ['Prompt', task.prompt || '-'],
         ['创建时间', formatCommandDateTime(task.createdAt)],
         ['session runtime-id', getThenTaskRuntimeId(session.session)],
