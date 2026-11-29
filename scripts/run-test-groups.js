@@ -6,6 +6,10 @@ import { spawn } from 'node:child_process';
 const requestedArgs = process.argv.slice(2);
 const parallelSelected = requestedArgs.includes('--parallel');
 const selectedArgs = requestedArgs.filter((arg) => arg !== '--parallel');
+const configuredWorkers = process.env.CODELARK_TEST_WORKERS;
+if (configuredWorkers !== undefined && (!/^[1-9]\d*$/.test(configuredWorkers) || !Number.isSafeInteger(Number(configuredWorkers)))) {
+  throw new Error('CODELARK_TEST_WORKERS must be a positive integer.');
+}
 const startedAt = Date.now();
 const children = new Set();
 
@@ -136,7 +140,10 @@ if (requestedArgs.length > 0 && !parallelSelected) {
   }
 
   const results = new Array(groups.length);
-  const workerCount = Math.min(groups.length, os.availableParallelism());
+  // A shared container can expose host CPUs while having a much smaller quota.
+  // Bound group parallelism without pinning native CLI/event-loop threads.
+  const workerCount = Math.min(groups.length, Number(configuredWorkers) || os.availableParallelism());
+  process.stderr.write(`[test-groups] parallel workers=${workerCount}\n`);
   let nextGroupIndex = 0;
   async function runWorker() {
     while (nextGroupIndex < groups.length) {
