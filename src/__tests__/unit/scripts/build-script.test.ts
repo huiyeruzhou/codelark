@@ -37,7 +37,7 @@ describe('build script', () => {
     assert.match(packCheckSource, /if \(result\.error\)/);
   });
 
-  it('leaves native PTY binaries in their npm package for every bundled entrypoint', { timeout: 30000 }, async () => {
+  it('leaves native PTY and rendering binaries in their npm packages for every bundled entrypoint', { timeout: 30000 }, async () => {
     const tempDir = await mkdtemp(path.join(tmpdir(), 'codelark-native-build-'));
     try {
       const scripts = path.join(tempDir, 'scripts');
@@ -57,7 +57,7 @@ describe('build script', () => {
       for (const entry of entries) {
         const file = path.join(tempDir, `src/${entry}.ts`);
         await mkdir(path.dirname(file), { recursive: true });
-        await writeFile(file, "export const load = () => import('@homebridge/node-pty-prebuilt-multiarch');");
+        await writeFile(file, "export const load = () => Promise.all([import('@homebridge/node-pty-prebuilt-multiarch'), import('@napi-rs/canvas')]);");
       }
       await mkdir(path.join(tempDir, 'src/configuration'), { recursive: true });
       await writeFile(path.join(tempDir, 'src/configuration/defaults.toml'), '');
@@ -66,6 +66,7 @@ describe('build script', () => {
       for (const entry of ['daemon', 'acp-host', 'math-worker', 'ui-server', 'cli', 'update-global-codelark']) {
         const output = fs.readFileSync(path.join(tempDir, `dist/${entry}.mjs`), 'utf8');
         assert.match(output, /import\(["']@homebridge\/node-pty-prebuilt-multiarch["']\)/);
+        assert.match(output, /import\(["']@napi-rs\/canvas["']\)/);
         assert.doesNotMatch(output, /native-binary-fixture/);
       }
     } finally { await rm(tempDir, { recursive: true, force: true }); }

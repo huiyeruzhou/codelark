@@ -52,6 +52,7 @@
     "@homebridge/node-pty-prebuilt-multiarch": "^0.13.1",
     "@larksuite/cli": "^1.0.45",
     "@larksuiteoapi/node-sdk": "^1.66.1",
+    "@napi-rs/canvas": "^1.2.1",
     "@openai/codex-sdk": "^0.130.0",
     "@resvg/resvg-js": "^2.6.2",
     "acorn": "^8.17.0",

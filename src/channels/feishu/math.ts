@@ -76,6 +76,10 @@ export function formulaInlineMarkdown(formula: MarkdownFormula): string | null {
   return formula.display ? null : inlineMathMarkdown(formula.tex);
 }
 
+export function mathTableNeedsImage(table: MarkdownMathTable): boolean {
+  return findMarkdownFormulas(table.source).some(formula => formulaInlineMarkdown(formula) === null);
+}
+
 /** Only paired delimiters outside code. Dollar math cannot start/end with whitespace. */
 export function findMarkdownFormulas(text: string): MarkdownFormula[] {
   if (!/[\$\\]/u.test(text)) return [];
@@ -167,7 +171,11 @@ function getMathWorker(): Worker | null {
     if (!job) return;
     pendingMathWorkerJobs.delete(response.id);
     if ('error' in response) job.reject(new Error(response.error));
-    else job.resolve(Buffer.from(response.png));
+    else {
+      console.log('[feishu-math] Render completed:', { event: 'perf.math.render', kind: response.kind,
+        queue_ms: response.queueMs, render_ms: response.renderMs, png_bytes: response.png.byteLength });
+      job.resolve(Buffer.from(response.png));
+    }
     scheduleMathWorkerIdleShutdown();
   });
   worker.on('error', (error) => {
@@ -198,7 +206,7 @@ async function renderMathInWorker(request: MathWorkerPayload): Promise<Buffer> {
   const id = nextMathWorkerRequestId++;
   return new Promise<Buffer>((resolve, reject) => {
     pendingMathWorkerJobs.set(id, { resolve, reject });
-    const message: MathWorkerRequest = { ...request, id };
+    const message: MathWorkerRequest = { ...request, id, queuedAt: Date.now() };
     worker.postMessage(message);
   });
 }
@@ -231,8 +239,11 @@ export class FeishuCardMath {
 
   async element(node: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (node.tag !== 'markdown' || typeof node.content !== 'string') return node;
-    const source = node.content;
-    const tables = findMarkdownMathTables(source);
+    let source = node.content;
+    // Simple math already has a lossless Markdown/Unicode representation.
+    // Only formulas that require an image justify rasterizing a whole table.
+    const mathTables = findMarkdownMathTables(source);
+    const tables = mathTables.filter(mathTableNeedsImage);
     if (tables.length) {
       const elements: Record<string, unknown>[] = [];
       let offset = 0;
@@ -255,8 +266,12 @@ export class FeishuCardMath {
       return { tag: 'column_set', flex_mode: 'none', ...(node.element_id ? { element_id: node.element_id } : {}),
         columns: [{ tag: 'column', width: 'weighted', weight: 1, vertical_spacing: '4px', elements }] };
     }
+    // Native tables still need escaped code-span pipes and inline math conversion.
+    for (const table of mathTables.toReversed()) {
+      source = source.slice(0, table.start) + tableMathFallback(table.source) + source.slice(table.end);
+    }
     const found = findMarkdownFormulas(source);
-    if (!found.length) return node;
+    if (!found.length) return source === node.content ? node : { ...node, content: source };
     let text = '', offset = 0;
     const formulas: MarkdownFormula[] = [];
     for (const formula of found) {

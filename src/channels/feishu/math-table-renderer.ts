@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import MarkdownIt from 'markdown-it';
-import { Resvg } from '@resvg/resvg-js';
+import { createCanvas, GlobalFonts, Image } from '@napi-rs/canvas';
 import { findMarkdownFormulas, type MarkdownMathTable } from './math.js';
 import { renderMathSvg } from './math-renderer.js';
 
@@ -22,17 +22,15 @@ const LATIN_FALLBACK_FONTS = [
   '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
 ];
 
-let cachedFontOptions: { loadSystemFonts: boolean; fontFiles?: string[]; defaultFontFamily?: string } | null = null;
-function resolveTableFontOptions(): { loadSystemFonts: boolean; fontFiles?: string[]; defaultFontFamily?: string } {
-  if (cachedFontOptions) return cachedFontOptions;
+let fontsRegistered = false;
+function registerTableFonts(): void {
+  if (fontsRegistered) return;
   const cjk = CJK_FONT_CANDIDATES.find(candidate => fs.existsSync(candidate.file));
-  if (!cjk) {
-    cachedFontOptions = { loadSystemFonts: true };
-    return cachedFontOptions;
+  // Register once per worker; Skia also supplies platform fallback fonts.
+  for (const file of [...(cjk ? [cjk.file] : []), ...LATIN_FALLBACK_FONTS]) {
+    if (fs.existsSync(file)) GlobalFonts.registerFromPath(file);
   }
-  const fontFiles = [cjk.file, ...LATIN_FALLBACK_FONTS.filter(file => fs.existsSync(file))];
-  cachedFontOptions = { loadSystemFonts: false, fontFiles, defaultFontFamily: cjk.family };
-  return cachedFontOptions;
+  fontsRegistered = true;
 }
 
 function cellRuns(source: string, maxWidth: number, heading: boolean): Run[] {
@@ -108,7 +106,7 @@ function layout(runs: Run[], width: number, align: string) {
         spanWidth += next.width;
         i++;
       }
-      // Resvg does not synthesize bold for CJK fonts with only a regular face.
+      // Retain the explicit emphasis stroke for CJK fonts with only a regular face.
       elements.push(`<text x="${x}" y="${y + ascent}"${r.bold ? ' font-weight="bold" stroke="currentColor" stroke-width="0.35" paint-order="stroke"' : ''}${r.italic ? ' font-style="italic"' : ''}${r.code ? ' fill="#475569" color="#475569"' : ''}>${escape(text)}</text>`);
       x += spanWidth;
     }
@@ -117,7 +115,7 @@ function layout(runs: Run[], width: number, align: string) {
   return { svg: elements.join(''), height: y };
 }
 
-/** Bounded, local rendering using the same MathJax/Resvg stack as individual formulas. */
+/** MathJax supplies formula paths; Skia handles the table's Unicode text and pixels. */
 export function renderMathTablePng(table: MarkdownMathTable): Buffer {
   const columns = table.rows[0]?.length || 0;
   if (columns < 1 || columns > 8 || table.rows.length > 40 || table.source.length > 16000) throw new Error('Table exceeds image limits');
@@ -142,5 +140,14 @@ export function renderMathTablePng(table: MarkdownMathTable): Buffer {
     y += height;
   }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width + 2}" height="${y + 1}" font-family="WenQuanYi Zen Hei Mono, Noto Sans Mono CJK SC, Microsoft YaHei, PingFang SC, monospace" font-size="${font}" fill="#1e293b" color="#1e293b">${shapes.join('')}</svg>`;
-  return Buffer.from(new Resvg(svg, { background: '#ffffff', fitTo: { mode: 'zoom', value: 2 }, font: resolveTableFontOptions() }).render().asPng());
+  registerTableFonts();
+  const image = new Image();
+  image.src = Buffer.from(svg);
+  if (!image.complete || image.width <= 0 || image.height <= 0) throw new Error('Table SVG could not be decoded');
+  const canvas = createCanvas(Math.ceil((width + 2) * 2), Math.ceil((y + 1) * 2));
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toBuffer('image/png');
 }

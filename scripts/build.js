@@ -29,8 +29,8 @@ const common = {
     // Keep large IM SDKs external so global/local npm installs resolve them
     // from node_modules instead of inflating daemon.mjs.
     '@larksuiteoapi/node-sdk',
-    // MathJax carries font data; resvg resolves its platform-specific native binary.
-    'mathjax-full', '@resvg/resvg-js',
+    // Keep font data and platform-specific rendering binaries in their npm packages.
+    'mathjax-full', '@resvg/resvg-js', '@napi-rs/canvas',
     // PTY loads native addons and helper binaries relative to its npm package.
     '@homebridge/node-pty-prebuilt-multiarch',
     // ws optional native deps
