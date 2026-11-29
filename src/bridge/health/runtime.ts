@@ -37,6 +37,7 @@ export interface CreateSessionHealthRuntimeDeps {
   nowIso(): string;
   getProtocolSnapshot?(sessionId: string): ReturnType<CodexAppServerLifecycle['snapshot']> | undefined;
   probeThreadProcess?(threadId: string): Promise<ThreadProcessProbeResult>;
+  onInteractiveEnd?(sessionId: string): void;
 }
 
 export interface SessionHealthRuntime {
@@ -248,6 +249,7 @@ export function createSessionHealthRuntime(
       stream_ui_consecutive_failures: undefined,
     }, { force: true });
     lastProgressPersistAt.set(sessionId, Date.now());
+    deps.onInteractiveEnd?.(sessionId);
   }
 
   function toIso(value: number | null | undefined): string | undefined {

@@ -8,7 +8,7 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 | runtime 设置 | `/runtime`、`/provider`、`/model`、`/mode`、`/reasoning`、`/sandbox`、`/network`、`/cd` | 修改当前会话的运行参数 |
 | 状态和诊断 | `/`、`/status`、`/check`、`/doctor`、`/his` | 查看状态、健康检查、历史和排障 |
 | 终端和文件 | `/shell`、`/tmux-*`、`/pty-screen`、`/cat`、`/file` | 执行命令、观察终端、发送文件（图片直接发为图片） |
-| 自动化和管理 | `/every`、`/then`、`/require-at`、`/customer`、`/whitelist`、`/ui`、`/set`、`/hot-update` | 定时输入、后续输入、会话触发策略、客服群与管理员、显示和全局设置 |
+| 自动化和管理 | `/every`、`/then`、`/loop`、`/require-at`、`/customer`、`/whitelist`、`/ui`、`/set`、`/hot-update` | 定时输入、后续输入、会话触发策略、客服群与管理员、显示和全局设置 |
 
 从本机 `audit.jsonl` 的匿名聚合看，普通消息占绝大多数；命令使用主要集中在 `/tmux-screen`、`/p tmux`、`/new`，随后是 `/clear`、`/every`、`/runtime`、`/t` 和 `/set`。用户教程据此优先讲“新建任务—直接对话—观察 tmux—继续或切换会话”，详见 [5 分钟上手：日常工作流](../guide/daily-workflow.md)。
 
@@ -27,7 +27,8 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 - 修改全局默认值用 `/set`；卡片按 TOML section 写入 `~/.codelark/config.toml`。
 - `/reasoning` 会按当前 runtime 展示有效选项：Codex 到 `ultra`、Claude 到 `max`、Kimi 为 on/off、Cursor 为模型 effort；ZCode 不映射该命令，使用 ZCode 自己的原生命令。
 - `/every` 用于按固定间隔重复发送 prompt；`/then` 用于在当前任务完成、失败或中断后发送一次后续 prompt。多条后续输入按创建顺序接续，其中一条失败也不会阻止下一条；`/then` 不会自动重发已经发送的输入。两者都支持列表卡片和卡片操作，`/then` 还支持通过卡片新建、修改和取消。
-- 开启 `/thread-mode` 后，`/every` 和 `/then` 每次触发都先发送一条新的文字标题，本次输入展示、模型卡片和最终回复都进入该标题的话题。重复定时任务每次创建新标题。自动创建新话题目前支持普通群共享会话的 thread 模式；隔离客服话题会在创建标题前明确拒绝，保持原会话。标题发送失败或没有返回消息 ID 时，本次不提交模型。关闭 thread 模式后继续按原方式在群中输出。
+- `/loop <prompt>` 是重复的 `/then`：空闲时开始，否则等当前任务结束；每轮完成、失败或中断后再次发送，无固定发送间隔，也不在运行中插入输入。一分钟滚动窗口内累计三次失败（包括发送失败）后暂停半小时，到期自动恢复；成功不会清除窗口内的失败。循环状态与冷却截止时间跨 Bridge 重启保留。每个会话只保留一个循环；再次发送 `/loop <prompt>` 更新下一轮内容，当前轮次不中断，失败计数与已有暂停保持不变。`/loop` 查看内容、次数与暂停状态，`/loop no` 停止循环。SDK/ACP 自动输入与人工输入共用会话队列，排队的人工输入和一次性 `/then` 优先于下一轮循环；停止循环不取消已经接手会话的人工任务。循环每轮按当前聊天绑定检查回复归属；仍绑定原会话时正常收尾，切换或取消绑定后才跳过旧回复。取消绑定时循环也会停止。
+- 开启 `/thread-mode` 后，`/every`、`/then` 和 `/loop` 每次触发都先发送一条新的文字标题，本次输入展示、模型卡片和最终回复都进入该标题的话题。重复定时任务每次创建新标题。自动创建新话题目前支持普通群共享会话的 thread 模式；隔离客服话题会在创建标题前明确拒绝，保持原会话。标题发送失败或没有返回消息 ID 时，本次不提交模型。关闭 thread 模式后继续按原方式在群中输出。
 - `/doctor` 可不带参数；也可使用 `/doctor bridge_id:d3c20e05 2026-06-04 17:48` 或 `/doctor d3c20e05 2026-06-04 17:48`，让当前会话读取结构化 JSONL `bridge.log` 时优先用目标 id 和时间点搜索，并优先检查 `level=ERROR/WARN`、`event`、`msg`、`chat`、`lane` 等字段。
 
 ## 设计模块

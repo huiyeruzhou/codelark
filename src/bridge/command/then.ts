@@ -324,7 +324,7 @@ function listVisibleThenTasks(msg: InboundMessage): ThenTask[] {
     channelType: msg.address.channelType,
     chatId: msg.address.chatId,
     statuses: ['pending', 'running'],
-  });
+  }).filter(task => !task.loop);
 }
 
 function buildThenTaskSessionMap(tasks: ThenTask[], store: BridgeStore): Map<string, BridgeSession> {

@@ -26,12 +26,18 @@ export interface ThenTask {
   triggeredAt?: string;
   completedAt?: string;
   lastError?: string;
+  loop?: {
+    triggeredCount: number;
+    failureTimes: number[];
+    pausedUntil?: string;
+  };
 }
 
 export interface CreateThenTaskInput {
   bridgeSessionId: string;
   address: ChannelAddress;
   prompt: string;
+  loop?: boolean;
 }
 
 function ensureDir(dir: string): void {
@@ -82,11 +88,68 @@ export function getThenTask(taskId: string): ThenTask | null {
   return readThenTaskMap()[taskId] || null;
 }
 
+/** Keep the in-flight identity, but use the most recently requested input. */
+function consolidateSessionLoops(tasks: Record<string, ThenTask>, bridgeSessionId: string): ThenTask | undefined {
+  const loops = Object.values(tasks)
+    .filter(task => task.bridgeSessionId === bridgeSessionId && task.loop && (task.status === 'pending' || task.status === 'running'))
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  if (loops.length <= 1) return loops[0];
+  const current = loops.find(task => task.status === 'running') || loops[0];
+  const latest = loops[loops.length - 1];
+  const timestamp = nowIso();
+  const failureTimes = loops.flatMap(task => task.loop!.failureTimes).sort((a, b) => a - b);
+  const recentFailures = failureTimes.filter(time => time >= Date.now() - 60_000);
+  const pausedUntil = Math.max(0, ...loops.map(task => Date.parse(task.loop!.pausedUntil || '') || 0),
+    recentFailures.length >= 3 ? recentFailures[recentFailures.length - 1] + 30 * 60_000 : 0);
+  const merged: ThenTask = {
+    ...latest,
+    id: current.id,
+    createdAt: current.createdAt,
+    updatedAt: timestamp,
+    status: current.status,
+    triggeredAt: current.triggeredAt,
+    completedAt: current.completedAt,
+    lastError: current.lastError,
+    loop: {
+      triggeredCount: loops.reduce((sum, task) => sum + task.loop!.triggeredCount, 0),
+      failureTimes,
+      pausedUntil: pausedUntil ? new Date(pausedUntil).toISOString() : undefined,
+    },
+  };
+  for (const task of loops) {
+    tasks[task.id] = task.id === current.id ? merged : {
+      ...task, status: 'cancelled', updatedAt: timestamp, completedAt: timestamp,
+      lastError: '已合并到同一会话的唯一 /loop。',
+    };
+  }
+  return merged;
+}
+
+/** Repair persisted tasks from versions that allowed multiple loops per session. */
+export function consolidateLoopTasks(): void {
+  const tasks = readThenTaskMap();
+  let changed = false;
+  for (const sessionId of new Set(Object.values(tasks).filter(task => task.loop).map(task => task.bridgeSessionId))) {
+    const active = Object.values(tasks).filter(task => task.bridgeSessionId === sessionId && task.loop
+      && (task.status === 'pending' || task.status === 'running'));
+    if (active.length > 1) {
+      consolidateSessionLoops(tasks, sessionId);
+      changed = true;
+    }
+  }
+  if (changed) writeThenTaskMap(tasks);
+}
+
 export function createThenTask(input: CreateThenTaskInput): ThenTask {
   const tasks = readThenTaskMap();
   const timestamp = nowIso();
+  const existing = input.loop ? consolidateSessionLoops(tasks, input.bridgeSessionId) : undefined;
   const task: ThenTask = {
-    id: crypto.randomUUID(),
+    id: existing?.id || crypto.randomUUID(),
+    createdAt: timestamp,
+    status: 'pending',
+    ...(input.loop ? { loop: { triggeredCount: 0, failureTimes: [] } } : {}),
+    ...existing,
     bridgeSessionId: input.bridgeSessionId,
     channelType: input.address.channelType,
     channelProvider: input.address.channelProvider,
@@ -95,9 +158,7 @@ export function createThenTask(input: CreateThenTaskInput): ThenTask {
     chatUserId: input.address.userId,
     chatDisplayName: input.address.displayName,
     prompt: input.prompt,
-    createdAt: timestamp,
     updatedAt: timestamp,
-    status: 'pending',
   };
   tasks[task.id] = task;
   writeThenTaskMap(tasks);
@@ -128,11 +189,15 @@ export function deleteThenTask(taskId: string): ThenTask | null {
   return existing;
 }
 
-export function claimNextPendingThenTaskForSession(bridgeSessionId: string): ThenTask | null {
+export function claimNextPendingThenTaskForSession(bridgeSessionId: string, now = Date.now()): ThenTask | null {
   const tasks = readThenTaskMap();
+  if (Object.values(tasks).some(task => task.bridgeSessionId === bridgeSessionId && task.loop && task.status === 'running')) return null;
   const next = Object.values(tasks)
     .filter((task) => task.bridgeSessionId === bridgeSessionId && task.status === 'pending')
-    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
+    .filter(task => !task.loop?.pausedUntil || Date.parse(task.loop.pausedUntil) <= now)
+    // A recurring input must not starve one-shot follow-ups.
+    .sort((a, b) => Number(Boolean(a.loop)) - Number(Boolean(b.loop))
+      || Date.parse(a.triggeredAt || a.createdAt) - Date.parse(b.triggeredAt || b.createdAt))[0];
   if (!next) return null;
   const timestamp = nowIso();
   const claimed: ThenTask = {
@@ -141,10 +206,30 @@ export function claimNextPendingThenTaskForSession(bridgeSessionId: string): The
     triggeredAt: timestamp,
     updatedAt: timestamp,
     lastError: undefined,
+    ...(next.loop ? { loop: { ...next.loop, triggeredCount: next.loop.triggeredCount + 1, pausedUntil: undefined } } : {}),
   };
   tasks[next.id] = claimed;
   writeThenTaskMap(tasks);
   return claimed;
+}
+
+/** Settle an execution, not merely acceptance of its input. */
+export function finishLoopIteration(taskId: string, outcome: 'completed' | 'failed' | 'aborted', detail?: string, now = Date.now()): ThenTask | null {
+  const task = getThenTask(taskId);
+  if (!task?.loop || task.status !== 'running') return null;
+  const failureTimes = task.loop.failureTimes.filter(time => time >= now - 60_000);
+  if (outcome === 'failed') failureTimes.push(now);
+  const pausedUntil = Math.max(Date.parse(task.loop.pausedUntil || '') || 0,
+    failureTimes.length >= 3 ? now + 30 * 60_000 : 0);
+  return updateThenTask(taskId, {
+    status: 'pending',
+    lastError: outcome === 'failed' ? detail : undefined,
+    loop: {
+      ...task.loop,
+      failureTimes,
+      pausedUntil: pausedUntil > now ? new Date(pausedUntil).toISOString() : undefined,
+    },
+  });
 }
 
 export function pauseThenTasksForSession(bridgeSessionId: string): ThenTask[] {

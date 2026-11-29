@@ -258,6 +258,8 @@ import {
 import { runConditionMonitorTick } from '../automation/condition-monitor-runner.js';
 import {
   claimNextPendingThenTaskForSession,
+  consolidateLoopTasks,
+  finishLoopIteration,
   getThenTask,
   listThenTasks,
   pauseThenTasksForSession,
@@ -1703,6 +1705,7 @@ interface BridgeManagerState extends BridgeAdapterRuntimeState, BridgeInteractiv
   conditionMonitorRuntimes: Map<string, AbortController>;
   thenTaskTimers: Map<string, NodeJS.Timeout>;
   thenSessionQueues: Set<string>;
+  thenSessionWakeups: Map<string, NodeJS.Timeout>;
   autoStartChecked: boolean;
   dailyVersionUpdateRuntime: DailyVersionUpdateRuntime | null;
 }
@@ -1750,6 +1753,7 @@ function getState(): BridgeManagerState {
       conditionMonitorRuntimes: new Map(),
       thenTaskTimers: new Map(),
       thenSessionQueues: new Set(),
+      thenSessionWakeups: new Map(),
       queuedCounts: new Map(),
       sessionLocks: new Map(),
       autoStartChecked: false,
@@ -1807,6 +1811,9 @@ function getState(): BridgeManagerState {
   }
   if (!g[GLOBAL_KEY].thenSessionQueues) {
     g[GLOBAL_KEY].thenSessionQueues = new Set();
+  }
+  if (!g[GLOBAL_KEY].thenSessionWakeups) {
+    g[GLOBAL_KEY].thenSessionWakeups = new Map();
   }
   if (!Object.prototype.hasOwnProperty.call(g[GLOBAL_KEY], 'mirrorSyncInFlight')) {
     g[GLOBAL_KEY].mirrorSyncInFlight = false;
@@ -2008,6 +2015,7 @@ const SESSION_HEALTH_RUNTIME = createSessionHealthRuntime({
     return handle?.lifecycle.snapshot(handle.threadId);
   },
   probeThreadProcess: (threadId) => probeCodexThreadProcess(threadId),
+  onInteractiveEnd: (sessionId) => scheduleThenQueue(sessionId),
 });
 
 const MIRROR_SUPPRESSION_CONFIG: MirrorSuppressionConfig = {
@@ -3682,7 +3690,8 @@ function startPersistedEveryTasks(): void {
 }
 
 function startPersistedThenTasks(): void {
-  const tasks = listThenTasks({ statuses: ['pending'] });
+  consolidateLoopTasks();
+  const tasks = listThenTasks({ statuses: ['pending', 'running'] }).filter(task => task.status === 'pending' || task.loop);
   for (const task of tasks) {
     startThenTask(task.id);
   }
@@ -3771,7 +3780,7 @@ function stopAllEveryTasks(): void {
 
 function startThenTask(taskId: string): void {
   const task = getThenTask(taskId);
-  if (!task || task.status !== 'pending') return;
+  if (!task || (task.status !== 'pending' && !(task.loop && task.status === 'running'))) return;
   const session = getBridgeContext().store.getSession(task.bridgeSessionId);
   if (!session) {
     updateThenTask(task.id, {
@@ -3782,6 +3791,7 @@ function startThenTask(taskId: string): void {
     return;
   }
 
+  if (task.loop) ensureThenTaskTimer(task.id, session.id);
   if (isThenSessionReadyForPrompt(session.id)) {
     void runThenTaskQueueForSession(session.id);
     return;
@@ -3793,15 +3803,16 @@ function stopThenTask(taskId: string): void {
   const task = getThenTask(taskId);
   if (!task) return;
   clearThenTaskTimer(taskId);
+  const label = task.loop ? '/loop 循环输入' : '/then 后续输入';
   updateThenTask(taskId, {
     status: 'cancelled',
     completedAt: nowIso(),
-    lastError: '/then 后续输入已取消。',
+    lastError: `${label}已取消。`,
   });
   if (task.status !== 'running') return;
   void stopBridgeSessionTurn(
     task.bridgeSessionId,
-    '/then 后续输入已取消，正在中止当前发送。',
+    `${label}已取消，正在中止当前发送。`,
   ).catch((error) => {
     console.error('[bridge-manager] Failed to stop /then interactive turn:', describeUnknownError(error));
   });
@@ -3810,16 +3821,21 @@ function stopThenTask(taskId: string): void {
 function ensureThenTaskTimer(taskId: string, sessionId: string): void {
   const state = getState();
   if (state.thenTaskTimers.has(taskId)) return;
-  const timer = setInterval(() => {
+  const initial = getThenTask(taskId);
+  if (!initial || (initial.status !== 'pending' && !(initial.loop && initial.status === 'running'))) return;
+  const cooldown = initial.loop?.pausedUntil ? Date.parse(initial.loop.pausedUntil) - Date.now() : 0;
+  const timer = setTimeout(() => {
+    state.thenTaskTimers.delete(taskId);
     const task = getThenTask(taskId);
-    if (!task || task.status !== 'pending') {
-      clearThenTaskTimer(taskId);
+    if (!task || (task.status !== 'pending' && !(task.loop && task.status === 'running'))) {
       return;
     }
-    if (!isThenSessionReadyForPrompt(sessionId)) return;
-    clearThenTaskTimer(taskId);
-    void runThenTaskQueueForSession(sessionId);
-  }, 1_000);
+    if (!isThenSessionReadyForPrompt(sessionId)) {
+      ensureThenTaskTimer(taskId, sessionId);
+      return;
+    }
+    void runThenTaskQueueForSession(sessionId).finally(() => ensureThenTaskTimer(taskId, sessionId));
+  }, Math.max(1_000, cooldown));
   timer.unref?.();
   state.thenTaskTimers.set(taskId, timer);
 }
@@ -3827,7 +3843,7 @@ function ensureThenTaskTimer(taskId: string, sessionId: string): void {
 function clearThenTaskTimer(taskId: string): void {
   const state = getState();
   const timer = state.thenTaskTimers.get(taskId);
-  if (timer) clearInterval(timer);
+  if (timer) clearTimeout(timer);
   state.thenTaskTimers.delete(taskId);
 }
 
@@ -3836,6 +3852,8 @@ function stopAllThenTasks(): void {
     clearThenTaskTimer(taskId);
   }
   getState().thenSessionQueues.clear();
+  for (const timer of getState().thenSessionWakeups.values()) clearTimeout(timer);
+  getState().thenSessionWakeups.clear();
 }
 
 function isThenSessionReadyForPrompt(sessionId: string): boolean {
@@ -3868,10 +3886,18 @@ function recordInteractiveHealthEndAndScheduleThen(
     if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle' || snapshot.submission) return;
   }
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(sessionId, outcome, detail);
+}
+
+function scheduleThenQueue(sessionId: string): void {
+  const state = getState();
+  if (state.thenSessionWakeups.has(sessionId)) return;
+  if (!state.thenTaskTimers.size && !state.thenSessionQueues.has(sessionId)) return;
   const timer = setTimeout(() => {
+    state.thenSessionWakeups.delete(sessionId);
     void runThenTaskQueueForSession(sessionId);
   }, 0);
   timer.unref?.();
+  state.thenSessionWakeups.set(sessionId, timer);
 }
 
 async function runThenTaskQueueForSession(sessionId: string): Promise<void> {
@@ -3880,10 +3906,35 @@ async function runThenTaskQueueForSession(sessionId: string): Promise<void> {
   state.thenSessionQueues.add(sessionId);
   try {
     while (isThenSessionReadyForPrompt(sessionId)) {
+      const session = getBridgeContext().store.getSession(sessionId);
+      for (const task of listThenTasks({ bridgeSessionId: sessionId, statuses: ['running'] })) {
+        if (!task.loop) continue;
+        // Native/TUI input acceptance can precede completion. Require a fresh
+        // terminal outcome, including after restoring persisted loops.
+        if (!session || !['completed', 'failed', 'aborted'].includes(session.health_status || '')
+          || Date.parse(session.last_progress_at || '') < Date.parse(task.triggeredAt || '')
+          || !session.last_progress_at) {
+          ensureThenTaskTimer(task.id, sessionId);
+          return;
+        }
+        const settled = finishLoopIteration(task.id, session.health_status as 'completed' | 'failed' | 'aborted', session.health_reason,
+          Date.parse(session.last_progress_at));
+        if (settled?.loop?.pausedUntil) {
+          void deliverThenTaskNotice(settled, `/loop 一分钟内失败三次，已暂停半小时，${settled.loop.pausedUntil} 自动恢复。`);
+        }
+        clearThenTaskTimer(task.id);
+        ensureThenTaskTimer(task.id, sessionId);
+      }
       const task = claimNextPendingThenTaskForSession(sessionId);
       if (!task) return;
       clearThenTaskTimer(task.id);
       await runThenTaskPrompt(task);
+      if (task.loop) {
+        ensureThenTaskTimer(task.id, sessionId);
+        // Yield to incoming commands/stop requests; this is not a send interval.
+        scheduleThenQueue(sessionId);
+        return;
+      }
     }
   } finally {
     state.thenSessionQueues.delete(sessionId);
@@ -3913,14 +3964,20 @@ async function runThenTaskPrompt(task: ThenTask): Promise<void> {
 
   try {
     const result = await sendAgentMessageToSession({
-      source: 'then',
+      source: task.loop ? 'loop' : 'then',
       task,
       session,
       prompt,
-      messageId: `then:${task.id}`,
+      messageId: task.loop ? `loop:${task.id}:${task.loop.triggeredCount}` : `then:${task.id}`,
     });
     if (!result.ok) throw new Error(result.error);
-    if (getThenTask(task.id)?.status !== 'cancelled') {
+    if (task.loop && result.outcome) {
+      const settled = finishLoopIteration(task.id, result.outcome, result.detail);
+      if (settled?.loop?.pausedUntil) {
+        await deliverThenTaskNotice(settled, `/loop 一分钟内失败三次，已暂停半小时，${settled.loop.pausedUntil} 自动恢复。`);
+      }
+    }
+    if (!task.loop && getThenTask(task.id)?.status !== 'cancelled') {
       updateThenTask(task.id, {
         status: 'completed',
         completedAt: nowIso(),
@@ -3930,6 +3987,11 @@ async function runThenTaskPrompt(task: ThenTask): Promise<void> {
   } catch (error) {
     if (getThenTask(task.id)?.status === 'cancelled') return;
     const detail = describeUnknownError(error);
+    if (task.loop) {
+      const settled = finishLoopIteration(task.id, 'failed', detail);
+      await deliverThenTaskNotice(task, `循环输入触发失败：\n\n${detail}${settled?.loop?.pausedUntil ? '\n\n一分钟内失败三次，已暂停半小时，到期自动恢复。' : ''}`);
+      return;
+    }
     updateThenTask(task.id, { status: 'failed', lastError: detail });
     await deliverThenTaskNotice(task, `后续输入触发失败：\n\n${detail}`);
   }
@@ -4069,10 +4131,12 @@ type AgentMessageTask = Pick<
 interface SendAgentMessageToSessionResult {
   ok: boolean;
   error?: string;
+  outcome?: 'completed' | 'failed' | 'aborted';
+  detail?: string;
 }
 
 async function sendAgentMessageToSession(options: {
-  source: 'every' | 'then';
+  source: 'every' | 'then' | 'loop';
   task: AgentMessageTask;
   session: BridgeSession;
   prompt: string;
@@ -4135,7 +4199,8 @@ async function sendAgentMessageToSession(options: {
   }
 
   const displayService = new ThreadDisplayService(getBridgeContext().store);
-  await runInteractiveMessage(adapter, msg, options.prompt, undefined, {
+  let terminal: Pick<SendAgentMessageToSessionResult, 'outcome' | 'detail'> = {};
+  await INTERACTIVE_RUNTIME.processWithSessionLock(options.session.id, () => runInteractiveMessage(adapter, msg, options.prompt, undefined, {
     registerInteractiveTask: (taskState) => INTERACTIVE_RUNTIME.registerInteractiveTask(taskState),
     registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
     resetMirrorSessionForInteractiveRun,
@@ -4149,7 +4214,10 @@ async function sendAgentMessageToSession(options: {
     recordInteractiveStreamUiSnapshot: (sessionId, snapshot) => {
       SESSION_HEALTH_RUNTIME.recordStructuredStreamUi(sessionId, snapshot);
     },
-    recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
+    recordInteractiveHealthEnd: (sessionId, outcome, detail) => {
+      terminal = { outcome, detail };
+      recordInteractiveHealthEndAndScheduleThen(sessionId, outcome, detail);
+    },
     beginMirrorSuppression,
     claimDirectMirrorTurn,
     abortMirrorSuppression,
@@ -4194,12 +4262,12 @@ async function sendAgentMessageToSession(options: {
     onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
     onHostedAcpTurnAck: ackHostedAcpTurn,
     nowMs: () => Date.now(),
-  });
+  }), { jobKind: `interactive-turn:${options.source}` });
 
-  return { ok: true };
+  return { ok: true, ...terminal };
 }
 
-function buildAgentMessageTaskBinding(source: 'every' | 'then', task: AgentMessageTask, session: BridgeSession): ChannelChat {
+function buildAgentMessageTaskBinding(source: 'every' | 'then' | 'loop', task: AgentMessageTask, session: BridgeSession): ChannelChat {
   const timestamp = nowIso();
   const existingBinding = getBridgeContext().store.getChannelChat(task.channelType, task.chatId);
   return {
@@ -6083,6 +6151,7 @@ function resetStateForTests(): void {
 // without wiring up the full adapter loop.
 /** @internal */
 export const _testOnly = {
+  processWithSessionLock: INTERACTIVE_RUNTIME.processWithSessionLock,
   schedulePersistentAcpTurnReattachments,
   handleMessage: async (adapter: BaseChannelAdapter, msg: InboundMessage): Promise<void> => {
     await handleMessage(adapter, msg);
@@ -6139,6 +6208,7 @@ export const _testOnly = {
   deliverStartupNotifications,
   waitForPendingTmuxSelectionPromptProbes,
   startConditionMonitor,
+  startPersistedThenTasks,
   startPersistedConditionMonitors,
   stopConditionMonitor,
   resetStateForTests,

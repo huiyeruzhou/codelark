@@ -16,7 +16,7 @@ export async function ensureScheduledTaskReplyTarget(options: {
   adapter: BaseChannelAdapter;
   address: ChannelAddress;
   bridgeSessionId: string;
-  source: 'every' | 'then' | 'manual';
+  source: 'every' | 'then' | 'loop' | 'manual';
   prompt: string;
 }): Promise<string | undefined> {
   if (parseTopicConversationId(options.address.chatId)) {
@@ -25,7 +25,7 @@ export async function ensureScheduledTaskReplyTarget(options: {
   if (!scheduledTaskUsesThread(options.address)) return undefined;
 
   const label = options.prompt.trim().split('\n')[0]?.slice(0, 60) || '继续当前会话';
-  const title = `${options.source === 'every' ? '定时任务' : options.source === 'then' ? '后续任务' : 'Agent 消息'}：${label}`;
+  const title = `${options.source === 'every' ? '定时任务' : options.source === 'loop' ? '循环任务' : options.source === 'then' ? '后续任务' : 'Agent 消息'}：${label}`;
   const result = await deliver(options.adapter, {
     address: options.address,
     text: title,

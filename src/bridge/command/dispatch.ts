@@ -128,6 +128,7 @@ import { cancelCodexDesktopRestart, consumeCodexDesktopRestart } from './codex-d
 import { restartCodexDesktop } from '../../runtime/codex/desktop-restart.js';
 import { handleMirrorHistorySyncCommand } from '../mirror/history-sync.js';
 import { resolveCursorTransport } from '../session/cursor-transport.js';
+import { handleLoopCommand } from './loop.js';
 
 function describeReactionError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -1138,6 +1139,14 @@ export async function handleBridgeCommand(
       response = result.response;
       responseRichCard = result.richCard;
       threadTableCardScope = result.threadTableCardScope;
+      break;
+    }
+
+    case '/loop': {
+      const session = commandBinding ? store.getSession(commandBinding.bridgeSessionId) : null;
+      const result = handleLoopCommand({ msg, args, session, deps });
+      response = result.response;
+      if (result.startTaskId) afterDelivery = () => deps.startThenTask?.(result.startTaskId!);
       break;
     }
 
