@@ -1,5 +1,5 @@
 import '../../../setup/test-setup.js';
-import { after, before, describe, it, type TestContext } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -43,6 +43,49 @@ import { codexFixtureStartupChoice } from '../../../helpers/runtime/codex-startu
 const execFileAsync = promisify(execFile);
 const REAL_CODEX_E2E_MODEL_ENV = 'CODELARK_REAL_CODEX_E2E_MODEL';
 const inheritedCodexExecutable = process.env.CODELARK_CODEX_CLI_PATH;
+let testTmuxRoot: string;
+let previousTmuxEnv: Pick<NodeJS.ProcessEnv, 'TMUX' | 'TMUX_PANE' | 'TMUX_TMPDIR'>;
+beforeEach(() => {
+  previousTmuxEnv = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE, TMUX_TMPDIR: process.env.TMUX_TMPDIR };
+  testTmuxRoot = createShortTmuxTempDirectory();
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
+  process.env.TMUX_TMPDIR = testTmuxRoot;
+});
+
+async function cleanupTestTmux(): Promise<void> {
+  // This test owns the root allocated in beforeEach. Never follow an inherited
+  // TMUX socket, and stop the native writers before removing their homes.
+  const socket = path.join(testTmuxRoot, `tmux-${process.getuid?.()}`, 'default');
+  const env = { ...process.env };
+  delete env.TMUX;
+  delete env.TMUX_PANE;
+  const state = (globalThis as unknown as Record<string, any>).__bridge_manager__;
+  if (state) state.running = false;
+  await _testOnly.waitForPendingTmuxSelectionPromptProbes();
+  _testOnly.resetStateForTests();
+  if (fs.existsSync(socket)) {
+    const listed = await execFileAsync('tmux', ['-S', socket, 'list-sessions', '-F', '#{session_name}'], { env }).catch(error => {
+      // A one-turn provider can exit between the socket check and list-sessions.
+      if (/no server running|No such file or directory/.test(String(error))) return { stdout: '' };
+      throw error;
+    });
+    for (const name of listed.stdout.trim().split('\n').filter(Boolean)) {
+      await execFileAsync('tmux', ['-S', socket, 'kill-session', '-t', `=${name}`], { env }).catch(error => {
+        if (/no server running|No such file or directory|can't find session/.test(String(error))) return;
+        throw error;
+      });
+    }
+  }
+  removeRuntimeTestDirectory(testTmuxRoot);
+}
+afterEach(async () => {
+  await cleanupTestTmux();
+  for (const [key, value] of Object.entries(previousTmuxEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
 before(() => {
   // Bridge bootstrap and direct TUI calls must use the same real executable,
   // even when the surrounding CI suites install a fake bootstrap command.
@@ -311,6 +354,9 @@ async function approveStartupPermission(
   const permission = findStartupPermission(adapter, options.handledCallbackData);
   if (!sawPermission || !permission) {
     if (options.turnSettled?.() === true) return false;
+    // A quiet startup is not a missing trust request. Keep servicing the
+    // operation until it settles; throwing here used to race its cleanup.
+    if (options.turnSettled) return true;
     assert.equal(options.required === true, false, 'Codex trust prompt should be forwarded as an IM permission request');
     return false;
   }
@@ -600,9 +646,7 @@ describe('real codex tmux provider e2e', () => {
       await _testOnly.reconcileMirrorSubscriptions();
       await _testOnly.reconcileMirrorSubscriptions();
     } finally {
-      if (tmuxSessionName) {
-        await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
-      }
+      await cleanupTestTmux();
       if (generatedThreadId) {
         cleanupCodexThreadArtifacts(generatedThreadId, generatedThreadFilePath);
       }
@@ -744,11 +788,9 @@ describe('real codex tmux provider e2e', () => {
       const endIndex = adapter.deliveryEvents.findIndex((event) => event.kind === 'end');
       assert.ok(sendIndex >= 0 && endIndex > sendIndex);
     } finally {
+      await cleanupTestTmux();
       await _testOnly.waitForPendingTmuxSelectionPromptProbes();
       bridgeState.running = false;
-      if (tmuxSessionName) {
-        await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
-      }
       if (generatedThreadId) {
         cleanupCodexThreadArtifacts(generatedThreadId, generatedThreadFilePath);
       }
@@ -932,9 +974,7 @@ describe('real codex tmux provider e2e', () => {
       });
       assert.equal(directTurnRequests.length, 1);
     } finally {
-      if (tmuxSessionName) {
-        await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
-      }
+      await cleanupTestTmux();
       if (generatedThreadId) {
         cleanupCodexThreadArtifacts(generatedThreadId, generatedThreadFilePath);
       }
@@ -971,7 +1011,7 @@ describe('real codex tmux provider e2e', () => {
       TMUX_TMPDIR: process.env.TMUX_TMPDIR,
     };
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-codex-home-first-chat-'));
-    const tmuxTmpDir = createShortTmuxTempDirectory();
+    const tmuxTmpDir = testTmuxRoot;
     const proxy = await startLocalResponsesProxy();
     delete process.env.TMUX;
     delete process.env.TMUX_PANE;
@@ -1088,14 +1128,11 @@ describe('real codex tmux provider e2e', () => {
         ].join('\n'));
       }
     } finally {
-      if (tmuxSessionName) {
-        await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
-      }
+      await cleanupTestTmux();
       if (generatedThreadId) {
         cleanupCodexThreadArtifacts(generatedThreadId, generatedThreadFilePath);
       }
       removeRuntimeTestDirectory(codexHome);
-      removeRuntimeTestDirectory(tmuxTmpDir);
       await proxy.close().catch(() => undefined);
       for (const [key, value] of Object.entries(previousEnv)) {
         if (value === undefined) delete process.env[key];
@@ -1128,7 +1165,7 @@ describe('real codex tmux provider e2e', () => {
     };
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-codex-home-new-group-'));
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-codex-new-group-'));
-    const tmuxTmpDir = createShortTmuxTempDirectory();
+    const tmuxTmpDir = testTmuxRoot;
     const proxy = await startLocalResponsesProxy();
     delete process.env.TMUX;
     delete process.env.TMUX_PANE;
@@ -1253,15 +1290,12 @@ describe('real codex tmux provider e2e', () => {
         ].join('\n'));
       }
     } finally {
-      if (tmuxSessionName) {
-        await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
-      }
+      await cleanupTestTmux();
       if (generatedThreadId) {
         cleanupCodexThreadArtifacts(generatedThreadId, generatedThreadFilePath);
       }
       removeRuntimeTestDirectory(workDir);
       removeRuntimeTestDirectory(codexHome);
-      removeRuntimeTestDirectory(tmuxTmpDir);
       await proxy.close().catch(() => undefined);
       for (const [key, value] of Object.entries(previousEnv)) {
         if (value === undefined) delete process.env[key];
@@ -1436,9 +1470,7 @@ describe('real codex tmux provider e2e', () => {
         1, 'one long input must produce exactly one complete model request');
     } finally {
       tmuxCore.sendActions = originalSendActions;
-      if (tmuxSessionName) {
-        await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
-      }
+      await cleanupTestTmux();
       if (generatedThreadId) {
         cleanupCodexThreadArtifacts(generatedThreadId, generatedThreadFilePath);
       }
@@ -1600,9 +1632,7 @@ describe('real codex tmux provider e2e', () => {
       );
       assert.equal(session?.runtime?.codex?.threadId, generatedThreadId);
     } finally {
-      if (tmuxSessionName) {
-        await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
-      }
+      await cleanupTestTmux();
       if (generatedThreadId) {
         cleanupCodexThreadArtifacts(generatedThreadId, generatedThreadFilePath);
       }
