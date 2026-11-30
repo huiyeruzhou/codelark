@@ -250,6 +250,7 @@ export interface RunInteractiveMessageDeps {
     streamKey?: string;
   };
   onHostedAcpCardCheckpoint?: (turnId: string, card: AcpCardCheckpoint) => Promise<void> | void;
+  onHostedAcpTurnDetached?: (sessionId: string, turnId: string) => void;
   onHostedAcpTurnAck?: (turnId: string) => Promise<void> | void;
 }
 
@@ -634,7 +635,7 @@ export async function runInteractiveMessage(
   let runtimeMirrorActivated = false;
   let preparedPromptText: string | null = null;
   let activeHostedTurnId: string | undefined = deps.reattachAcpTurn?.turnId;
-  let detachedForBridgeShutdown = false;
+  let detachedFromHostedTurn = false;
   let lastSyncedCardSig = '';
   let cardCheckpointTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -846,7 +847,8 @@ export async function runInteractiveMessage(
       activeHostedTurnId = result.hostedTurnId;
     }
     if (result.detached || (taskAbort.signal.reason === BRIDGE_SHUTDOWN_REASON && activeHostedTurnId)) {
-      detachedForBridgeShutdown = true;
+      detachedFromHostedTurn = true;
+      if (activeHostedTurnId) deps.onHostedAcpTurnDetached?.(binding.bridgeSessionId, activeHostedTurnId);
       await syncHostedCardCheckpoint(true);
       shouldRecordHealthEnd = false;
       return;
@@ -934,7 +936,8 @@ export async function runInteractiveMessage(
       : undefined);
   } catch (error) {
     if (taskAbort.signal.reason === BRIDGE_SHUTDOWN_REASON && activeHostedTurnId) {
-      detachedForBridgeShutdown = true;
+      detachedFromHostedTurn = true;
+      if (activeHostedTurnId) deps.onHostedAcpTurnDetached?.(binding.bridgeSessionId, activeHostedTurnId);
       await syncHostedCardCheckpoint(true);
       shouldRecordHealthEnd = false;
       return;
@@ -985,8 +988,8 @@ export async function runInteractiveMessage(
       cardCheckpointTimer = null;
     }
     await streamingArtifacts?.close();
-    if (detachedForBridgeShutdown) {
-      // Leave the Feishu streaming card untouched so the restarted bridge can adopt it seamlessly.
+    if (detachedFromHostedTurn) {
+      // Leave the streaming card available for reconnection or restart adoption.
       endMessageUiOnce();
       externalTerminal.settleCompletion(false);
     } else if (useInteractiveStreamUi || (isRuntimeMirrorTurn && streamUi.shouldSkipTextDelivery())) {
@@ -1000,7 +1003,7 @@ export async function runInteractiveMessage(
       );
     }
 
-    if (!detachedForBridgeShutdown && activeHostedTurnId && deps.onHostedAcpTurnAck) {
+    if (!detachedFromHostedTurn && activeHostedTurnId && deps.onHostedAcpTurnAck) {
       const ackTurnId = activeHostedTurnId;
       const ackFn = deps.onHostedAcpTurnAck;
       const pendingDelivery = finalDeliveryCompletion as Promise<boolean> | null;

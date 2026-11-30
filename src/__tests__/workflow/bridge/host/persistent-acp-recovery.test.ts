@@ -87,6 +87,7 @@ it('recovers a failed attachment once, preserves the native input, and leaves pe
   assert(calls.every(call => call.reattachAcpTurnId === turn.turnId));
   assert.equal(nativePrompts, 1, 'attachment never repeats the native prompt');
   finishNative();
+  await until(() => !host.getCachedSession(sessionKey)?.activeTurnId);
   attached.enqueue(sseEvent('result', { outcome: 'completed' })); attached.close();
   await until(() => state.activeTasks.size === 0);
   // Simulate a terminal card still waiting for its delivery acknowledgement.

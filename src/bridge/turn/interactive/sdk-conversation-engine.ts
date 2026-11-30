@@ -127,7 +127,7 @@ export interface ConversationResult {
   tokenUsage: TokenUsage | null;
   hasError: boolean;
   outcome?: RuntimeTurnOutcome;
-  /** True when the bridge cleanly detached from a still-running persistent ACP host turn on shutdown. */
+  /** True when the observer detached from a persistent ACP turn for shutdown or connection recovery. */
   detached?: boolean;
   /** Durable turn ID on persistent `acp-host` when this turn ran on or re-attached to `acp-host`. */
   hostedTurnId?: string;

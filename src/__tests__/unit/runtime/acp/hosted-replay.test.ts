@@ -2,7 +2,7 @@ import '../../../setup/test-setup.js';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { consumeHostedAcpTurn } from '../../../../runtime/acp/hosted-session.js';
-import type { AcpHostClient } from '../../../../runtime/acp/host-client.js';
+import { AcpHostTransportError, type AcpHostClient } from '../../../../runtime/acp/host-client.js';
 import type { AcpTurnEvent, AcpTurnSnapshot } from '../../../../runtime/acp/host-protocol.js';
 
 for (const sameRead of [true, false]) it(`emits one replay barrier before live events (same socket read: ${sameRead})`, async () => {
@@ -44,4 +44,25 @@ it('releases recovery for an empty terminal snapshot', async () => {
     onSessionUpdate: () => {}, onServerRequest: async () => {}, onReplayComplete: () => { barriers++; },
   });
   assert.equal(result.status, 'completed'); assert.equal(barriers, 1);
+});
+
+for (const failure of ['disconnect', 'subscribe-timeout'] as const) it(`detaches the observer on ${failure} without inventing a native terminal outcome`, async () => {
+  let disconnected!: (error: Error) => void;
+  let cancellations = 0;
+  const turn = { turnId: 'running', lastSeq: 0, pendingRequests: [], status: 'running' } as unknown as AcpTurnSnapshot;
+  const host = {
+    connected: true,
+    onTurnEvent: () => () => {},
+    onDisconnect: (fn: typeof disconnected) => { disconnected = fn; return () => {}; },
+    subscribeTurn: async () => {
+      if (failure === 'subscribe-timeout') throw new AcpHostTransportError('fixture timeout');
+      setImmediate(() => disconnected(new Error('socket gone')));
+      return { turn };
+    },
+    cancelTurn: async () => { cancellations++; },
+    unsubscribeTurn: async () => ({ ok: true }),
+  } as unknown as AcpHostClient;
+  const result = await consumeHostedAcpTurn(host, turn, { onSessionUpdate() {}, onServerRequest: async () => {} });
+  assert.equal(result.status, 'detached');
+  assert.equal(cancellations, 0, 'losing the observer must not cancel native execution');
 });

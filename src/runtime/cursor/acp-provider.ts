@@ -14,6 +14,7 @@ import { assertCursorAcpRestrictiveResume, cursorAcpSessionStorePath } from './a
 import { readCursorNativeTodos } from './cli-store.js';
 import { CursorAcpClient, resolveCursorAcpExecutable, type CursorAcpClientOptions, type CursorAcpMessage } from './acp-client.js';
 import {
+  AcpHostTransportError,
   getSharedAcpHostClient,
   peekSharedAcpHostClient,
   tryConnectExistingAcpHost,
@@ -860,7 +861,7 @@ export class CursorAcpProvider implements LLMProvider {
     const pendingPerms = this.pendingPerms;
     const options = this.options;
     let activeHost: AcpHostClient | undefined;
-    let activeTurnId: string | undefined;
+    let activeTurnId: string | undefined = params.reattachAcpTurnId;
 
     return new ReadableStream<string>({
       async start(controller) {
@@ -897,7 +898,7 @@ export class CursorAcpProvider implements LLMProvider {
           const host = options.hostClient || (params.reattachAcpTurnId
             ? await tryConnectExistingAcpHost()
             : await getSharedAcpHostClient());
-          if (!host) throw new Error('待续接的 Cursor ACP 后台暂时无法连接。');
+          if (!host) throw new AcpHostTransportError('待续接的 Cursor ACP 后台暂时无法连接。');
           activeHost = host;
           if (!params.reattachAcpTurnId && isCursorControlPrompt(params.prompt)
             && !(await host.hello()).capabilities?.cursorCommands) {
@@ -1307,6 +1308,10 @@ export class CursorAcpProvider implements LLMProvider {
             return;
           }
         } catch (error) {
+          if (activeTurnId && error instanceof AcpHostTransportError) {
+            emit('result', { detached: true, hosted_turn_id: activeTurnId });
+            return;
+          }
           emit('error', errorMessage(error));
           emit('result', {
             ...(params.cursorSessionId ? { session_id: params.cursorSessionId } : {}),

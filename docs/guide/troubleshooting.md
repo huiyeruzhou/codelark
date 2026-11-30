@@ -112,6 +112,18 @@ tmux 服务端会长期驻留；更新磁盘上的客户端不会自动升级已
 - `card.update:streaming_refresh`
 - `Streaming card perf summary`
 
+## Bridge 很卡，但主机内存看起来充足
+
+容器中的 `free`、`nproc` 可能显示宿主机资源；先核实际 CPU 和内存配额。cgroup v2 查看 `cpu.max`、`cpu.stat`、`memory.max`、`memory.current`；v1 查看对应 cpu/memory 控制器的 quota、period、stat 和 limit/usage。CPU quota 除以 period 才是可用核数。
+
+同时对照 Bridge 日志中的 `perf.event_loop.stall` 和 `perf.feishu.request`。本机事件循环持续停顿时，飞书请求超时也可能来自本地无法及时处理响应，不能直接归因飞书网络。若 `cpu.stat` 的节流周期持续增长，且 Bridge 的 `/proc/<pid>/schedstat` 显示大量调度等待，应限制本地验证/计算任务的总并行 CPU 使用，为交互进程保留余量。设置启动器及现有子进程的 CPU 亲和性可以让后续子进程继承；单独降低 nice 值不能保证在共享 quota 下留出 CPU。先核进程与任务归属并保存原设置，不凭父进程为 1 就杀掉后台任务。
+
+## Cursor ACP 提示上一轮尚未确认结束
+
+这表示独立 ACP Host 仍拥有上一轮执行权。Bridge 重启或暂时断连不会结束 Cursor/豆包的原生轮次；接管查询超时也不等于任务失败。CodeLark 保留原轮次归属并自动重新接管，期间 `/loop` 不提交下一轮、不累计原生任务失败次数。原轮在断连期间完成时，仍会恢复其完成结果和卡片。
+
+人工新消息会先请求取消仍在运行的原轮，收到取消确认后再提交一次。无需删除 socket、清空会话或反复发送相同输入。若持续无法接管，检查 ACP Host 的连接和上述 CPU 节流/事件循环日志；恢复传输不应靠放开并发执行保护来实现。
+
 ## 命令被当成 slash 命令
 
 发送以 `/` 开头的普通文本时，在前面多加一个 `/`：

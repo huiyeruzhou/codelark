@@ -1,4 +1,4 @@
-import type { AcpHostClient } from './host-client.js';
+import { AcpHostTransportError, type AcpHostClient } from './host-client.js';
 import {
   isAcpTurnActiveStatus,
   type AcpPendingServerRequest,
@@ -125,12 +125,10 @@ export async function consumeHostedAcpTurn(
   };
 
   const unsubEvents = host.onTurnEvent(turnId, handleEvent);
-  const unsubDisconnect = host.onDisconnect((error) => {
-    if (hooks.abortSignal?.aborted && hooks.abortSignal.reason === BRIDGE_SHUTDOWN_REASON) {
-      finish({ status: 'detached', nativeSessionId: initialTurn.nativeSessionId });
-      return;
-    }
-    finish({ status: 'failed', error: error.message, nativeSessionId: initialTurn.nativeSessionId });
+  const unsubDisconnect = host.onDisconnect(() => {
+    // The independent host still owns execution. Reconnect to this turn, never
+    // report its observer failure as a completed iteration or replay its prompt.
+    finish({ status: 'detached', nativeSessionId: initialTurn.nativeSessionId });
   });
 
   const onAbort = (): void => {
@@ -142,7 +140,7 @@ export async function consumeHostedAcpTurn(
     }
     void host.cancelTurn({ turnId, cancelTimeoutMs: hooks.cancelTimeoutMs }).catch((error) => {
       finish({
-        status: 'failed',
+        status: error instanceof AcpHostTransportError ? 'detached' : 'failed',
         error: error instanceof Error ? error.message : String(error),
         nativeSessionId: initialTurn.nativeSessionId,
       });
@@ -180,6 +178,9 @@ export async function consumeHostedAcpTurn(
       }
     }
     return await ended;
+  } catch (error) {
+    if (error instanceof AcpHostTransportError) return { status: 'detached', nativeSessionId: initialTurn.nativeSessionId };
+    throw error;
   } finally {
     hooks.abortSignal?.removeEventListener('abort', onAbort);
     unsubEvents();

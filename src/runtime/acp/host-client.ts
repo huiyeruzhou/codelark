@@ -81,6 +81,9 @@ function connectSocket(socketPath: string, timeoutMs = 2_000): Promise<net.Socke
   });
 }
 
+/** A lost observer connection is not a terminal result from the native turn. */
+export class AcpHostTransportError extends Error {}
+
 export class AcpHostClient {
   private sequence = 0;
   private pending = new Map<number, {
@@ -99,7 +102,7 @@ export class AcpHostClient {
     socket.setEncoding('utf8');
     socket.on('data', (chunk: string) => this.receive(chunk));
     socket.on('error', (error) => this.handleDisconnect(error instanceof Error ? error : new Error(String(error))));
-    socket.on('close', () => this.handleDisconnect(new Error('ACP Host 连接已关闭。')));
+    socket.on('close', () => this.handleDisconnect(new AcpHostTransportError('ACP Host 连接已关闭。')));
   }
 
   get connected(): boolean {
@@ -136,14 +139,14 @@ export class AcpHostClient {
 
   request<T = unknown>(method: string, params?: unknown, timeoutMs = 30_000): Promise<T> {
     if (this.failure || this.socket.destroyed) {
-      return Promise.reject(this.failure || new Error('ACP Host 连接已关闭。'));
+      return Promise.reject(this.failure || new AcpHostTransportError('ACP Host 连接已关闭。'));
     }
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs > 0
         ? setTimeout(() => {
           this.pending.delete(id);
-          reject(new Error(`ACP Host 请求超时：${method}`));
+          reject(new AcpHostTransportError(`ACP Host 请求超时：${method}`));
         }, timeoutMs)
         : undefined;
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject, timer });
@@ -308,6 +311,7 @@ export class AcpHostClient {
 
   private handleDisconnect(error: Error): void {
     if (this.failure) return;
+    error = error instanceof AcpHostTransportError ? error : new AcpHostTransportError(error.message, { cause: error });
     this.failure = error;
     for (const pending of this.pending.values()) {
       if (pending.timer) clearTimeout(pending.timer);

@@ -1927,6 +1927,7 @@ const INTERACTIVE_RUNTIME = createInteractiveRuntime(getState, {
   getStore: () => getBridgeContext().store,
   nowIso,
   getExternalThreadActivity: (session) => {
+    if (hasUnsettledHostedAcpTurn(session.id)) return peekSharedAcpHostClient() ? 'active' : 'unknown';
     if (session.runtime?.codex?.appServerEndpoint) {
       const handle = getCodexAppServerSession(session.id);
       // A configured endpoint is not a native thread. New/temporary chats have
@@ -1938,7 +1939,7 @@ const INTERACTIVE_RUNTIME = createInteractiveRuntime(getState, {
     }
     const state = getState();
     const runtime = getSessionActiveRuntime(session) || 'codex';
-    // ACP has one bridge-owned executor; it has no external TUI writer to probe.
+    // Hosted ACP activity is checked above; it has no external TUI writer to probe.
     if (runtime === 'cursor' && resolveEffectiveRuntimeProvider(session).provider === 'acp' && resolveCursorTransport(session) !== 'desktop') return 'idle';
     const subscriptions = runtime === 'claude' ? state.claudeMirrorSubscriptions
       : runtime === 'kimi' ? state.kimiMirrorSubscriptions
@@ -2866,6 +2867,13 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
   pendingCursorAcpInputs.set(sessionId, entry);
   INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
   entry.completion = INTERACTIVE_RUNTIME.processWithSessionLock(sessionId, async () => {
+    if (hasUnsettledHostedAcpTurn(sessionId)) {
+      const host = peekSharedAcpHostClient() || await tryConnectExistingAcpHost();
+      if (!host) throw new Error('ACP 后台暂时无法连接，消息尚未提交。');
+      const runtime = getSessionActiveRuntime(getBridgeContext().store.getSession(sessionId));
+      await host.cancelTurn({ sessionKey: `${runtime}:${sessionId}` });
+      pendingAcpRecoveries.delete(sessionId);
+    }
     // Keep one queue owner through every command boundary. A new steer must
     // cancel whichever batch is running, including a goal continuation/compact.
     while (entry.messages.length) {
@@ -3874,7 +3882,7 @@ function stopAllThenTasks(): void {
 function isThenSessionReadyForPrompt(sessionId: string): boolean {
   const session = getBridgeContext().store.getSession(sessionId);
   if (!session) return true;
-  if (session.pending_user_input) return false;
+  if (session.pending_user_input || hasUnsettledHostedAcpTurn(sessionId)) return false;
   if (session.runtime?.codex?.appServerEndpoint
     && (getSessionCodexThreadId(session) || getCodexAppServerSession(sessionId))) {
     const handle = getCodexAppServerSession(sessionId);
@@ -3900,6 +3908,7 @@ function recordInteractiveHealthEndAndScheduleThen(
     const snapshot = handle?.lifecycle.snapshot(handle.threadId);
     if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle' || snapshot.submission) return;
   }
+  if (hasUnsettledHostedAcpTurn(sessionId)) return;
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(sessionId, outcome, detail);
 }
 
@@ -4292,6 +4301,7 @@ async function sendAgentMessageToSession(options: {
     listInteractiveTurnBindings: (channelType) => getBridgeContext().store.listChannelChats(channelType),
     codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
     onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+    onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
     onHostedAcpTurnAck: ackHostedAcpTurn,
     nowMs: () => Date.now(),
   });
@@ -5843,6 +5853,7 @@ async function handleMessage(
       listInteractiveTurnBindings: (channelType) => store.listChannelChats(channelType),
       codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
       onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+      onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
       onHostedAcpTurnAck: ackHostedAcpTurn,
     });
   } finally {
@@ -5864,6 +5875,15 @@ async function ackHostedAcpTurn(turnId: string): Promise<void> {
 
 let persistentAcpScan: Promise<void> | null = null;
 const reattachingAcpTurns = new Set<string>();
+// Survives a failed observer attempt. Cleared only by a native terminal result
+// (or confirmed cancellation), not by release of the local session executor.
+const pendingAcpRecoveries = new Map<string, string>();
+
+function hasUnsettledHostedAcpTurn(sessionId: string): boolean {
+  if (pendingAcpRecoveries.has(sessionId)) return true;
+  const host = peekSharedAcpHostClient();
+  return ['cursor', 'doubao'].some(runtime => Boolean(host?.getCachedSession(`${runtime}:${sessionId}`)?.activeTurnId));
+}
 
 function schedulePersistentAcpTurnReattachments(activeOnly = false): Promise<void> {
   if (persistentAcpScan) return persistentAcpScan;
@@ -5876,18 +5896,33 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
   if (process.env.CODELARK_ACP_HOST_DISABLE === '1') return;
   const host = await tryConnectExistingAcpHost();
   if (!host?.connected) return;
-  const unackedTurns = await host.listUnackedTurns().catch(() => []);
-  if (unackedTurns.length === 0) return;
-
+  // A failed query is unknown, not an empty host. Keep recovery ownership.
+  const unackedTurns = await host.listUnackedTurns();
   const state = getState();
   if (!state.running) return;
+  for (const [sessionId, turnId] of pendingAcpRecoveries) {
+    if (reattachingAcpTurns.has(turnId) || state.activeTasks.has(sessionId)
+      || unackedTurns.some(turn => turn.turnId === turnId)) continue;
+    const turn = await host.getTurn(turnId);
+    if (turn && !turn.acked) {
+      unackedTurns.push(turn);
+      continue;
+    }
+    // A host restart can lose the old in-memory turn; confirmed absence must
+    // release the gate too. Transport errors above deliberately do not.
+    pendingAcpRecoveries.delete(sessionId);
+    recordInteractiveHealthEndAndScheduleThen(sessionId,
+      turn?.status === 'completed' ? 'completed' : turn?.status === 'aborted' ? 'aborted' : 'failed',
+      turn?.error || (!turn ? 'ACP 后台已不再保留上一轮执行记录。' : undefined));
+  }
+  if (unackedTurns.length === 0) return;
   const { store } = getBridgeContext();
   const displayService = new ThreadDisplayService(store);
 
   for (const turn of unackedTurns) {
-    // Terminal delivery is adopted at startup only. Periodic recovery must not
-    // race a normal turn's pending final card delivery and acknowledgement.
-    if (activeOnly && !isAcpTurnActiveStatus(turn.status)) continue;
+    // Only adopt terminal turns periodically when an observer was lost. Normal
+    // final card delivery and acknowledgement still belong to their live runner.
+    if (activeOnly && !isAcpTurnActiveStatus(turn.status) && pendingAcpRecoveries.get(turn.bridgeSessionId) !== turn.turnId) continue;
     if (reattachingAcpTurns.has(turn.turnId) || state.activeTasks.has(turn.bridgeSessionId)) continue;
     const binding = (turn.meta.channelType && turn.meta.chatId
       ? store.getChannelChat(turn.meta.channelType, turn.meta.chatId)
@@ -5929,6 +5964,7 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       lastSeq: turn.lastSeq,
     });
 
+    pendingAcpRecoveries.set(turn.bridgeSessionId, turn.turnId);
     reattachingAcpTurns.add(turn.turnId);
     const jobPromise = INTERACTIVE_RUNTIME.processWithSessionLock(
       binding.bridgeSessionId,
@@ -5947,7 +5983,11 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
           recordInteractiveStreamUiSnapshot: (sessionId, snapshot) => {
             SESSION_HEALTH_RUNTIME.recordStructuredStreamUi(sessionId, snapshot);
           },
-          recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
+          recordInteractiveHealthEnd: (sessionId, outcome, detail) => {
+            if (!host.connected || host.getCachedSession(turn.sessionKey)?.activeTurnId === turn.turnId) return;
+            if (pendingAcpRecoveries.get(sessionId) === turn.turnId) pendingAcpRecoveries.delete(sessionId);
+            recordInteractiveHealthEndAndScheduleThen(sessionId, outcome, detail);
+          },
           beginMirrorSuppression,
           claimDirectMirrorTurn,
           abortMirrorSuppression,
@@ -5984,6 +6024,7 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
           listInteractiveTurnBindings: (channelType) => store.listChannelChats(channelType),
           codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
           onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+          onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
           onHostedAcpTurnAck: ackHostedAcpTurn,
           reattachAcpTurn: {
             turnId: turn.turnId,
@@ -6126,6 +6167,7 @@ function resetStateForTests(): void {
   state.loopAborts.clear();
   state.activeTasks.clear();
   pendingCursorAcpInputs.clear();
+  pendingAcpRecoveries.clear();
   clearCursorAcpQuestions();
   stopAllEveryTasks();
   stopAllConditionMonitors();

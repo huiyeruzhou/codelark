@@ -9,6 +9,7 @@ import type { PendingPermissions } from '../permission-gateway.js';
 import { sseEvent } from '../sse.js';
 import { AcpClient, type AcpClientOptions, type AcpConnection, type AcpMessage } from '../acp/client.js';
 import {
+  AcpHostTransportError,
   getSharedAcpHostClient,
   peekSharedAcpHostClient,
   tryConnectExistingAcpHost,
@@ -761,7 +762,7 @@ export class DoubaoAcpProvider implements LLMProvider {
     const pendingPerms = this.pendingPerms;
     const options = this.options;
     let activeHost: AcpHostClient | undefined;
-    let activeTurnId: string | undefined;
+    let activeTurnId: string | undefined = params.reattachAcpTurnId;
 
     return new ReadableStream<string>({
       async start(controller) {
@@ -798,7 +799,7 @@ export class DoubaoAcpProvider implements LLMProvider {
           const host = options.hostClient || (params.reattachAcpTurnId
             ? await tryConnectExistingAcpHost()
             : await getSharedAcpHostClient());
-          if (!host) throw new Error('待续接的豆包 ACP 后台暂时无法连接。');
+          if (!host) throw new AcpHostTransportError('待续接的豆包 ACP 后台暂时无法连接。');
           activeHost = host;
           const sessionKey = makeAcpSessionKey('doubao', params.sessionId);
           const cwd = path.resolve(params.workingDirectory || process.cwd());
@@ -1164,6 +1165,10 @@ export class DoubaoAcpProvider implements LLMProvider {
             return;
           }
         } catch (error) {
+          if (activeTurnId && error instanceof AcpHostTransportError) {
+            emit('result', { detached: true, hosted_turn_id: activeTurnId });
+            return;
+          }
           emit('error', errorMessage(error));
           emit('result', {
             ...(params.doubaoSessionId ? { session_id: params.doubaoSessionId } : {}),

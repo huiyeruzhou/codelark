@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
 import { acpHostEndpoint, type AcpRuntimeKind } from '../../../../runtime/acp/host-protocol.js';
-import { detachSharedAcpHostClient, tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
+import { AcpHostTransportError, detachSharedAcpHostClient, tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
 import { CursorAcpProvider } from '../../../../runtime/cursor/acp-provider.js';
 import { DoubaoAcpProvider } from '../../../../runtime/doubao/acp-provider.js';
 
@@ -80,4 +80,24 @@ for (const runtime of ['cursor', 'doubao'] as const) it(`reattaches ${runtime} w
   assert.match(await output, /completed/);
   assert.equal(promptCount(), 1, 'recovery must not repeat the original input');
   assert.deepEqual(await client.ackTurn(turn.turnId), { ok: true });
+});
+
+for (const runtime of ['cursor', 'doubao'] as const) it(`preserves ${runtime} turn ownership when its initial recovery lookup times out`, async t => {
+  const { client, turn, release, home, promptCount } = await runningTurn(t, runtime);
+  const getTurn = client.getTurn.bind(client);
+  let fail = true;
+  t.mock.method(client, 'getTurn', async (id: string) => {
+    if (fail) { fail = false; throw new AcpHostTransportError('fixture get timeout'); }
+    return getTurn(id);
+  });
+  const provider = runtime === 'cursor' ? new CursorAcpProvider(undefined, { hostClient: client }) : new DoubaoAcpProvider(undefined, { hostClient: client });
+  const params = { sessionId: 'recovery', prompt: 'original input', workingDirectory: home, reattachAcpTurnId: turn.turnId };
+  let first = ''; for await (const chunk of provider.streamChat(params)) first += chunk;
+  const events = first.trim().split('\n').map(line => JSON.parse(line.slice('data: '.length)));
+  const result = JSON.parse(events.find(event => event.type === 'result').data);
+  assert.equal(result.detached, true); assert.equal(result.hosted_turn_id, turn.turnId);
+  assert(!events.some(event => event.type === 'error')); assert.equal(promptCount(), 1);
+  release();
+  let recovered = ''; for await (const chunk of provider.streamChat(params)) recovered += chunk;
+  assert.match(recovered, /completed/); assert.equal(promptCount(), 1);
 });
