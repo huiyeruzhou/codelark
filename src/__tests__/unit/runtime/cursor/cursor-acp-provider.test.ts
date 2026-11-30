@@ -11,6 +11,10 @@ import type { CursorAcpMessage } from '../../../../runtime/cursor/acp-client.js'
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
 import { buildToolProgressBlocks } from '../../../../shared/progress/tool-rendering.js';
 import { buildTaskProgressMarkdown } from '../../../../channels/feishu/markdown.js';
+import { cursorLoginManager } from '../../../../runtime/cursor/login.js';
+import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
+import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
+import { tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
 
 class FakeAcp {
   connected = true;
@@ -157,13 +161,74 @@ describe('Cursor ACP direct provider', () => {
 
   }
 
-  for(const reason of ['authentication','unfinished tool','resource exhausted with unfinished tool']) it(`does not retry ${reason}`,async()=>{
+  for(const reason of ['authentication','unfinished tool','resource exhausted with unfinished tool']) it(`does not retry ${reason}`,async t=>{
+    t.mock.method(cursorLoginManager, 'wait', async () => { throw new Error('login canceled'); });
     const {client,provider,sessionId}=setup();client.onPrompt=()=>{
       if(reason.includes('unfinished tool'))client.update({sessionUpdate:'tool_call',toolCallId:'pending',kind:'execute'});
       nativeError(client,reason==='authentication'?'[unauthenticated] Backend rejected authentication.':reason.startsWith('resource')?'RetriableError: [resource_exhausted] Error':transient);
     };
     const events=await collect(provider.streamChat({sessionId,prompt:'original'}));
     assert.equal(client.count,1);assert.equal(events.find(e=>e.type==='result')?.data.outcome,'failed');
+  });
+
+  it('recovers an expired login once in the same native session without replaying the accepted input', async t => {
+    const clients: FakeAcp[] = [];
+    let logins = 0;
+    t.mock.method(cursorLoginManager, 'wait', async (_exe: string, notify: (url: string) => void) => {
+      logins++;
+      assert.equal(clients[0].connected, false, 'failed executor must be disposed before login');
+      notify('https://cursor.com/loginDeepControl?challenge=test&uuid=test');
+    });
+    const provider = new CursorAcpProvider(undefined, { clientFactory: async () => {
+      const client = new FakeAcp();
+      client.onPrompt = () => {
+        client.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: clients.length === 1 ? 'Please sign in to continue' : '恢复完成' } });
+        client.end();
+      };
+      clients.push(client); return client;
+    } });
+    let accepted = 0;
+    const events = await collect(provider.streamChat({ sessionId: randomUUID(), prompt: '执行一次操作', onInputAccepted: () => accepted++ }));
+    assert.equal(logins, 1); assert.equal(accepted, 1); assert.equal(clients.length, 2);
+    assert.equal(clients[1].nativeId, clients[0].nativeId);
+    assert.match(clients[1].calls.find(c => c.method === 'session/prompt')!.params.prompt[0].text, /不要重复已完成/);
+    assert.equal(events.filter(e => e.type === 'result').length, 1);
+    assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
+    assert(events.some(e => e.type === 'history_item' && /点击登录 Cursor/.test(e.data.content)));
+    assert(!events.some(e => e.type === 'error'));
+  });
+
+  for (const action of ['interrupt', 'close'] as const) it(`cancels login waiting on ${action} without submitting a continuation`, async t => {
+    let started!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    t.mock.method(cursorLoginManager, 'wait', async (_exe: string, _notify: (url: string) => void, signal?: AbortSignal) => {
+      started();
+      await new Promise<void>((_resolve, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true }));
+    });
+    const { client, provider, sessionId } = setup();
+    client.onPrompt = () => nativeError(client, '[unauthenticated] Login required');
+    const result = collect(provider.streamChat({ sessionId, prompt: 'original' }));
+    await waiting;
+    assert.equal(getCursorAcpSessionActivity(sessionId), 'active');
+    if (action === 'interrupt') assert.equal(await interruptCursorAcpSession(sessionId), true);
+    else await closeCursorAcpSession(sessionId);
+    const events = await result;
+    assert.equal(client.count, 1);
+    assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'aborted');
+  });
+
+  it('does not repeatedly open login when fresh authentication is still rejected', async t => {
+    let logins = 0;
+    t.mock.method(cursorLoginManager, 'wait', async () => { logins++; });
+    const clients: FakeAcp[] = [];
+    const provider = new CursorAcpProvider(undefined, { clientFactory: async () => {
+      const client = new FakeAcp();
+      client.onPrompt = () => nativeError(client, '[unauthenticated] Login required');
+      clients.push(client); return client;
+    } });
+    const events = await collect(provider.streamChat({ sessionId: randomUUID(), prompt: 'original' }));
+    assert.equal(logins, 1); assert.equal(clients.length, 2);
+    assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'failed');
   });
 
   for (const failure of [transient, 'RetriableError: [resource_exhausted] Error']) it(`cancels ${failure} backoff and accepts the next user input without stale continuation`, async()=>{
@@ -757,4 +822,39 @@ it('never sends compact or goal to an old active ACP host without command suppor
     const events = await collect(provider.streamChat({ sessionId: randomUUID(), prompt }));
     assert.match(String(events.find(e => e.type === 'error')?.data), /本条命令未执行/);
   }
+});
+
+for (const reattach of [false, true]) it(`hosted ACP resumes after login, including a Bridge reattachment (${reattach})`, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-login-'));
+  const clients: FakeAcp[] = [];
+  const server = await startAcpHostServer({ socketPath: acpHostEndpoint(home), clientFactory: async () => {
+    const client = new FakeAcp();
+    client.onPrompt = () => {
+      client.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: clients.length === 1 ? 'Please sign in to continue' : '已恢复原会话' } });
+      client.end();
+    };
+    clients.push(client); return client;
+  } });
+  const host = await tryConnectExistingAcpHost(home); assert(host);
+  t.after(async () => { host.detach(); await server.close(true); fs.rmSync(home, { recursive: true, force: true }); });
+  let logins = 0;
+  t.mock.method(cursorLoginManager, 'wait', async () => { logins++; assert.equal(clients[0].connected, false); });
+  const sessionId = randomUUID(), sessionKey = `cursor:${sessionId}`;
+  let reattachAcpTurnId: string | undefined;
+  if (reattach) {
+    await host.ensureSession({ sessionKey, runtime: 'cursor', bridgeSessionId: sessionId,
+      executable: 'fixture', args: [], cwd: home, label: 'Cursor ACP', fingerprint: 'before-restart',
+      initializeParams: { protocolVersion: 1 } });
+    reattachAcpTurnId = (await host.startTurn({ sessionKey, prompt: [{ type: 'text', text: '执行一次' }],
+      meta: { runtime: 'cursor', bridgeSessionId: sessionId } })).turn.turnId;
+  }
+  const provider = new CursorAcpProvider(undefined, { hostClient: host, executable: 'fixture' });
+  const events = await collect(provider.streamChat({ sessionId, prompt: '执行一次', workingDirectory: home, reattachAcpTurnId }));
+  assert.equal(logins, 1); assert.equal(clients.length, 2);
+  assert.equal(clients[1].nativeId, clients[0].nativeId);
+  assert.equal(clients[0].calls.filter(c => c.method === 'session/prompt').length, 1);
+  assert.match(clients[1].calls.find(c => c.method === 'session/prompt')!.params.prompt[0].text, /不要重复已完成/);
+  assert.equal(events.filter(e => e.type === 'result').length, 1);
+  assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
+  assert.equal((await host.listUnackedTurns()).length, 1, 'settled authentication failure must be acknowledged before continuing');
 });

@@ -33,7 +33,7 @@ function fields(bytes: Uint8Array): Map<number, Buffer[]> {
 const get = (bytes: Uint8Array, no: number) => fields(bytes).get(no)?.[0] || Buffer.alloc(0);
 export interface FakeCursorAnswer { questionId: string; selectedOptionIds: string[]; freeformText: string }
 export type FakeCursorStreamEvent = { type: 'text'; text: string }
-  | { type: 'transport_error'; message: string; code?: 'canceled' | 'resource_exhausted' }
+  | { type: 'transport_error'; message: string; code?: 'canceled' | 'resource_exhausted' | 'unauthenticated' }
   | { type: 'execute_shell'; id: string; command: string; cwd: string }
   | { type: 'tool_started' | 'tool_completed'; id: string; command: string; output?: string };
 export interface FakeCursorModel {

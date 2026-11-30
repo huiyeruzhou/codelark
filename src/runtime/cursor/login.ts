@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 
 export const CURSOR_AUTH_FAILURE = /Authentication (?:failed|required|error)|(?:credentials|API key).*(?:invalid|expired)|Press any key to log in/i;
+export const CURSOR_ACP_AUTH_FAILURE = /\[unauthenticated\]|authentication (?:required|failed)|not logged in|login required|please sign in to continue/i;
 export class CursorLoginError extends Error {}
 
 /** Only forward the official browser challenge, never CLI output or credentials. */
@@ -26,20 +27,20 @@ interface LoginAttempt {
 export class CursorLoginManager {
   private attempts = new Map<string, LoginAttempt>();
 
-  constructor(private launch: (executable: string) => ChildProcess = executable => spawn(executable, ['login'], {
-    env: { ...process.env, NO_OPEN_BROWSER: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  constructor(private launch: (executable: string, env: NodeJS.ProcessEnv) => ChildProcess = (executable, env) => spawn(executable, ['login'], {
+    env: { ...env, NO_OPEN_BROWSER: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   })) {}
 
-  async wait(executable: string, notify: (url: string) => void, signal?: AbortSignal): Promise<void> {
+  async wait(executable: string, notify: (url: string) => void, signal?: AbortSignal, env = process.env): Promise<void> {
     signal?.throwIfAborted();
-    if (process.env.CURSOR_API_KEY || process.env.CURSOR_AUTH_TOKEN) {
-      throw new CursorLoginError('Cursor 的环境变量认证失效；请更新 CURSOR_API_KEY / CURSOR_AUTH_TOKEN。网页登录无法覆盖这些变量，本条消息尚未发送。');
+    if (env.CURSOR_API_KEY || env.CURSOR_AUTH_TOKEN) {
+      throw new CursorLoginError('Cursor 的环境变量认证失效；请更新 CURSOR_API_KEY / CURSOR_AUTH_TOKEN。网页登录无法覆盖这些变量，本轮未完成。');
     }
-    const key = JSON.stringify([executable, process.env.HOME, process.env.USERPROFILE,
-      process.env.CURSOR_CONFIG_DIR, process.env.CURSOR_DATA_DIR, process.env.XDG_CONFIG_HOME]);
+    const key = JSON.stringify([executable, env.HOME, env.USERPROFILE,
+      env.CURSOR_CONFIG_DIR, env.CURSOR_DATA_DIR, env.XDG_CONFIG_HOME]);
     let attempt = this.attempts.get(key);
     if (!attempt) {
-      const child = this.launch(executable);
+      const child = this.launch(executable, env);
       const listeners = new Set<(url: string) => void>();
       const created: LoginAttempt = { child, listeners, done: Promise.resolve() };
       let output = '';
@@ -57,7 +58,7 @@ export class CursorLoginManager {
         child.stdout?.on('data', read); child.stderr?.on('data', read);
         child.once('error', () => reject(new CursorLoginError('无法启动 Cursor 官方登录进程；请检查 agent 是否可执行。')));
         child.once('close', code => code === 0 ? resolve()
-          : reject(new CursorLoginError('Cursor 登录未完成或已过期；本条消息尚未发送，再次发送消息可重新发起登录。')));
+          : reject(new CursorLoginError('Cursor 登录未完成或已过期；本轮未完成，再次发送消息可重新发起登录。')));
       }).finally(() => { if (this.attempts.get(key) === created) this.attempts.delete(key); });
       this.attempts.set(key, created);
       attempt = created;

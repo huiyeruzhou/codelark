@@ -19,6 +19,10 @@ import { consumeSseEvents } from '../../../../runtime/sse-stream-decoder.js';
 import { normalizeReasoningEffort, normalizeSandboxMode } from '../../../../runtime/options.js';
 import { initBridgeTestContext } from '../../../helpers/bridge/test-bridge-utils.js';
 import { createConfigService } from '../../../../configuration/service.js';
+import { cursorLoginManager } from '../../../../runtime/cursor/login.js';
+import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
+import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
+import { tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
 
 function deferred() {
   let resolve!: () => void;
@@ -44,6 +48,46 @@ const realExecutable = () => process.env.CODELARK_REAL_CURSOR_E2E_EXECUTABLE || 
   path.join(process.env.CODELARK_TEST_ORIGINAL_HOME || os.homedir(), '.local/bin/cursor-agent'),
   path.join(process.env.CODELARK_TEST_ORIGINAL_HOME || os.homedir(), '.local/bin/agent'),
 ].find(candidate => fs.existsSync(candidate));
+
+for (const hosted of [false, true]) it(`real Cursor ACP recovers expired authentication without repeating a completed operation (${hosted})`, { timeout: 60_000 }, async t => {
+  const executable = realExecutable(); if (!executable) { t.skip('real Cursor CLI not installed'); return; }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-cursor-login-'));
+  const marker = path.join(root, 'side-effect');
+  let authorized = false, logins = 0;
+  const backend = await startFakeCursorBackend({ persistConversationSteps: true, call(prompt) {
+    if (!authorized) return { final: 'unreachable', stream: (async function* (): AsyncGenerator<FakeCursorStreamEvent> {
+      yield { type: 'execute_shell', id: 'write-before-expiry', command: `printf once >> ${marker}`, cwd: root };
+      yield { type: 'transport_error', code: 'unauthenticated', message: 'Please sign in to continue' };
+    })() };
+    assert.match(prompt, /不要重复已完成/);
+    return { final: 'AUTH_RECOVERED' };
+  } });
+  t.mock.method(cursorLoginManager, 'wait', async (_executable: string, notify: (url: string) => void) => {
+    logins++; notify('https://cursor.com/loginDeepControl?challenge=isolated-test&uuid=isolated-test');
+    authorized = true;
+  });
+  const env = { ...process.env, HOME: root, USERPROFILE: root, CURSOR_CONFIG_DIR: path.join(root, 'config'),
+    CURSOR_DATA_DIR: path.join(root, 'data'), CURSOR_API_KEY: undefined, CURSOR_AUTH_TOKEN: undefined, NODE_OPTIONS: undefined };
+  const server = hosted ? await startAcpHostServer({ socketPath: acpHostEndpoint(root) }) : undefined;
+  const hostClient = hosted ? (await tryConnectExistingAcpHost(root))! : undefined;
+  const provider = new CursorAcpProvider(undefined, { executable, args: backend.args, env, useHost: hosted, hostClient });
+  const sessionId = randomUUID();
+  try {
+    const run = observe(provider.streamChat({ sessionId, prompt: 'one operation', workingDirectory: root,
+      cursorForce: true, model: 'regression-fake' }));
+    await run.done;
+    assert.equal(run.events.find(e => e.type === 'result')?.data.outcome, 'completed', JSON.stringify(run.events));
+    assert.match(text(run.events), /AUTH_RECOVERED/);
+    assert.equal(logins, 1); assert.equal(backend.prompts.length, 2);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'once');
+    const nativeIds = run.events.filter(e => e.type === 'status' && e.data.session_id).map(e => e.data.session_id);
+    assert(nativeIds.length >= 2); assert.equal(new Set(nativeIds).size, 1);
+    assert.equal(run.events.filter(e => e.type === 'result').length, 1);
+  } finally {
+    await closeCursorAcpSession(sessionId); hostClient?.detach(); await server?.close(true);
+    await backend.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 for (const code of ['canceled', 'resource_exhausted'] as const) it(`real Cursor ACP recovers ${code}, exhausts bounded retries, and never repeats a completed side effect`, {timeout:60_000}, async t=>{
   const executable=realExecutable();if(!executable){t.skip('real Cursor CLI not installed');return;}
@@ -144,7 +188,7 @@ it('real Cursor ACP streams before persistence, cancels, preserves consecutive i
     assert.deepEqual(backend.shellResults, [{ command: 'printf ACP_TOOL', stdout: 'ACP_TOOL', stderr: '', exitCode: 0 }], 'the real CLI must execute the model-requested shell command');
     checkpoint.resolve(); await first.done;
     assert.ok(fs.existsSync(store), 'final checkpoint must create the saved ACP database');
-    assert.equal(text(first.events), '第一段：已开始。第二段：工具已完成。');
+    assert.equal(text(first.events), '第一段：已开始。\n\n第二段：工具已完成。', 'text after a tool resumes in a new paragraph');
     assert.equal(first.events.filter(e => e.type === 'result').length, 1);
     const running = observe(provider.streamChat({ ...params, cursorSessionId: sessionId, prompt: '等待用户中断' })); captured.cancelled = running.events;
     await until(() => text(running.events).includes('旧轮正在执行'), 'cancel must target an active native turn');

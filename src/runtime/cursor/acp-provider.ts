@@ -8,6 +8,8 @@ import { BRIDGE_SHUTDOWN_REASON } from '../contracts.js';
 import { cursorAcpCommandNotice, isCursorControlPrompt, prepareCursorAcpPrompt } from './acp-commands.js';
 import type { PendingPermissions } from '../permission-gateway.js';
 import { sseEvent } from '../sse.js';
+import { consumeSseEvents } from '../sse-stream-decoder.js';
+import { CURSOR_ACP_AUTH_FAILURE, cursorLoginManager } from './login.js';
 import { assertCursorAcpRestrictiveResume, cursorAcpSessionStorePath } from './acp-session-policy.js';
 import { readCursorNativeTodos } from './cli-store.js';
 import { CursorAcpClient, resolveCursorAcpExecutable, type CursorAcpClientOptions, type CursorAcpMessage } from './acp-client.js';
@@ -49,7 +51,11 @@ const hostedCursorAppliedEffort = new Map<string, string>();
 const hostedCursorForce = new Map<string, boolean>();
 
 function isCursorAuthOrPlanError(message: string): boolean {
-  return /\[unauthenticated\]|authentication required|not logged in|login required|upgrade your plan to continue/i.test(message);
+  return CURSOR_ACP_AUTH_FAILURE.test(message) || /upgrade your plan to continue/i.test(message);
+}
+
+function standaloneAuthFailure(text: string): string | undefined {
+  return /^please sign in to continue\.?$/i.test(text.trim()) ? 'Please sign in to continue' : undefined;
 }
 
 function isStandalonePlanLimitText(text: string): boolean {
@@ -96,6 +102,7 @@ function readCursorAuthStamp(env?: NodeJS.ProcessEnv): string {
 // followed by end_turn. Interpret only that native envelope, never arbitrary
 // answer text or tool output containing an error example.
 function nativeErrorChunk(text: string): string | undefined {
+  if (/^\n\nPlease sign in to continue\.?$/i.test(text)) return 'Please sign in to continue';
   return /^\n\nError: ((?:(?:RetriableError|ConnectError|Error):|\[unauthenticated\])[^\r\n]+)$/.exec(text)?.[1];
 }
 
@@ -123,7 +130,7 @@ interface Session {
   client?: Connection;
   ready: Promise<void>;
 }
-interface Turn { cancel(): Promise<void>; done: Promise<void> }
+interface Turn { cancel(): Promise<void>; done: Promise<void>; waitingForLogin?: boolean }
 const sessions = new Map<string, Session>();
 const turns = new Map<string, Turn>();
 
@@ -195,7 +202,7 @@ export async function closeCursorAcpSession(sessionId: string): Promise<void> {
       await disposeSession(session);
       forget(session);
     }
-  }
+  } else if (turns.has(sessionId)) await interruptCursorAcpSession(sessionId);
   const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (host) {
     await host.closeSession(makeAcpSessionKey('cursor', sessionId)).catch(() => {});
@@ -203,6 +210,7 @@ export async function closeCursorAcpSession(sessionId: string): Promise<void> {
 }
 
 export function getCursorAcpSessionActivity(sessionId: string): 'idle' | 'active' | 'unknown' {
+  if (turns.get(sessionId)?.waitingForLogin) return 'active';
   const host = peekSharedAcpHostClient();
   const hosted = host?.getCachedSession(makeAcpSessionKey('cursor', sessionId));
   if (hosted) {
@@ -217,13 +225,14 @@ export function getCursorAcpSessionActivity(sessionId: string): 'idle' | 'active
 }
 
 export async function closeAllCursorAcpSessions(): Promise<void> {
-  await Promise.all([...sessions.keys()].map(closeCursorAcpSession));
+  await Promise.all([...new Set([...sessions.keys(), ...turns.keys()])].map(closeCursorAcpSession));
 }
 
 /** Detach bridge-local state during bridge shutdown without killing persistent hosted ACP sessions. */
 export async function detachCursorAcpHostSessions(): Promise<void> {
   hostedCursorAppliedEffort.clear();
   hostedCursorForce.clear();
+  await Promise.all([...turns.entries()].filter(([, turn]) => turn.waitingForLogin).map(([id]) => interruptCursorAcpSession(id)));
   await Promise.all([...sessions.keys()].map(async (sessionId) => {
     const session = sessionFor(sessionId);
     if (!session) return;
@@ -449,6 +458,77 @@ export class CursorAcpProvider implements LLMProvider {
   constructor(private pendingPerms?: PendingPermissions, private options: CursorAcpProviderOptions = {}) {}
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
+    const abort = params.abortController || new AbortController();
+    let canceled = false;
+    let settled!: () => void;
+    const done = new Promise<void>(resolve => { settled = resolve; });
+    const provider = this;
+    return new ReadableStream<string>({
+      async start(controller) {
+        const emit = (type: string, data: unknown) => { if (!canceled) controller.enqueue(sseEvent(type, data)); };
+        let nativeId = params.cursorSessionId;
+        let accepted = false;
+        let attemptParams = { ...params, abortController: abort, onInputAccepted: () => {
+          if (!accepted) { accepted = true; params.onInputAccepted?.(); }
+        } };
+        try {
+          for (let recovery = 0; ; recovery++) {
+            const terminal: Array<{ type: string; data: string }> = [];
+            let failure = '';
+            let result: Record<string, any> = {};
+            await consumeSseEvents(provider.streamAttempt(attemptParams), event => {
+              if (event.type === 'error') failure = event.data;
+              if (event.type === 'result' || event.type === 'status') {
+                const data = JSON.parse(event.data);
+                if (data.session_id) nativeId = data.session_id;
+                if (event.type === 'result') result = data;
+              }
+              if (['error', 'result', 'done'].includes(event.type)) terminal.push(event);
+              else emit(event.type, event.data);
+            });
+            if (recovery || result.outcome !== 'failed' || !CURSOR_ACP_AUTH_FAILURE.test(failure) || abort.signal.aborted) {
+              for (const event of terminal) emit(event.type, event.data);
+              return;
+            }
+            // Both transports have now settled and disposed the failed executor.
+            // Authentication owns only the gap between attempts, never a live prompt.
+            let finished!: () => void;
+            const loginTurn: Turn = { waitingForLogin: true, cancel: async () => { abort.abort(); },
+              done: new Promise<void>(resolve => { finished = resolve; }) };
+            turns.set(params.sessionId, loginTurn);
+            const notice = (content: string) => emit('history_item', { type: 'markdown', role: 'system', content });
+            try {
+              params.onRuntimeStatusChange?.('waiting');
+              notice('Cursor 登录已失效，正在发起官方登录。授权后会恢复原会话继续；停止按钮可取消等待。');
+              await cursorLoginManager.wait(provider.options.executable || resolveCursorAcpExecutable(), url => {
+                notice(`Cursor 登录已失效：[点击登录 Cursor](${url})。完成网页授权后会自动继续；停止按钮可取消等待。`);
+              }, abort.signal, { ...process.env, ...provider.options.env });
+              abort.signal.throwIfAborted();
+              if (result.hosted_turn_id) {
+                const host = provider.options.hostClient || peekSharedAcpHostClient();
+                await host?.ackTurn(result.hosted_turn_id);
+              }
+              notice('Cursor 登录完成，正在恢复原会话。');
+            } finally {
+              if (turns.get(params.sessionId) === loginTurn) turns.delete(params.sessionId);
+              finished();
+            }
+            attemptParams = { ...attemptParams, cursorSessionId: nativeId, reattachAcpTurnId: undefined,
+              // An accepted input is already in native history. Continue it once;
+              // never replay its original tool-producing instruction.
+              prompt: accepted ? '登录已恢复。请继续本会话中尚未完成的任务，先核对已保存的进度和工具结果，不要重复已完成的操作。' : params.prompt };
+          }
+        } catch (error) {
+          if (!abort.signal.aborted) emit('error', errorMessage(error));
+          emit('result', { ...(nativeId ? { session_id: nativeId } : {}), outcome: abort.signal.aborted ? 'aborted' : 'failed' });
+          emit('done', '');
+        } finally { if (!canceled) controller.close(); settled(); }
+      },
+      async cancel() { canceled = true; abort.abort(); await done; },
+    });
+  }
+
+  private streamAttempt(params: StreamChatParams): ReadableStream<string> {
     const commandNotice = cursorAcpCommandNotice(params.prompt);
     if (commandNotice) return new ReadableStream({ start(controller) {
       controller.enqueue(sseEvent('error', commandNotice));
@@ -712,6 +792,7 @@ export class CursorAcpProvider implements LLMProvider {
             promptPromise = undefined;
             if (interrupted) break;
             failure ||= nativeFailure;
+            if (!failure && tools.size === 0) failure = standaloneAuthFailure(turnTextSample);
             if (!failure && tools.size === 0 && isStandalonePlanLimitText(turnTextSample)) {
               failure = PLAN_LIMIT_FAILURE_MESSAGE;
             }
@@ -1165,7 +1246,8 @@ export class CursorAcpProvider implements LLMProvider {
               && isStandalonePlanLimitText(turnTextSample)
               ? PLAN_LIMIT_FAILURE_MESSAGE
               : undefined;
-            const failure = outcome.error || nativeFailure || planLimitFailure;
+            const failure = outcome.error || nativeFailure || planLimitFailure
+              || (outcome.status === 'completed' && tools.size === 0 ? standaloneAuthFailure(turnTextSample) : undefined);
             if (failure && outcome.status !== 'aborted') {
               const retryKind = retryableError(failure);
               const sessionStatus = await host.getSessionStatus(sessionKey).catch(() => null);
@@ -1203,7 +1285,7 @@ export class CursorAcpProvider implements LLMProvider {
               if (isCursorAuthOrPlanError(failure)) {
                 hostedCursorAppliedEffort.delete(params.sessionId);
                 hostedCursorForce.delete(params.sessionId);
-                await host.closeSession(sessionKey).catch(() => {});
+                await host.closeSession(sessionKey);
               }
               emit('error', failure);
               emit('result', {
