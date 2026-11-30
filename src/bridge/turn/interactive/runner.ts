@@ -195,6 +195,8 @@ export type ForwardPermissionRequest = (
 export type BuildStopCallbackData = (sessionId: string) => string;
 
 export interface RunInteractiveMessageDeps {
+  /** Recheck scheduled input after preparation, immediately before submission. */
+  beforeInputSubmission?: () => void;
   registerInteractiveTask(task: InteractiveTaskState): void;
   registerBridgeTurn?(turn: ActiveBridgeTurn): void;
   resetMirrorSessionForInteractiveRun(sessionId: string): void;
@@ -717,6 +719,7 @@ export async function runInteractiveMessage(
       useInteractiveStreamUi ? sdkStreamEvents.onTaskEvent : undefined,
       useStatusStreamUi ? sdkStreamEvents.onStatusNote : undefined,
       (preparedPrompt) => {
+        deps.beforeInputSubmission?.();
         preparedPromptText = preparedPrompt;
         if (!isProtocolTurn && (isCodexMirrorTurn || turnClassification.kind === 'im_codex_reuse')) {
           externalTerminal.expectCodexTerminalFinal();

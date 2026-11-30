@@ -220,6 +220,8 @@ export interface BridgeCommandDispatchDeps {
   shellRunner?: ShellCommandRunner;
   restartCodexDesktop?: typeof restartCodexDesktop;
   tmuxProviderAutoForward?: boolean;
+  beforeInputSubmission?: () => void;
+  loopTaskId?: string;
   onTmuxProviderAutoForwarded?: () => Promise<void> | void;
   dispatchPostCommandMessage?(adapter: BaseChannelAdapter, msg: InboundMessage): Promise<void>;
 }
@@ -1142,9 +1144,10 @@ export async function handleBridgeCommand(
       break;
     }
 
-    case '/loop': {
+    case '/loop':
+    case '/loop-until': {
       const session = commandBinding ? store.getSession(commandBinding.bridgeSessionId) : null;
-      const result = handleLoopCommand({ msg, args, session, deps });
+      const result = handleLoopCommand({ msg, args, session, deps, until: command === '/loop-until' });
       response = result.response;
       if (result.startTaskId) afterDelivery = () => deps.startThenTask?.(result.startTaskId!);
       break;

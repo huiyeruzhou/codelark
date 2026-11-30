@@ -51,7 +51,7 @@ import {
   persistAndPinLatestThreadTableMessage,
 } from '../../../../bridge/command/thread-table-message-pins.js';
 import { listEveryTasks } from '../../../../bridge/automation/every-tasks.js';
-import { listThenTasks, updateThenTask } from '../../../../bridge/automation/then-tasks.js';
+import { createThenTask, listThenTasks, updateThenTask } from '../../../../bridge/automation/then-tasks.js';
 import {
   buildCodexSandboxArgs,
   detectCodexSandboxCliStyleFromHelp,
@@ -11403,7 +11403,7 @@ enabled = true
     }
   });
 
-  it('recovers provider tmux auto-forward input when the startup selection callback outlives its waiter', async () => {
+  for (const expiredLoop of [false, true]) it(`recovers provider tmux auto-forward after waiter loss (expired loop: ${expiredLoop})`, async () => {
     const settings = makeSettings();
     const store = new JsonFileStore(settings, { dynamicSettings: true });
     initBridgeContext({
@@ -11444,6 +11444,10 @@ enabled = true
         },
       });
 
+      const loop = expiredLoop ? createThenTask({ bridgeSessionId: binding.bridgeSessionId, address, prompt: 'expired input', loop: true,
+        deadline: { until: '2000-01-01T00:00:00.000Z', timeZone: 'UTC' } }) : null;
+      if (loop) updateThenTask(loop.id, { status: 'running' });
+
       const permissionRequestId = `codex-selection:update:provider-auto-forward-startup:${binding.bridgeSessionId}:orphan`;
       forwardPermissionRequest(
         adapter,
@@ -11471,6 +11475,7 @@ enabled = true
         binding.bridgeSessionId,
         [{
           kind: 'tmux-provider-auto-forward',
+          ...(loop ? { loopTaskId: loop.id } : {}),
           version: 1,
           target: tmuxSession,
           actions: [
@@ -11509,8 +11514,13 @@ enabled = true
       assert.ok(firstDownIndex > firstCaptureIndex, 'selection choice should be sent after prompt capture');
       assert.ok(enterIndex > firstDownIndex, 'selection should be confirmed before readiness wait');
       assert.ok(readyCaptureIndex > enterIndex, 'recovery should wait for the TUI to become ready');
-      assert.ok(pasteIndex > readyCaptureIndex, 'original auto-forward input should be sent after readiness returns');
-      assert.match(sent.at(-1)?.text || '', /已继续转发原始消息/);
+      if (expiredLoop) {
+        assert.equal(pasteIndex, -1, 'a recovered callback must not submit an expired loop');
+        assert.match(sent.at(-1)?.text || '', /已到截止时间/);
+      } else {
+        assert.ok(pasteIndex > readyCaptureIndex, 'original auto-forward input should be sent after readiness returns');
+        assert.match(sent.at(-1)?.text || '', /已继续转发原始消息/);
+      }
     } finally {
       restoreProcessEnv(oldEnv);
       fs.rmSync(fakeTmux.binDir, { recursive: true, force: true });

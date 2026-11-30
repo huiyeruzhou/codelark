@@ -34,6 +34,8 @@ export interface TerminalDispatchDeps {
   reconcileMirrorSubscriptions?(): Promise<void>;
   shellRunner?: ShellCommandRunner;
   tmuxProviderAutoForward?: boolean;
+  beforeInputSubmission?: () => void;
+  loopTaskId?: string;
   onTmuxProviderAutoForwarded?: () => Promise<void> | void;
 }
 
@@ -108,6 +110,8 @@ async function handleTmuxDispatchCommand(params: TerminalDispatchParams): Promis
     suppressSuccessfulResponse: deps.tmuxProviderAutoForward === true && command === '/tmux',
     inputAbortSignal: deps.getActiveTask?.(binding.bridgeSessionId)?.abortController.signal,
     tmuxProviderAutoForward: deps.tmuxProviderAutoForward,
+    beforeInputSubmission: deps.beforeInputSubmission,
+    loopTaskId: deps.loopTaskId,
     onTmuxProviderAutoForwarded: deps.onTmuxProviderAutoForwarded,
     onAppServerPrepared: (handle) => observeAppServerRequests(session.id, handle, adapter, msg.address, store),
     reconcileMirrorSubscriptions: deps.reconcileMirrorSubscriptions,

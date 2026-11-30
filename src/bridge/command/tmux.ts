@@ -347,6 +347,8 @@ export interface HandleTmuxBridgeCommandParams {
   suppressSuccessfulResponse?: boolean;
   inputAbortSignal?: AbortSignal;
   tmuxProviderAutoForward?: boolean;
+  beforeInputSubmission?: () => void;
+  loopTaskId?: string;
   onTmuxProviderAutoForwarded?: () => Promise<void> | void;
   onAppServerPrepared?: (handle: CodexAppServerSession) => void;
   reconcileMirrorSubscriptions?: () => Promise<void>;
@@ -357,6 +359,7 @@ export interface HandleTmuxBridgeCommandParams {
       autoForwardRecovery?: {
         target: string;
         actions: TmuxSendAction[];
+        loopTaskId?: string;
       };
     },
   ) => Promise<CodexTuiSelectionPromptChoice | null>;
@@ -868,7 +871,7 @@ function formatRuntimeTmuxAutoForwardReadinessError(
 }
 
 async function ensureRuntimeTmuxSessionForProvider(
-  params: Pick<HandleTmuxBridgeCommandParams, 'store' | 'binding' | 'session' | 'autoRecoverProviderSession' | 'tmuxProviderAutoForward' | 'reconcileMirrorSubscriptions' | 'requestCodexTuiSelection' | 'notifyBackgroundOperation'> & {
+  params: Pick<HandleTmuxBridgeCommandParams, 'store' | 'binding' | 'session' | 'autoRecoverProviderSession' | 'tmuxProviderAutoForward' | 'reconcileMirrorSubscriptions' | 'requestCodexTuiSelection' | 'notifyBackgroundOperation' | 'loopTaskId'> & {
     pendingAutoForwardActions?: TmuxSendAction[];
   },
 ): Promise<{
@@ -942,7 +945,7 @@ async function ensureRuntimeTmuxSessionForProvider(
             return params.requestCodexTuiSelection?.(selectionPrompt, {
               sessionId: session.id,
               ...(params.tmuxProviderAutoForward === true && params.pendingAutoForwardActions
-                ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions } }
+                ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions, ...(params.loopTaskId ? { loopTaskId: params.loopTaskId } : {}) } }
                 : {}),
             });
           },
@@ -1033,7 +1036,7 @@ async function ensureRuntimeTmuxSessionForProvider(
         return params.requestCodexTuiSelection?.(selectionPrompt, {
           sessionId: session.id,
           ...(params.tmuxProviderAutoForward === true && params.pendingAutoForwardActions
-            ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions } }
+            ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions, ...(params.loopTaskId ? { loopTaskId: params.loopTaskId } : {}) } }
             : {}),
         });
       },
@@ -1291,7 +1294,7 @@ async function ensureRuntimeTmuxSessionForProvider(
           return params.requestCodexTuiSelection?.(selectionPrompt, {
             sessionId: session.id,
             ...(params.tmuxProviderAutoForward === true && params.pendingAutoForwardActions
-              ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions } }
+              ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions, ...(params.loopTaskId ? { loopTaskId: params.loopTaskId } : {}) } }
               : {}),
           });
         },
@@ -1368,7 +1371,7 @@ async function ensureRuntimeTmuxSessionForProvider(
       return params.requestCodexTuiSelection?.(selectionPrompt, {
         sessionId: session.id,
         ...(params.tmuxProviderAutoForward === true && params.pendingAutoForwardActions
-          ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions } }
+          ? { autoForwardRecovery: { target, actions: params.pendingAutoForwardActions, ...(params.loopTaskId ? { loopTaskId: params.loopTaskId } : {}) } }
           : {}),
       });
     },
@@ -1798,6 +1801,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
           params.onAppServerPrepared?.(protocol);
           void scheduleCodexAppServerView({ store, binding, session, handle: protocol,
             notify: (message) => params.notifyBackgroundOperation?.(message, { force: true }) });
+          params.beforeInputSubmission?.();
           await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: args }], codexAppServerTurnOptions(binding, session));
           await params.onTmuxProviderAutoForwarded?.();
           scheduleTmuxMirrorReconcile(params.reconcileMirrorSubscriptions, 'app-server input accepted');
@@ -1859,7 +1863,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
           const submitProviderInput = () => sendRuntimeTmuxInput({
             runtime: tmuxRuntime,
             sessionName: target,
-            send: () => sendTmuxActions(target, actionsToSend, {
+            send: () => { params.beforeInputSubmission?.(); return sendTmuxActions(target, actionsToSend, {
               delayMs: SEND_ACTION_DELAY_MS,
               ...(tmuxRuntime === 'cursor' && !keySequenceActions ? { bracketedPaste: true } : {}),
               forcePasteLiterals: (
@@ -1869,7 +1873,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
               ...(tmuxRuntime === 'codex' && !keySequenceActions
                 ? { pasteNewlineKey: 'C-j' }
                 : {}),
-            }),
+            }); },
             ...(tmuxRuntime === 'kimi'
               ? { steer: () => sendKimiTmuxExplicitSteer(`${target}:0.0`) }
               : {}),
@@ -1919,7 +1923,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
             : undefined;
           if (cursorConfirmation) {
             await sendRuntimeTmuxInput({ runtime: 'cursor', sessionName: target,
-              send: () => pasteCursorPromptAndSubmit(`${target}:0.0`, args, params.inputAbortSignal) });
+              send: () => { params.beforeInputSubmission?.(); return pasteCursorPromptAndSubmit(`${target}:0.0`, args, params.inputAbortSignal); } });
           } else {
             await submitProviderInput();
           }
@@ -1963,6 +1967,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
             }
           }
         } else {
+          params.beforeInputSubmission?.();
           await sendTmuxActions(target, actionsToSend, { delayMs: SEND_ACTION_DELAY_MS });
         }
         await params.onTmuxProviderAutoForwarded?.();

@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 
 import { CODELARK_HOME } from '../../configuration/paths.js';
 import type { ChannelAddress } from '../../domain/channel.js';
+import type { LoopDeadline } from './loop-deadline.js';
 
 const DATA_DIR = path.join(CODELARK_HOME, 'data');
 const THEN_TASKS_PATH = path.join(DATA_DIR, 'then-tasks.json');
@@ -30,6 +31,7 @@ export interface ThenTask {
     triggeredCount: number;
     failureTimes: number[];
     pausedUntil?: string;
+    deadline?: LoopDeadline;
   };
 }
 
@@ -38,6 +40,7 @@ export interface CreateThenTaskInput {
   address: ChannelAddress;
   prompt: string;
   loop?: boolean;
+  deadline?: LoopDeadline;
 }
 
 function ensureDir(dir: string): void {
@@ -96,6 +99,9 @@ function consolidateSessionLoops(tasks: Record<string, ThenTask>, bridgeSessionI
   if (loops.length <= 1) return loops[0];
   const current = loops.find(task => task.status === 'running') || loops[0];
   const latest = loops[loops.length - 1];
+  // Legacy duplicates must never relax an existing budget by losing its cutoff.
+  const deadline = loops.flatMap(task => task.loop?.deadline ? [task.loop.deadline] : [])
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until))[0];
   const timestamp = nowIso();
   const failureTimes = loops.flatMap(task => task.loop!.failureTimes).sort((a, b) => a - b);
   const recentFailures = failureTimes.filter(time => time >= Date.now() - 60_000);
@@ -114,6 +120,7 @@ function consolidateSessionLoops(tasks: Record<string, ThenTask>, bridgeSessionI
       triggeredCount: loops.reduce((sum, task) => sum + task.loop!.triggeredCount, 0),
       failureTimes,
       pausedUntil: pausedUntil ? new Date(pausedUntil).toISOString() : undefined,
+      ...(deadline ? { deadline } : {}),
     },
   };
   for (const task of loops) {
@@ -161,6 +168,7 @@ export function createThenTask(input: CreateThenTaskInput): ThenTask {
     updatedAt: timestamp,
   };
   tasks[task.id] = task;
+  if (task.loop && input.deadline) task.loop = { ...task.loop, deadline: input.deadline };
   writeThenTaskMap(tasks);
   return task;
 }
@@ -194,6 +202,7 @@ export function claimNextPendingThenTaskForSession(bridgeSessionId: string, now 
   if (Object.values(tasks).some(task => task.bridgeSessionId === bridgeSessionId && task.loop && task.status === 'running')) return null;
   const next = Object.values(tasks)
     .filter((task) => task.bridgeSessionId === bridgeSessionId && task.status === 'pending')
+    .filter(task => !isLoopDeadlineReached(task, now))
     .filter(task => !task.loop?.pausedUntil || Date.parse(task.loop.pausedUntil) <= now)
     // A recurring input must not starve one-shot follow-ups.
     .sort((a, b) => Number(Boolean(a.loop)) - Number(Boolean(b.loop))
@@ -211,6 +220,11 @@ export function claimNextPendingThenTaskForSession(bridgeSessionId: string, now 
   tasks[next.id] = claimed;
   writeThenTaskMap(tasks);
   return claimed;
+}
+
+export function isLoopDeadlineReached(task: ThenTask, now = Date.now()): boolean {
+  // Invalid persisted cutoffs fail closed; legacy tasks with no cutoff are unlimited.
+  return Boolean(task.loop?.deadline && !(Date.parse(task.loop.deadline.until) > now));
 }
 
 /** Settle an execution, not merely acceptance of its input. */

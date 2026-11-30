@@ -14,6 +14,7 @@ import * as router from '../../../../bridge/host/channel-router.js';
 import { _testOnly, registerAdapter } from '../../../../bridge/host/manager.js';
 import { listThenTasks, updateThenTask, finishLoopIteration, createThenTask, claimNextPendingThenTaskForSession } from '../../../../bridge/automation/then-tasks.js';
 import { listEveryTasks } from '../../../../bridge/automation/every-tasks.js';
+import { parseLoopDeadline } from '../../../../bridge/automation/loop-deadline.js';
 
 const address = { channelType: 'feishu-scheduled', channelProvider: 'feishu', chatId: 'oc_scheduled', userId: 'ou_test' };
 class Adapter extends BaseChannelAdapter {
@@ -83,6 +84,98 @@ it('echoes the quoted original and the reply while delivering the original conte
   assert.equal(f.calls[0].acpTurnContext?.userText, '**引用消息**：\n迁移报告\nQUOTE_END\n\n**本次回复**：\n\n1');
 });
 
+it('sets /loop-until on the current loop, preserves it on edits and stops future sends without aborting the active round', async () => {
+  const streams: ReadableStreamDefaultController<string>[] = [];
+  const f = fixture(false, address, () => new ReadableStream({ start(controller) { streams.push(controller); } }));
+  await f.send('/loop original');
+  await until(() => streams.length === 1);
+  const original = listThenTasks()[0];
+  await f.send('/loop-until 2099.12.06-07:00:00');
+  let task = listThenTasks()[0];
+  assert.equal(task.id, original.id);
+  assert.equal(task.prompt, 'original');
+  assert.equal(task.loop?.deadline?.until, '2099-12-05T23:00:00.000Z');
+  await f.send('/loop edited');
+  assert.deepEqual(listThenTasks()[0].loop, task.loop);
+  await f.send('/loop-until 2000.12.06-07:00:00+0 expired prompt');
+  task = listThenTasks()[0];
+  assert.equal(task.prompt, 'expired prompt');
+  assert.equal(task.id, original.id);
+  assert.equal(task.loop?.triggeredCount, 1);
+  assert.equal(f.calls[0].abortController?.signal.aborted, false);
+  streams[0].enqueue(sseEvent('text', 'finished active round'));
+  streams[0].close();
+  await until(() => listThenTasks()[0].status === 'pending');
+  await f.send('/loop');
+  assert(f.adapter.sent.some(message => message.text.includes('已到截止时间') && message.text.includes('2000年12月6日 15:00（北京时间）')));
+  await f.send('/loop another edit');
+  assert.equal(listThenTasks()[0].loop?.deadline?.until, task.loop?.deadline?.until);
+  _testOnly.resetStateForTests(); registerAdapter(f.adapter); _testOnly.startPersistedThenTasks();
+  assert.equal(claimNextPendingThenTaskForSession(task.bridgeSessionId), null);
+  await f.send('/then still allowed');
+  await until(() => streams.length === 2);
+  assert.deepEqual(f.calls.map(call => call.prompt), ['original', 'still allowed']);
+  streams[1].close();
+  await until(() => listThenTasks({ statuses: ['completed'] }).length === 1);
+  await f.send('/loop-until 2099.12.06-07:00:00+8');
+  await until(() => streams.length === 3);
+  assert.equal(f.calls[2].prompt, 'another edit');
+  await f.send('/loop no'); streams[2].close();
+  await until(() => listThenTasks({ statuses: ['running', 'pending'] }).length === 0);
+});
+
+it('validates /loop-until before mutation and can create a cutoff loop with an optional prompt', async () => {
+  const f = fixture(false);
+  await f.send('/loop-until 2099.12.06-07:00:00');
+  assert.equal(listThenTasks().length, 0);
+  assert(f.adapter.sent.some(message => message.text.includes('追加 prompt')));
+  await f.send('/loop-until 2000.12.06-07:00:00 UTC-03:30 create me');
+  const original = listThenTasks()[0];
+  assert.equal(original.prompt, 'create me');
+  assert.equal(original.loop?.deadline?.until, '2000-12-06T10:30:00.000Z');
+  for (const invalid of ['2026.02.30-12:00:00', '2026.12.06-07:00:00 Asia/Invalid', 'tomorrow']) {
+    await f.send(`/loop-until ${invalid}`);
+    assert.deepEqual(listThenTasks()[0], original);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+it('enforces the exact cutoff across cooldown, a persisted restart and another session without changing /then', () => {
+  const f = fixture(false);
+  const deadline = parseLoopDeadline('2000.12.06-07:00:00');
+  const task = createThenTask({ bridgeSessionId: f.binding.bridgeSessionId, address, prompt: 'bounded', loop: true, deadline });
+  updateThenTask(task.id, { loop: { ...task.loop!, pausedUntil: new Date(Date.now() + 30 * 60_000).toISOString() } });
+  _testOnly.startPersistedThenTasks();
+  assert.equal(f.calls.length, 0);
+  assert.equal(claimNextPendingThenTaskForSession(task.bridgeSessionId, Date.now() + 60 * 60_000), null);
+  const other = createThenTask({ bridgeSessionId: 'unrelated', address, prompt: 'legacy unbounded', loop: true });
+  assert.equal(claimNextPendingThenTaskForSession('unrelated')?.id, other.id);
+  const future = createThenTask({ bridgeSessionId: 'boundary', address, prompt: 'until', loop: true, deadline });
+  const time = Date.parse(deadline.until);
+  assert.equal(claimNextPendingThenTaskForSession('boundary', time - 1)?.id, future.id);
+  finishLoopIteration(future.id, 'completed', undefined, time);
+  assert.equal(claimNextPendingThenTaskForSession('boundary', time), null);
+  assert.equal(listThenTasks({ bridgeSessionId: 'boundary' })[0].loop?.triggeredCount, 1);
+});
+
+it('rechecks cutoff after awaiting the scheduled topic title and before starting a model turn', async () => {
+  const f = fixture(true);
+  let release!: () => void;
+  let titlePending = false;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const send = f.adapter.send.bind(f.adapter);
+  f.adapter.send = async message => {
+    if (message.startNewThread) { titlePending = true; await gate; }
+    return send(message);
+  };
+  await f.send('/loop-until 2099.12.06-07:00:00 queued work');
+  await until(() => titlePending);
+  await f.send('/loop-until 2000.12.06-07:00:00');
+  release();
+  await until(() => listThenTasks()[0].status === 'pending');
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(listThenTasks()[0].loop?.failureTimes, []);
+});
 
 it('runs queued /then inputs once in order after the current turn and a follow-up both fail', async () => {
   const streams: ReadableStreamDefaultController<string>[] = [];
@@ -211,10 +304,12 @@ for (const status of ['running', 'pending'] as const) it(`restores one legacy ${
   const task = createThenTask({ bridgeSessionId: f.binding.bridgeSessionId, address, prompt: 'older work', loop: true });
   const now = Date.now();
   const deadline = new Date(now + 30 * 60_000).toISOString();
+  const earliestCutoff = { until: new Date(now + 60 * 60_000).toISOString(), timeZone: 'Asia/Shanghai' };
   const older = { ...task, status, createdAt: new Date(now - 10_000).toISOString(),
-    triggeredAt: new Date(now).toISOString(), loop: { triggeredCount: 44, failureTimes: [now - 90_000] } };
+    triggeredAt: new Date(now).toISOString(), loop: { triggeredCount: 44, failureTimes: [now - 90_000], deadline: earliestCutoff } };
   const newer = { ...task, id: 'legacy-newer', prompt: 'latest user intent',
-    loop: { triggeredCount: 3, failureTimes: [now - 80_000, now - 70_000], pausedUntil: deadline } };
+    loop: { triggeredCount: 3, failureTimes: [now - 80_000, now - 70_000], pausedUntil: deadline,
+      deadline: { until: new Date(now + 2 * 60 * 60_000).toISOString(), timeZone: 'UTC' } } };
   const file = path.join(CODELARK_HOME, 'data', 'then-tasks.json');
   fs.writeFileSync(file, JSON.stringify({ [older.id]: older, [newer.id]: newer }));
   _testOnly.startPersistedThenTasks();
@@ -226,6 +321,7 @@ for (const status of ['running', 'pending'] as const) it(`restores one legacy ${
   assert.equal(active[0].loop!.triggeredCount, 47);
   assert.deepEqual(active[0].loop!.failureTimes, [now - 90_000, now - 80_000, now - 70_000]);
   assert.equal(active[0].loop!.pausedUntil, deadline);
+  assert.deepEqual(active[0].loop!.deadline, earliestCutoff, 'legacy duplicates cannot relax an existing cutoff');
   assert.equal(listThenTasks({ statuses: ['cancelled'] })[0].id, newer.id);
   _testOnly.startPersistedThenTasks();
   assert.equal(listThenTasks({ statuses: ['pending', 'running'] })[0].loop!.triggeredCount, 47, 'migration is idempotent');

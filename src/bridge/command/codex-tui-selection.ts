@@ -17,6 +17,7 @@ export interface TmuxAutoForwardRecoveryPayload {
   version: 1;
   target: string;
   actions: TmuxSendAction[];
+  loopTaskId?: string;
 }
 
 function defaultChoiceForSelectionPrompt(
@@ -66,6 +67,7 @@ export async function requestRuntimeTuiSelectionViaPermissionBroker(params: {
   autoForwardRecovery?: {
     target: string;
     actions: TmuxSendAction[];
+    loopTaskId?: string;
   };
 }): Promise<CodexTuiSelectionPromptChoice | null> {
   const selectionPrompt = params.selectionPrompt;
@@ -120,6 +122,7 @@ export async function requestRuntimeTuiSelectionViaPermissionBroker(params: {
           version: 1,
           target: params.autoForwardRecovery.target,
           actions: params.autoForwardRecovery.actions,
+          ...(params.autoForwardRecovery.loopTaskId ? { loopTaskId: params.autoForwardRecovery.loopTaskId } : {}),
         } satisfies TmuxAutoForwardRecoveryPayload]
       : [],
     replyToMessageId,

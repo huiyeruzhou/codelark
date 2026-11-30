@@ -92,6 +92,7 @@ export function buildHelpCommandResponse(): string {
     '- `/then <prompt>` 在当前任务完成、失败或中断后发送一次后续输入；`/then` 查看待发送 prompt 并可用卡片新建、修改、取消',
     '- `/then set <序号> <prompt>` 修改 pending 后续输入；`/then no <序号>` 删除 pending 或中止 running',
     '- `/loop <prompt>` 每轮完成、失败或中断后重复续接；一分钟内失败三次暂停半小时后自动恢复',
-    '- 每个会话只有一个循环，再次 `/loop <prompt>` 更新下一轮，保留失败计数与暂停；`/loop` 查看状态，`/loop no` 停止',
+    '- 每个会话只有一个循环，再次 `/loop <prompt>` 更新下一轮，保留失败计数、暂停与截止；`/loop` 查看状态，`/loop no` 停止',
+    '- `/loop-until YYYY.MM.DD-HH:mm:ss[±时差] [prompt]` 设置当前循环截止，可追加 prompt 创建或更新；时差紧接时间，如 +0 为 UTC、+8 为北京时间；省略按北京时间；到点停止后续发送，当前轮次继续完成',
   ].join('\n');
 }

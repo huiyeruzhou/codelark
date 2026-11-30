@@ -84,6 +84,7 @@ const KNOWN_BRIDGE_COMMANDS = new Set([
   '/every-form',
   '/then',
   '/loop',
+  '/loop-until',
   '/then-form',
   '/reasoning',
   '/runtime',

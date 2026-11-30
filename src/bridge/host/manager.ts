@@ -261,6 +261,7 @@ import {
   consolidateLoopTasks,
   finishLoopIteration,
   getThenTask,
+  isLoopDeadlineReached,
   listThenTasks,
   pauseThenTasksForSession,
   updateThenTask,
@@ -913,6 +914,7 @@ function parseTmuxAutoForwardRecovery(link: PermissionLinkRecord): TmuxAutoForwa
       version: 1,
       target: payload.target,
       actions: payload.actions,
+      ...(typeof payload.loopTaskId === 'string' ? { loopTaskId: payload.loopTaskId } : {}),
     };
   }
   return null;
@@ -979,10 +981,17 @@ async function recoverTmuxProviderAutoForwardFromSelectionCallback(
     await sendRuntimeTmuxInput({
       runtime,
       sessionName,
-      send: () => tmuxCore.sendActions(recovery.target, recovery.actions, {
+      send: () => {
+        if (recovery.loopTaskId) {
+          const task = getThenTask(recovery.loopTaskId);
+          if (!task || task.bridgeSessionId !== claim.link.sessionId || task.status !== 'running' || isLoopDeadlineReached(task)) {
+            throw new Error('/loop 已到截止时间或本轮已结束，未恢复自动输入。');
+          }
+        }
+        return tmuxCore.sendActions(recovery.target, recovery.actions, {
         delayMs: 500,
         forcePasteLiterals: true,
-      }),
+      }); },
     });
     console.log('[bridge-manager] Recovered tmux provider auto-forward from TUI selection callback:', {
       permission_request_id: claim.permissionRequestId,
@@ -3791,6 +3800,9 @@ function startThenTask(taskId: string): void {
     return;
   }
 
+  // An edit can shorten or extend a cutoff while a cooldown timer is armed.
+  if (task.loop) clearThenTaskTimer(task.id);
+  if (task.loop && task.status === 'pending' && isLoopDeadlineReached(task)) return;
   if (task.loop) ensureThenTaskTimer(task.id, session.id);
   if (isThenSessionReadyForPrompt(session.id)) {
     void runThenTaskQueueForSession(session.id);
@@ -3823,19 +3835,22 @@ function ensureThenTaskTimer(taskId: string, sessionId: string): void {
   if (state.thenTaskTimers.has(taskId)) return;
   const initial = getThenTask(taskId);
   if (!initial || (initial.status !== 'pending' && !(initial.loop && initial.status === 'running'))) return;
+  if (initial.status === 'pending' && isLoopDeadlineReached(initial)) return;
   const cooldown = initial.loop?.pausedUntil ? Date.parse(initial.loop.pausedUntil) - Date.now() : 0;
+  const until = initial.loop?.deadline ? Date.parse(initial.loop.deadline.until) - Date.now() : Infinity;
   const timer = setTimeout(() => {
     state.thenTaskTimers.delete(taskId);
     const task = getThenTask(taskId);
     if (!task || (task.status !== 'pending' && !(task.loop && task.status === 'running'))) {
       return;
     }
+    if (task.status === 'pending' && isLoopDeadlineReached(task)) return;
     if (!isThenSessionReadyForPrompt(sessionId)) {
       ensureThenTaskTimer(taskId, sessionId);
       return;
     }
     void runThenTaskQueueForSession(sessionId).finally(() => ensureThenTaskTimer(taskId, sessionId));
-  }, Math.max(1_000, cooldown));
+  }, Math.max(1_000, Math.min(cooldown, until)));
   timer.unref?.();
   state.thenTaskTimers.set(taskId, timer);
 }
@@ -3919,7 +3934,7 @@ async function runThenTaskQueueForSession(sessionId: string): Promise<void> {
         }
         const settled = finishLoopIteration(task.id, session.health_status as 'completed' | 'failed' | 'aborted', session.health_reason,
           Date.parse(session.last_progress_at));
-        if (settled?.loop?.pausedUntil) {
+        if (settled?.loop?.pausedUntil && !isLoopDeadlineReached(settled)) {
           void deliverThenTaskNotice(settled, `/loop 一分钟内失败三次，已暂停半小时，${settled.loop.pausedUntil} 自动恢复。`);
         }
         clearThenTaskTimer(task.id);
@@ -3973,7 +3988,7 @@ async function runThenTaskPrompt(task: ThenTask): Promise<void> {
     if (!result.ok) throw new Error(result.error);
     if (task.loop && result.outcome) {
       const settled = finishLoopIteration(task.id, result.outcome, result.detail);
-      if (settled?.loop?.pausedUntil) {
+      if (settled?.loop?.pausedUntil && !isLoopDeadlineReached(settled)) {
         await deliverThenTaskNotice(settled, `/loop 一分钟内失败三次，已暂停半小时，${settled.loop.pausedUntil} 自动恢复。`);
       }
     }
@@ -3986,6 +4001,10 @@ async function runThenTaskPrompt(task: ThenTask): Promise<void> {
     }
   } catch (error) {
     if (getThenTask(task.id)?.status === 'cancelled') return;
+    if (task.loop && error instanceof Error && error.name === 'AbortError') {
+      finishLoopIteration(task.id, 'aborted');
+      return;
+    }
     const detail = describeUnknownError(error);
     if (task.loop) {
       const settled = finishLoopIteration(task.id, 'failed', detail);
@@ -4143,6 +4162,15 @@ async function sendAgentMessageToSession(options: {
   messageId: string;
   terminalAbortDetail?: string;
 }): Promise<SendAgentMessageToSessionResult> {
+  const inputAllowed = () => {
+    if (options.source !== 'loop') return true;
+    const current = getThenTask(options.task.id);
+    return Boolean(current?.status === 'running' && !isLoopDeadlineReached(current));
+  };
+  const beforeInputSubmission = () => {
+    if (!inputAllowed()) throw new DOMException('/loop 已到截止时间或已停止，不再提交输入。', 'AbortError');
+  };
+  if (!inputAllowed()) return { ok: true, outcome: 'aborted' };
   const adapter = getState().adapters.get(options.task.channelType);
   if (!adapter?.isRunning()) {
     return { ok: false, error: `通道未运行：${options.task.channelType}` };
@@ -4159,6 +4187,7 @@ async function sendAgentMessageToSession(options: {
   } catch (error) {
     return { ok: false, error: describeUnknownError(error) };
   }
+  if (!inputAllowed()) return { ok: true, outcome: 'aborted' };
   const msg: InboundMessage = {
     address,
     text: options.prompt,
@@ -4174,6 +4203,7 @@ async function sendAgentMessageToSession(options: {
       if (effectiveRuntimeProvider.provider === 'tmux') {
         void scheduleCodexAppServerView({ store: getBridgeContext().store, binding: syntheticBinding, session: options.session, handle: protocol,
           notify: (text) => { enqueueBridgeNotice(adapter, address, text); } });
+        beforeInputSubmission();
         await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: options.prompt }],
           codexAppServerTurnOptions(syntheticBinding, options.session),
           outputReplyToMessageId ? { channelType: address.channelType, chatId: address.chatId,
@@ -4187,6 +4217,7 @@ async function sendAgentMessageToSession(options: {
     await handleCommand(adapter, msg, `/tmux ${options.prompt}`, {
       scopedBinding: syntheticBinding,
       tmuxProviderAutoForward: true,
+      ...(options.source === 'loop' ? { loopTaskId: options.task.id, beforeInputSubmission } : {}),
       onTmuxProviderAutoForwarded: () => {
         if (outputReplyToMessageId && effectiveRuntimeProvider.runtime === 'cursor') {
           CURSOR_MIRROR_RUNTIME.updateDirectMirrorReplyTarget(options.session.id, {
@@ -4200,7 +4231,8 @@ async function sendAgentMessageToSession(options: {
 
   const displayService = new ThreadDisplayService(getBridgeContext().store);
   let terminal: Pick<SendAgentMessageToSessionResult, 'outcome' | 'detail'> = {};
-  await INTERACTIVE_RUNTIME.processWithSessionLock(options.session.id, () => runInteractiveMessage(adapter, msg, options.prompt, undefined, {
+  const runInteractivePrompt = () => runInteractiveMessage(adapter, msg, options.prompt, undefined, {
+    beforeInputSubmission,
     registerInteractiveTask: (taskState) => INTERACTIVE_RUNTIME.registerInteractiveTask(taskState),
     registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
     resetMirrorSessionForInteractiveRun,
@@ -4262,7 +4294,11 @@ async function sendAgentMessageToSession(options: {
     onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
     onHostedAcpTurnAck: ackHostedAcpTurn,
     nowMs: () => Date.now(),
-  }), { jobKind: `interactive-turn:${options.source}` });
+  });
+  await INTERACTIVE_RUNTIME.processWithSessionLock(options.session.id, () => {
+    if (!inputAllowed()) { terminal = { outcome: 'aborted' }; return Promise.resolve(); }
+    return runInteractivePrompt();
+  }, { jobKind: `interactive-turn:${options.source}` });
 
   return { ok: true, ...terminal };
 }
@@ -5985,6 +6021,8 @@ async function handleCommand(
     selectedThenTaskId?: string | null;
     selectedThenTaskAction?: ThenTaskCardAction | null;
     tmuxProviderAutoForward?: boolean;
+    beforeInputSubmission?: () => void;
+    loopTaskId?: string;
     onTmuxProviderAutoForwarded?: () => Promise<void> | void;
   } = {},
 ): Promise<void> {
@@ -6007,6 +6045,8 @@ async function handleCommand(
     selectedThenTaskId: options.selectedThenTaskId,
     selectedThenTaskAction: options.selectedThenTaskAction,
     tmuxProviderAutoForward: options.tmuxProviderAutoForward,
+    beforeInputSubmission: options.beforeInputSubmission,
+    loopTaskId: options.loopTaskId,
     onTmuxProviderAutoForwarded: options.onTmuxProviderAutoForwarded,
     dispatchPostCommandMessage: (targetAdapter, postCommandMessage) => handleMessage(targetAdapter, postCommandMessage),
     startEveryTask,
