@@ -301,6 +301,45 @@ for (const mode of ['ok', 'symlink-socket']) test(`unexpected owned child exit p
   assert.equal(restarted.state, 'running'); assert.notEqual(restarted.pid, failed.pid); assert.equal(restarted.error, undefined);
 });
 
+for (const mode of ['ok', 'symlink-socket']) test(`a new Bridge recovers a killed Bridge and backend without losing the thread (${mode})`, { skip: process.platform === 'win32', timeout: 15_000 }, async (t) => {
+  const f = fixture(t, mode);
+  const marker = path.join(f.root, 'ready.json');
+  const localModule = new URL('../../../../runtime/codex/app-server-local.ts', import.meta.url).href;
+  const clientModule = new URL('../../../../runtime/codex/app-server-client.ts', import.meta.url).href;
+  const script = `import fs from 'node:fs';
+import { prepareCodexLocalAppServer, getCodexLocalAppServerStatuses } from ${JSON.stringify(localModule)};
+import { CodexAppServerClient } from ${JSON.stringify(clientModule)};
+const endpoint = await prepareCodexLocalAppServer({ executable: ${JSON.stringify(f.executable)}, env: process.env, codelarkHome: ${JSON.stringify(f.root)} });
+const client = await CodexAppServerClient.connect(endpoint);
+const { thread } = await client.request('thread/start');
+fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ thread, pid: getCodexLocalAppServerStatuses()[0].pid }));
+process.kill(process.pid, 'SIGKILL');`;
+  await assert.rejects(execFileAsync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], { env: f.env }),
+    (error: any) => error.signal === 'SIGKILL');
+  const original = JSON.parse(fs.readFileSync(marker, 'utf8'));
+  t.after(() => { try { process.kill(original.pid, 'SIGKILL'); } catch {} });
+  // The surviving listener must be reused even though its Bridge is gone.
+  assert.equal(await f.prepare(), f.endpoint);
+  assert.equal(f.records().filter(record => record.started).length, 1);
+  const target = mode === 'symlink-socket' ? fs.realpathSync(f.endpoint.slice(7)) : undefined;
+  process.kill(original.pid, 'SIGKILL');
+  for (let i = 0; ; i++) {
+    try { const client = await CodexAppServerClient.connect(f.endpoint); client.close(); }
+    catch { break; }
+    assert(i < 100, 'killed backend must stop listening');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert(fs.lstatSync(f.endpoint.slice(7)), 'crashed Bridge could not clean its endpoint');
+  assert.equal(await f.prepare(), f.endpoint);
+  const client = await CodexAppServerClient.connect(f.endpoint);
+  try {
+    const resumed = await client.request<{ thread: { id: string } }>('thread/resume', { threadId: original.thread.id });
+    assert.equal(resumed.thread.id, original.thread.id);
+  } finally { client.close(); }
+  assert.equal(f.records().filter(record => record.started).length, 2);
+  if (target) assert(fs.lstatSync(target).isSocket(), 'never delete the Codex-managed destination');
+});
+
 for (const mode of ['ok', 'symlink-socket']) test(`exited owner does not delete a replaced endpoint (${mode})`, { skip: process.platform === 'win32' }, async (t) => {
   const f = fixture(t, mode); await f.prepare();
   const client = await CodexAppServerClient.connect(f.endpoint);
@@ -344,6 +383,23 @@ test('an occupied Unix socket path is never removed or replaced', { skip: proces
   assert.equal(fs.readFileSync(socket, 'utf8'), 'belongs to someone else');
   assert.deepEqual([fs.lstatSync(socket).dev, fs.lstatSync(socket).ino], [occupied.dev, occupied.ino]);
   assert.deepEqual(f.records(), []);
+});
+
+test('a dangling Codex publication is recovered but an unrelated dangling link is retained', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  const socket = f.endpoint.slice(7);
+  fs.mkdirSync(path.dirname(socket), { mode: 0o700 });
+  const foreign = path.join(f.root, 'missing-file');
+  fs.symlinkSync(foreign, socket);
+  await assert.rejects(f.prepare(), /未删除或替换/);
+  assert.equal(fs.readlinkSync(socket), foreign);
+  fs.unlinkSync(socket);
+  const target = `/tmp/codex-daemon-${process.getuid!()}/${'0'.repeat(64)}`;
+  assert.equal(fs.existsSync(target), false);
+  fs.symlinkSync(target, socket);
+  assert.equal(await f.prepare(), f.endpoint);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(f.records().filter(record => record.started).length, 1);
 });
 
 test('an existing non-Codex listener is not replaced after a failed WebSocket handshake', { skip: process.platform === 'win32' }, async (t) => {

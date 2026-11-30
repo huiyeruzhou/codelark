@@ -128,13 +128,13 @@ app-server 的工具输出可能远大于飞书卡片实际能展示的内容，
 
 `app-server-local.ts` 使用当前安装的普通 `codex app-server --listen`，不调用要求 managed standalone 安装的 `app-server daemon start`，不替用户安装或复制二进制。各平台的 npm 入口解析到同一安装自带的原生 Codex（包括 Windows 的 `codex.exe`），避免只持有命令或 Node 包装层的句柄。私有启动保留 `CODELARK_CODEX_BASE_URL` 与 `CODELARK_CODEX_API_KEY > CODEX_API_KEY > OPENAI_API_KEY` 的既有优先级。原生 app-server 不自动读取环境中的登录 key；有显式 key 时，私有子进程使用官方 `cli_auth_credentials_store="ephemeral"`，核对有效配置后通过 `account/login/start` 注入内存认证。密钥不放进命令参数，不写入或替换用户的 `auth.json`；已有服务复用不修改其认证。没有显式 key 时沿用原有 Codex 登录配置。
 
-地址由规范化的 `CODELARK_HOME` 哈希确定；目录尚不存在时先解析最近存在父路径的 realpath，再拼接未创建的后缀，确保 macOS `/tmp` 与 symlink 父目录不会使创建前后的地址改变。Unix 使用 `/tmp/codelark-codex-<hash>/rpc.sock`，目录属于当前用户且权限为 `0700`；Windows 使用确定的 `127.0.0.1:40000–48999` 端口，避开默认动态端口及其系统保留范围（49152–65535）；自定义系统保留或地址冲突仍明确报错。准备时先以 `initialize` 核对 `CODEX_HOME`，再查询 `thread/loaded/list`；同地址已有兼容后端就连接它。地址已被其他程序或不同 `CODEX_HOME` 使用、握手/鉴权/协议失败均直接报错。已有但不可连接、且没有本进程创建证据的 Unix socket 不会被删除或替换；确定的端口冲突也不会改选另一个地址。
+地址由规范化的 `CODELARK_HOME` 哈希确定；目录尚不存在时先解析最近存在父路径的 realpath，再拼接未创建的后缀，确保 macOS `/tmp` 与 symlink 父目录不会使创建前后的地址改变。Unix 使用 `/tmp/codelark-codex-<hash>/rpc.sock`，目录属于当前用户且权限为 `0700`；Windows 使用确定的 `127.0.0.1:40000–48999` 端口，避开默认动态端口及其系统保留范围（49152–65535）；自定义系统保留或地址冲突仍明确报错。准备时先以 `initialize` 核对 `CODEX_HOME`，再查询 `thread/loaded/list`；同地址已有兼容后端就连接它。地址已被其他程序或不同 `CODEX_HOME` 使用、握手/鉴权/协议失败均直接报错。重启后已有但不可连接的私有 Unix socket，由当前 UID 所有的固定 `0700` 目录确定归属：再次确认无监听者且入口 dev/ino 未变后自动回收并在原地址启动。Codex 管理的符号链接仅回收发布入口，绝不删除目标 socket；普通文件、异常链接、权限错误和协议失败保持原样并报错。确定的端口冲突不会改选另一个地址。
 
 本机版本升级的已验证范围与 legacy TUI 未通过项见 [Codex CLI 兼容性验收](../testing/codex-cli-compatibility.md)。
 
 Codex 0.163.0 在 Unix 上可将 `--listen` 指定路径发布为指向原生管理 socket 的符号链接。协议与 `CODEX_HOME` 校验成功后，CodeLark 同时接受普通 socket 和目标确为 socket 的符号链接；记录的是入口自身的类型、dev/ino。子进程退出后的清理仅删除未被替换且已无监听者的入口，不跟随链接删除 Codex 管理的目标。
 
-同一 Bridge 内的并发准备复用一个 Promise，多个聊天共用一个后端。没有新增 PID 文件、进程出生时间检查、磁盘锁或独立守护。只有真正启动进程的一方持有其 `ChildProcess`；`closeCodexAppServerSessions()` 会同步发出关闭请求，并返回可等待进程退出的 Promise。其他进程复用的后端、显式外部服务和 Desktop LaunchAgent 不归该关闭操作管理。manager.stop 等待该关闭 Promise，再结束 Bridge。私有后端跟随 Bridge；Bridge 意外退出可能遗留可用服务，下次只按同地址协议核对并复用，不扫描 PID 或猜测归属。若本进程持有的后端异常退出，仅允许清理本次成功启动后记录、dev/ino 未变、且已无监听者的自有 socket。若路径被替换，或是跨 Bridge 重启留下且无法确认归属的残留，保持原样并报错。
+同一 Bridge 内的并发准备复用一个 Promise，多个聊天共用一个后端。没有新增 PID 文件、进程出生时间检查、磁盘锁或独立守护。只有真正启动进程的一方持有其 `ChildProcess`；`closeCodexAppServerSessions()` 会同步发出关闭请求，并返回可等待进程退出的 Promise。其他进程复用的后端、显式外部服务和 Desktop LaunchAgent 不归该关闭操作管理。manager.stop 等待该关闭 Promise，再结束 Bridge。私有后端跟随 Bridge；Bridge 意外退出可能遗留可用服务，下次只按同地址协议核对并复用，不扫描 PID 或猜测归属。若本进程持有的后端异常退出，仅允许清理本次成功启动后记录、dev/ino 未变、且已无监听者的自有 socket。跨 Bridge 重启时以私有目录为持久所有权边界恢复失效入口，保留原 thread ID；路径被普通文件或非 socket 目标替换时仍拒绝处理。
 
 `/clear`、`/new` 继承本实例的确定性 endpoint 时，新 session 即使尚无 registry 记录，也保留 private 归属。已保存的私有后端绑定保留相同 endpoint 与 threadId；服务正常关闭后可在原地址启动并 resume，不更换 writer 或重复提交旧输入。`CODELARK_CODEX_APP_SERVER=0` 关闭未绑定新线程的自动启用，供显式选择旧路径和 legacy 测试使用；已有 pinned 线程或显式 endpoint 不能借此退回旧适配器。只有 CLI 明确报告无 `app-server` 子命令，或有效 app-server 帮助明确不含 `--listen` 时，新线程才允许兼容回退；启动错误不能当作“不支持”。
 

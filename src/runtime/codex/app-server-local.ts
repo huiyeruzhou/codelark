@@ -149,6 +149,28 @@ function socketExists(socket: string): boolean {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
 }
 
+/** The stable, uid-owned 0700 directory is the ownership boundary across restarts. */
+async function releaseStalePrivateSocket(socket: string, endpoint: string, codexHome: string): Promise<boolean> {
+  const before = fs.lstatSync(socket, { throwIfNoEntry: false });
+  if (!before || (process.getuid && before.uid !== process.getuid())) return false;
+  if (!before.isSocket()) {
+    if (!before.isSymbolicLink()) return false;
+    // Codex owns the destination; we may reclaim only our publication entry.
+    const target = fs.statSync(socket, { throwIfNoEntry: false });
+    if (target && (!target.isSocket() || (process.getuid && target.uid !== process.getuid()))) return false;
+    if (!target) {
+      const destination = fs.readlinkSync(socket);
+      const managedDirectory = `/tmp/codex-daemon-${process.getuid?.()}`;
+      if (path.dirname(destination) !== managedDirectory || !/^[a-f0-9]{64}$/.test(path.basename(destination))) return false;
+    }
+  }
+  try { await probe(endpoint, codexHome); return true; }
+  catch (error) { if (!unavailable(error)) throw error; }
+  const after = fs.lstatSync(socket, { throwIfNoEntry: false });
+  if (after && before.dev === after.dev && before.ino === after.ino) fs.unlinkSync(socket);
+  return false;
+}
+
 async function releaseOwnedSocket(backend: OwnedBackend, endpoint: string, codexHome: string): Promise<void> {
   const identity = backend.socket;
   if (!identity) return;
@@ -231,7 +253,9 @@ export function prepareCodexLocalAppServer(options: {
       } finally { clearTimeout(timer); }
     }
     assertCurrent();
-    // A refused connection does not authorize deleting a stale socket or another file.
+    // Recover this home's private endpoint even when the previous Bridge lost
+    // its in-memory ChildProcess record. Never touch an external endpoint/file.
+    if (socket && await releaseStalePrivateSocket(socket, endpoint, codexHome)) { assertCurrent(); return reused(); }
     if (socket && socketExists(socket)) throw new Error(`app-server socket 已存在但不可连接，未删除或替换：${socket}`);
     const invocation = localAppServerInvocation(options.executable);
     let help: string;
