@@ -11,6 +11,16 @@ import {
 } from '../../../../bridge/mirror/turns.js';
 
 describe('mirror-turns pending delivery queue', () => {
+  it('shows quoted replies from native transcripts in both live history and recovered user text', () => {
+    const subscription = { sessionId: 'quoted', threadId: 'native', pendingTurn: null } as any;
+    const content = '<quoted_message platform="feishu" message_id="om_parent" message_type="text">\n原报告\n</quoted_message>\n\n1';
+    consumeMirrorRecords(subscription, [{ signature: 'quoted-input', type: 'message', role: 'user', content,
+      timestamp: '2026-11-30T09:00:00.000Z', turnId: 'quoted-turn' }]);
+    assert.match(subscription.pendingTurn.userText, /引用消息[\s\S]*原报告[\s\S]*1/);
+    assert.equal(subscription.pendingTurn.historyItems[0].content, '**引用消息**：\n原报告\n\n**本次回复**：\n\n1');
+    assert.doesNotMatch(subscription.pendingTurn.userText, /quoted_message/);
+  });
+
   it('keeps the latest activity clock when a frozen transcript catches up with backdated records', () => {
     const subscription = { sessionId: 'cursor', threadId: 'native', pendingTurn: null } as any;
     const old = '2026-11-18T10:30:00.000Z';

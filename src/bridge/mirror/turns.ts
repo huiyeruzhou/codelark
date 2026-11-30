@@ -1,4 +1,5 @@
 import type { ContextUsageInfo } from '../../shared/progress/context-usage.js';
+import { formatUserPromptForDisplay } from '../../shared/user-prompt-display.js';
 import type { RuntimeNoticeInfo, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
 import { buildMirrorStreamKey, formatMirrorUserText } from './formatters.js';
 import { toolCallEventFromMirrorRecord } from '../../shared/progress/tool-events.js';
@@ -464,8 +465,8 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
       const pendingTurn = ensureMirrorTurnState(subscription, record);
       const text = record.content.trim();
       if (text) {
-        appendMirrorUserText(pendingTurn, text);
-        applyUnifiedTurnHistoryUserText(pendingTurn, (record.userPrompt || text).trim());
+        appendMirrorUserText(pendingTurn, formatUserPromptForDisplay(text));
+        applyUnifiedTurnHistoryUserText(pendingTurn, formatUserPromptForDisplay((record.userPrompt || text).trim()));
         stampHistoryForkSource(subscription, pendingTurn, record);
         hooks.onStreamText?.(subscription, pendingTurn);
       }

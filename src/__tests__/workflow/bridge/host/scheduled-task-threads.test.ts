@@ -72,6 +72,18 @@ function fixture(thread = true, inputAddress = address, streamChat?: (params: St
 beforeEach(() => { fs.rmSync(path.join(CODELARK_HOME, 'data'), { recursive: true, force: true }); fs.rmSync(path.join(CODELARK_HOME, 'config.toml'), { force: true }); });
 afterEach(() => _testOnly.resetStateForTests());
 
+it('echoes the quoted original and the reply while delivering the original context to the model', async () => {
+  const f = fixture(false);
+  const contextText = '<quoted_message platform="feishu" message_id="om_report" message_type="text">\n迁移报告\nQUOTE_END\n</quoted_message>';
+  await f.send('1', { contextText });
+  assert.equal(f.calls[0].prompt, `${contextText}\n\n1`);
+  const users = f.adapter.histories.flat().filter(item => item.type === 'markdown' && item.role === 'user');
+  assert(users.some(item => item.type === 'markdown' && item.content.includes('迁移报告\nQUOTE_END\n\n**本次回复**：\n\n1')));
+  assert(users.every(item => item.type !== 'markdown' || !item.content.includes('<quoted_message')));
+  assert.equal(f.calls[0].acpTurnContext?.userText, '**引用消息**：\n迁移报告\nQUOTE_END\n\n**本次回复**：\n\n1');
+});
+
+
 it('runs queued /then inputs once in order after the current turn and a follow-up both fail', async () => {
   const streams: ReadableStreamDefaultController<string>[] = [];
   const f = fixture(false, address, () => new ReadableStream({ start(controller) { streams.push(controller); } }));

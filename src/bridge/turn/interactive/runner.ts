@@ -67,6 +67,7 @@ import {
 } from '../../session/support.js';
 import { maskSecrets } from '../../../shared/logger.js';
 import { sanitizeInput } from '../../../shared/security/validators.js';
+import { formatUserPromptForDisplay } from '../../../shared/user-prompt-display.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
 function generateDraftId(): number {
@@ -686,7 +687,7 @@ export async function runInteractiveMessage(
   try {
     const promptText = text || (attachments && attachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
     if (useInteractiveStreamUi && !isCursorTranscriptTurn && msg.text.trim()) {
-      applyUnifiedTurnHistoryUserText(streamState, msg.text);
+      applyUnifiedTurnHistoryUserText(streamState, formatUserPromptForDisplay(msg.text, msg.contextText));
       streamUi.feedback.pushHistory(streamState.historyItems);
     }
 
@@ -731,7 +732,7 @@ export async function runInteractiveMessage(
           channelType: msg.address.channelType,
           chatId: msg.address.chatId,
           requestMessageId,
-          userText: msg.text,
+          userText: formatUserPromptForDisplay(msg.text, msg.contextText),
         },
         reattachAcpTurnId: deps.reattachAcpTurn?.turnId,
         onHostedAcpTurn: (turnId) => {
