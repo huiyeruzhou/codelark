@@ -86,14 +86,20 @@ for (const active of [false, true]) {
   });
 }
 
-it('unsupported Desktop Stop propagates failure without aborting the observer', async () => {
+it('unsupported Desktop Stop degrades cleanly, releases local task, and unblocks runtime switching', async () => {
   const f = fixture('cursor');
   f.store.updateSession(f.session.id, { runtime: { cursor: { sessionId: 'desktop-thread', provider: 'tmux', transport: 'desktop' } } });
   const abortController = new AbortController();
   f.state.activeTasks.set(f.session.id, { id: 'active', sessionId: f.session.id, abortController });
+  f.health.recordInteractiveStart(f.session.id);
   f.deps.stopCursorDesktopThread = async () => { throw new Error('unsupported Stop'); };
-  await assert.rejects(f.stop(), /unsupported Stop/);
-  assert.equal(abortController.signal.aborted, false);
+  const result = await f.stop();
+  assert.equal(result.stopped, true);
+  assert.equal(result.method, 'forced_local_stop');
+  assert.match(result.detail, /unsupported Stop/);
+  assert.match(result.detail, /未收到远端中断确认/);
+  assert.equal(abortController.signal.aborted, true);
+  assert.equal(f.store.getSession(f.session.id)?.runtime_status, 'idle');
   assert.deepEqual(f.sent, []);
   assert.deepEqual(f.healthEnds, []);
 });
@@ -235,13 +241,18 @@ it('active Cursor ACP stop aborts the active task without sending tmux key seque
   assert.deepEqual(f.sent, []);
 });
 
-it('failed tmux input propagates failure without manufacturing an aborted state', async () => {
+it('failed tmux input degrades cleanly without throwing and clears local blocking state', async () => {
   const f = fixture();
   f.health.recordInteractiveStart(f.session.id);
   f.replaceSend(async () => { throw new Error('fixture target disappeared'); });
-  await assert.rejects(f.stop(), /fixture target disappeared/);
+  const result = await f.stop();
+  assert.equal(result.stopped, true);
+  assert.equal(result.method, 'forced_local_stop');
+  assert.match(result.detail, /fixture target disappeared/);
+  assert.match(result.detail, /未收到远端中断确认/);
   assert.deepEqual(f.healthEnds, []);
-  assert.equal(f.store.getSession(f.session.id)?.health_status, 'running_active');
+  assert.equal(f.store.getSession(f.session.id)?.runtime_status, 'idle');
+  assert.equal(f.store.getSession(f.session.id)?.health_status, 'aborted');
 });
 
 it('does not send the second Kimi interrupt after the chat changes binding', async () => {

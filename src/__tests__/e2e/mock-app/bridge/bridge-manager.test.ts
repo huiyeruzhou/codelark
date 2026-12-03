@@ -1047,6 +1047,13 @@ describe('bridge-manager resolveCommandAlias', () => {
   it('treats double slash as an escaped model prompt prefix', () => {
     assert.equal(_testOnly.isBridgeCommandText('/status'), true);
     assert.equal(_testOnly.isBridgeCommandText('/check'), true);
+    assert.equal(_testOnly.isBridgeCommandText('/stop'), true);
+    assert.equal(_testOnly.isBridgeCommandText('/stop@kasumi'), true);
+    assert.equal(_testOnly.isBridgeCommandText('/stop 执行失败，请稍后重试。'), false);
+    assert.equal(_testOnly.isBridgeCommandText('/stop 执行失败，请稍后重试。\n？？？？\n\nError: app-server (-32600): Server is draining'), false);
+    assert.equal(_testOnly.isBridgeCommandText('/runtime cursor\n为什么切换失败？'), false);
+    assert.equal(_testOnly.isBridgeCommandText('/every 10m 第一行\n第二行'), true);
+    assert.equal(_testOnly.isBridgeCommandText('/goal'), true);
     assert.equal(_testOnly.isBridgeCommandText('//status'), false);
     assert.equal(_testOnly.toModelPromptText('//status'), '/status');
     assert.equal(_testOnly.toModelPromptText('//'), '/');

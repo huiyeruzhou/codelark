@@ -8,9 +8,10 @@ import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { test, type TestContext } from 'node:test';
-import { codexLocalAppServerEndpoint, prepareCodexLocalAppServer, closeCodexLocalAppServers, localAppServerInvocation, getCodexLocalAppServerStatuses } from '../../../../runtime/codex/app-server-local.js';
+import { codexLocalAppServerEndpoint, prepareCodexLocalAppServer, recoverDrainingCodexLocalAppServer, closeCodexLocalAppServers, localAppServerInvocation, getCodexLocalAppServerStatuses } from '../../../../runtime/codex/app-server-local.js';
 import { prepareCodexAppServerSession, closeCodexAppServerSessions, getCodexAppServerServiceStatuses } from '../../../../runtime/codex/app-server-registry.js';
-import { CodexAppServerClient } from '../../../../runtime/codex/app-server-client.js';
+import { CodexAppServerClient, isCodexServerDrainingError } from '../../../../runtime/codex/app-server-client.js';
+import { CodexAppServerLifecycle } from '../../../../runtime/codex/app-server-lifecycle.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -64,9 +65,19 @@ wss.on('connection', socket => socket.on('message', data => {
   else if (m.method === 'config/read') reply({ config: { cli_auth_credentials_store: mode === 'persistent-auth' ? 'file' : 'ephemeral' }, cwd: process.cwd() });
   else if (m.method === 'account/login/start' && mode === 'login-error') socket.send(JSON.stringify({ id: m.id, error: { code: -32000, message: 'mock login rejected' } }));
   else if (m.method === 'thread/start') {
+    if (mode === 'drain-orphan' && fs.existsSync(${JSON.stringify(path.join(root, 'draining.flag'))})) {
+      socket.send(JSON.stringify({ id: m.id, error: { code: -32600, message: 'Server is draining; retry after reconnecting' } }));
+      return;
+    }
     const thread = { id: 'thread-' + Object.keys(threads).length, turns: [] };
     threads[thread.id] = thread; fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(threads)); reply({ thread });
-  } else if (['thread/resume', 'thread/read'].includes(m.method)) reply({ thread: threads[m.params.threadId] });
+  } else if (['thread/resume', 'thread/read'].includes(m.method)) {
+    if (mode === 'drain-orphan' && m.method === 'thread/resume' && fs.existsSync(${JSON.stringify(path.join(root, 'draining.flag'))})) {
+      socket.send(JSON.stringify({ id: m.id, error: { code: -32600, message: 'Server is draining; retry after reconnecting' } }));
+      return;
+    }
+    reply({ thread: threads[m.params.threadId] });
+  }
   else reply({ status: 'unsubscribed' });
 }));
 if (endpoint.startsWith('unix://')) {
@@ -77,7 +88,13 @@ if (endpoint.startsWith('unix://')) {
   } else server.listen(entry);
 }
 else { const url = new URL(endpoint); server.listen(Number(url.port), url.hostname); }
-process.on('SIGTERM', () => { for (const s of wss.clients) s.terminate(); server.close(() => process.exit(0)); });
+process.on('SIGTERM', () => {
+  if (mode === 'drain-orphan' && fs.existsSync(${JSON.stringify(path.join(root, 'draining.flag'))})) {
+    // Simulate Codex 0.163 app-server lingering in draining state after SIGTERM.
+    return;
+  }
+  for (const s of wss.clients) s.terminate(); server.close(() => process.exit(0));
+});
 `;
   fs.writeFileSync(executable, source);
   const endpoint = codexLocalAppServerEndpoint(root);
@@ -461,4 +478,101 @@ test('Windows npm shim resolves its installed native binary without a shell or c
   assert.deepEqual(localAppServerInvocation(path.join(f.root, 'codex.cmd'), 'win32'), { command: binary, args: [] });
   fs.rmSync(binary);
   assert.throws(() => localAppServerInvocation(path.join(f.root, 'codex.cmd'), 'win32'), /缺少原生/);
+});
+
+test('lifecycle drops draining connection and clears rejected submission so reconnect can recover', async (t) => {
+  let draining = true;
+  let connections = 0;
+  let drainingEvents = 0;
+  const server = http.createServer();
+  const { WebSocketServer } = createRequire(import.meta.url)('ws');
+  const wss = new WebSocketServer({ server });
+  wss.on('connection', (socket: any) => {
+    connections += 1;
+    socket.on('message', (data: any) => {
+      const m = JSON.parse(String(data));
+      if (m.id === undefined) return;
+      if (m.method === 'initialize') socket.send(JSON.stringify({ id: m.id, result: { codexHome: process.env.CODEX_HOME } }));
+      else if (m.method === 'thread/loaded/list') socket.send(JSON.stringify({ id: m.id, result: { data: [] } }));
+      else if (m.method === 'thread/resume') {
+        if (draining) {
+          socket.send(JSON.stringify({ id: m.id, error: { code: -32600, message: 'Server is draining; retry after reconnecting' } }));
+        } else {
+          socket.send(JSON.stringify({ id: m.id, result: { thread: { id: m.params.threadId, turns: [] } } }));
+        }
+      } else {
+        socket.send(JSON.stringify({ id: m.id, result: {} }));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  t.after(async () => {
+    for (const c of wss.clients) c.terminate();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const lifecycle = new CodexAppServerLifecycle(`ws://127.0.0.1:${addr.port}`, {
+    onDraining: () => { drainingEvents += 1; draining = false; },
+  });
+  t.after(() => lifecycle.close());
+
+  await assert.rejects(lifecycle.ensureThread({ threadId: 't-drain' }), (err) => isCodexServerDrainingError(err));
+  assert.equal(drainingEvents, 1);
+  assert.equal(lifecycle.connectionSnapshot().connection, 'disconnected');
+  assert.equal(await lifecycle.ensureThread({ threadId: 't-drain' }), 't-drain');
+  assert.equal(connections, 2);
+  assert.equal(lifecycle.connectionSnapshot().connection, 'ready');
+});
+
+test('recoverDrainingCodexLocalAppServer terminates an orphaned draining private backend and restores service', { skip: process.platform === 'win32', timeout: 15_000 }, async (t) => {
+  const f = fixture(t, 'drain-orphan');
+  const drainFlag = path.join(f.root, 'draining.flag');
+  const marker = path.join(f.root, 'orphan.json');
+  const localModule = new URL('../../../../runtime/codex/app-server-local.ts', import.meta.url).href;
+  const clientModule = new URL('../../../../runtime/codex/app-server-client.ts', import.meta.url).href;
+  const script = `import fs from 'node:fs';
+import { prepareCodexLocalAppServer, getCodexLocalAppServerStatuses } from ${JSON.stringify(localModule)};
+import { CodexAppServerClient } from ${JSON.stringify(clientModule)};
+const endpoint = await prepareCodexLocalAppServer({ executable: ${JSON.stringify(f.executable)}, env: process.env, codelarkHome: ${JSON.stringify(f.root)} });
+const client = await CodexAppServerClient.connect(endpoint);
+const { thread } = await client.request('thread/start');
+fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ thread, pid: getCodexLocalAppServerStatuses()[0].pid }));
+process.kill(process.pid, 'SIGKILL');`;
+  await assert.rejects(execFileAsync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], { env: f.env }),
+    (error: any) => error.signal === 'SIGKILL');
+  const original = JSON.parse(fs.readFileSync(marker, 'utf8'));
+  t.after(() => { try { process.kill(original.pid, 'SIGKILL'); } catch {} });
+
+  // Simulate the orphan server stuck in draining (initialize + loaded/list still pass, thread/resume returns -32600 draining, SIGTERM ignored).
+  fs.writeFileSync(drainFlag, '1');
+  const probeClient = await CodexAppServerClient.connect(f.endpoint);
+  try {
+    await assert.rejects(
+      probeClient.request('thread/resume', { threadId: original.thread.id }),
+      (error) => isCodexServerDrainingError(error),
+    );
+  } finally { probeClient.close(); }
+
+  // Clear flag before the replacement process serves requests (the orphan itself is still alive and ignoring SIGTERM until SIGKILL).
+  // Wait: keep flag until after recovery kills the orphan, OR have flag cleared once replacement starts.
+  // Instead, remove flag right after verifying orphan pid dies; wait - the orphan checks flag on SIGTERM!
+  // Let's keep flag during recoverDrainingCodexLocalAppServer so orphan ignores SIGTERM and exercises SIGKILL escalation,
+  // then remove flag so the fresh server serves thread/resume cleanly!
+  const recoveredEndpoint = await recoverDrainingCodexLocalAppServer({
+    executable: f.executable,
+    env: f.env,
+    codelarkHome: f.root,
+    graceMs: 200,
+  });
+  assert.equal(recoveredEndpoint, f.endpoint);
+  assert.throws(() => process.kill(original.pid, 0), /ESRCH/, 'orphaned draining backend must be terminated');
+  const newStatus = getCodexLocalAppServerStatuses().find((s) => s.endpoint === f.endpoint)!;
+  assert.equal(newStatus.state, 'running');
+  assert.notEqual(newStatus.pid, original.pid);
+  fs.unlinkSync(drainFlag);
+  const freshClient = await CodexAppServerClient.connect(f.endpoint);
+  try {
+    const resumed = await freshClient.request<{ thread: { id: string } }>('thread/resume', { threadId: original.thread.id });
+    assert.equal(resumed.thread.id, original.thread.id);
+  } finally { freshClient.close(); }
 });

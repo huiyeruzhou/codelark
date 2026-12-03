@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { CODELARK_HOME } from '../../configuration/paths.js';
-import { CodexAppServerClient, isCodexActiveWriterError } from './app-server-client.js';
+import { CodexAppServerClient, isCodexActiveWriterError, isCodexServerDrainingError } from './app-server-client.js';
 
 const execFileAsync = promisify(execFile);
 function canonical(value: string): string {
@@ -106,6 +106,7 @@ export function describeCodexAppServerError(error: unknown, phase = 'app-server 
   else if (code === 'EADDRINUSE' || code === 'ENOTSOCK' || /socket.*(?:已存在|已被占用)|地址已被/.test(message)) reason = '本机地址已被占用或不是 socket，未替换已有资源。';
   else if (code === 'EACCES' || code === 'EPERM' || /permission denied|access denied|不是当前用户的私有目录/i.test(message)) reason = '权限不足，请检查可执行文件及 socket 目录权限。';
   else if (isCodexActiveWriterError(error)) reason = '线程仍由另一 Codex 进程持有；未发送输入，也未回退旧执行路径。';
+  else if (isCodexServerDrainingError(error)) reason = 'Codex app-server 正在排空关闭（draining），已断开旧连接并等待服务恢复。';
   else if (code === -32601 || /unrecognized subcommand|不支持.*--listen|无法确认.*--listen|unknown variant/i.test(message)) reason = '当前 Codex CLI 或服务不支持所需 app-server 协议。';
   else if (code === 'ETIMEDOUT' || /timed?\s*out|timeout|超时/i.test(message)) reason = '连接或协议请求超时，请检查服务是否可用。';
   else if (/401|403|unauthori[sz]ed|authentication|login|认证|凭据/i.test(message)) reason = '认证失败，请检查此后端的 Codex 登录或 API key 配置。';
@@ -117,6 +118,7 @@ export function describeCodexAppServerError(error: unknown, phase = 'app-server 
   return `${phase}失败：${reason}`;
 }
 const preparing = new Map<string, { codexHome: string; promise: Promise<string | undefined> }>();
+const recovering = new Map<string, Promise<string | undefined>>();
 let generation = 0;
 
 function unavailable(error: unknown): boolean {
@@ -191,21 +193,138 @@ async function releaseOwnedSocket(backend: OwnedBackend, endpoint: string, codex
   if (unchanged()) fs.unlinkSync(identity.path);
 }
 
-function stopOwned(backend: OwnedBackend): Promise<void> {
+function stopOwned(backend: OwnedBackend, graceMs = 5_000): Promise<void> {
   if (backend.stop) return backend.stop;
   const running = () => backend.child.exitCode === null && backend.child.signalCode === null;
   if (running()) backend.child.kill('SIGTERM');
-  const timer = setTimeout(() => { if (running()) backend.child.kill('SIGKILL'); }, 5_000);
-  timer.unref();
+  // Keep the escalation timer ref'd until the child exits so a shutting-down
+  // Bridge cannot exit before SIGKILL terminates a draining private backend.
+  const timer = setTimeout(() => { if (running()) backend.child.kill('SIGKILL'); }, graceMs);
   backend.stop = backend.exited.finally(() => clearTimeout(timer));
   return backend.stop;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+function matchesPrivateAppServerArgs(args: string[], endpoint: string): boolean {
+  if (!args.includes('app-server')) return false;
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--listen' && args[i + 1] === endpoint) return true;
+    if (args[i] === `--listen=${endpoint}`) return true;
+  }
+  return false;
+}
+
+async function findOrphanPrivateAppServerPids(endpoint: string): Promise<number[]> {
+  if (process.platform === 'win32') return [];
+  const uid = process.getuid?.();
+  if (process.platform === 'linux') {
+    const matched: number[] = [];
+    let entries: string[];
+    try { entries = fs.readdirSync('/proc'); } catch { return []; }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+      try {
+        if (uid !== undefined) {
+          const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+          const uidLine = status.match(/^Uid:\s+(\d+)/m);
+          if (!uidLine || Number(uidLine[1]) !== uid) continue;
+        }
+        const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        const args = cmdline.split('\0').filter(Boolean);
+        if (matchesPrivateAppServerArgs(args, endpoint)) matched.push(pid);
+      } catch { /* Process exited or is inaccessible. */ }
+    }
+    return matched;
+  }
+  if (uid === undefined) return [];
+  try {
+    const { stdout } = await execFileAsync('ps', ['-u', String(uid), '-o', 'pid=,args='], {
+      timeout: 5_000, maxBuffer: 1024 * 1024,
+    });
+    const matched: number[] = [];
+    for (const line of stdout.split('\n')) {
+      const match = line.trim().match(/^(\d+)\s+(.+)$/);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+      const args = match[2]!.trim().split(/\s+/);
+      if (matchesPrivateAppServerArgs(args, endpoint)) matched.push(pid);
+    }
+    return matched;
+  } catch { return []; }
+}
+
+async function waitForPidsToExit(pids: number[], timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pids.every((pid) => !isProcessAlive(pid))) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return pids.every((pid) => !isProcessAlive(pid));
+}
+
+async function terminateOrphanPrivateAppServer(endpoint: string, graceMs: number): Promise<void> {
+  const pids = await findOrphanPrivateAppServerPids(endpoint);
+  if (!pids.length) return;
+  for (const pid of pids) {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* Already exited. */ }
+  }
+  if (await waitForPidsToExit(pids, graceMs)) return;
+  for (const pid of pids) {
+    if (isProcessAlive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* Already exited. */ }
+    }
+  }
+  await waitForPidsToExit(pids, 2_000);
+}
+
+/**
+ * Recover a private Bridge-owned app-server that is stuck draining (e.g. an
+ * orphaned server left behind after a previous Bridge shutdown). Never touches
+ * external or Desktop-managed endpoints.
+ */
+export function recoverDrainingCodexLocalAppServer(options: {
+  executable: string;
+  env: NodeJS.ProcessEnv;
+  codelarkHome?: string;
+  graceMs?: number;
+}): Promise<string | undefined> {
+  const endpoint = codexLocalAppServerEndpoint(options.codelarkHome);
+  const existing = recovering.get(endpoint);
+  if (existing) return existing;
+  const epoch = generation;
+  const graceMs = options.graceMs ?? 1_500;
+  const operation = (async () => {
+    const currentOwned = owned.get(endpoint);
+    if (currentOwned) {
+      await stopOwned(currentOwned, graceMs);
+    } else {
+      await terminateOrphanPrivateAppServer(endpoint, graceMs);
+    }
+    if (epoch !== generation) throw new Error('Bridge 已关闭，未继续恢复私有 app-server。');
+    return prepareCodexLocalAppServer(options);
+  })().finally(() => {
+    if (recovering.get(endpoint) === operation) recovering.delete(endpoint);
+  });
+  recovering.set(endpoint, operation);
+  return operation;
 }
 
 /** Close only children actually spawned by this Bridge, never a reused listener. */
 export function closeCodexLocalAppServers(): Promise<void> {
   generation++;
-  const closing = [...owned.values()].map(stopOwned);
-  return Promise.all([...closing, ...[...preparing.values()].map((entry) => entry.promise.catch(() => undefined))]).then(() => undefined);
+  const closing = [...owned.values()].map((backend) => stopOwned(backend));
+  return Promise.all([
+    ...closing,
+    ...[...preparing.values()].map((entry) => entry.promise.catch(() => undefined)),
+    ...[...recovering.values()].map((promise) => promise.catch(() => undefined)),
+  ]).then(() => undefined);
 }
 
 export function prepareCodexLocalAppServer(options: {

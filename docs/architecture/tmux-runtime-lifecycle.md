@@ -158,7 +158,7 @@ Codex 0.163.0 在 Unix 上可将 `--listen` 指定路径发布为指向原生管
 
 后台订阅只恢复已有的原生线程，包括 registry 已持久保存、但 BridgeSession 尚未写回 threadId 的绑定。`/clear` 和 `/new` 继承 endpoint 只表示选择了后端，不能因此创建空线程；第一条真实输入或显式 `/p tmux` 才负责创建。尚未创建线程的空会话不需要请求后端停止。原生 Codex 可能不持久保存零输入的预热线程，因此不能用后台创建空线程来代替订阅恢复。
 
-消息发给协议执行适配器，由 thread/start 或 thread/resume 确认线程，再用 turn/start 提交；活动轮次上的明确追加用 turn/steer 并携带 expectedTurnId。/stop 使用 turn/interrupt，目标必须为当前服务器确认的 turnId。普通消息与 direct provider 共用 turn 配置转换，后续修改模型、sandbox、approvalPolicy、工作目录会传给下一次 turn/start；remote resume 不能再传本地权限覆盖参数。
+消息发给协议执行适配器，由 thread/start 或 thread/resume 确认线程，再用 turn/start 提交；活动轮次上的明确追加用 turn/steer 并携带 expectedTurnId。/stop 使用 turn/interrupt，目标必须为当前服务器确认的 turnId；若后端断连、处于 draining 或无法确认中断，`/stop` 仍会无条件清理本地任务与阻塞状态，不报错失败也不阻塞 `/runtime` 切换。当私有 app-server 返回 `-32600: Server is draining` 或发送 `serverShuttingDown` 时，lifecycle 会主动断开旧连接并回收卡在 draining 的私有后端（含旧 Bridge 遗留的孤儿私有进程）后重建连接。普通消息与 direct provider 共用 turn 配置转换，后续修改模型、sandbox、approvalPolicy、工作目录会传给下一次 turn/start；remote resume 不能再传本地权限覆盖参数。
 
 通知转换为既有 BridgeMirrorRecord，复用现有卡片、投递重试和 TurnCoordinator。协议线程只允许这一份事件源决定进度和终态，不能再由 JSONL 与抓屏平行生成结束事件。其他 runtime 与旧 Codex 继续使用原记录来源。进程关闭、静默超时、编辑框出现、JSONL 暂无增量都不是协议轮次完成的证据。
 

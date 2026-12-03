@@ -270,3 +270,92 @@ test('monitor with thread mode off does not attach its synthetic execution ID as
   assert.equal(f.adapter.sent.filter((message) => message.startNewThread).length, 0);
   assert.equal(f.handle.lifecycle.replyTarget('control-thread', 'unexpected-turn'), undefined);
 });
+
+test('/stop succeeds unconditionally when Codex app-server is draining and unblocks /runtime switch', async (t) => {
+  resetBridgeTestState();
+  _testOnly.resetStateForTests();
+  const store = initBridgeTestContext();
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const info = wss.address(); assert(info && typeof info === 'object');
+  wss.on('connection', (socket) => socket.on('message', (data) => {
+    const message = JSON.parse(String(data));
+    if (message.id === undefined) return;
+    if (message.method === 'initialize') {
+      socket.send(JSON.stringify({ id: message.id, result: { codexHome: process.env.CODEX_HOME } }));
+    } else if (message.method === 'thread/loaded/list') {
+      socket.send(JSON.stringify({ id: message.id, result: { data: [] } }));
+    } else {
+      socket.send(JSON.stringify({
+        id: message.id,
+        error: { code: -32600, message: 'Server is draining; retry after reconnecting' },
+      }));
+    }
+  }));
+  t.after(async () => {
+    _testOnly.resetStateForTests();
+    await closeCodexAppServerSessions();
+    for (const socket of wss.clients) socket.terminate();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  });
+  const endpoint = `ws://127.0.0.1:${info.port}`;
+  const address = { channelType: 'feishu', chatId: 'draining-stop-runtime-switch' };
+  const binding = router.createBinding(address, process.cwd());
+  store.updateSession(binding.bridgeSessionId, {
+    runtime: { activeRuntime: 'codex', codex: { threadId: 'draining-thread', appServerEndpoint: endpoint } },
+    runtime_status: 'unknown',
+    health_status: 'suspected_detached',
+    active_tool_name: 'exec_command',
+    active_tools_json: JSON.stringify([{ id: 't1', name: 'exec_command', startedAt: new Date().toISOString() }]),
+  });
+  const adapter = new RecordingAdapter();
+
+  await _testOnly.handleMessage(adapter, inboundMessage(address, '/runtime cursor'));
+  assert.match(adapter.sent.at(-1)!.text, /请先停止当前对话/);
+
+  await _testOnly.handleMessage(adapter, inboundMessage(address, '/stop'));
+  assert.doesNotMatch(adapter.sent.at(-1)!.text, /\/stop 执行失败/);
+  assert.match(adapter.sent.at(-1)!.text, /已强制停止本地会话并解除切换阻塞/);
+  assert.equal(store.getSession(binding.bridgeSessionId)?.runtime_status, 'idle');
+  assert.equal(store.getSession(binding.bridgeSessionId)?.active_tools_json, undefined);
+
+  await _testOnly.handleMessage(adapter, inboundMessage(address, '/runtime cursor'));
+  assert.doesNotMatch(adapter.sent.at(-1)!.text, /请先停止当前对话/);
+  assert.match(adapter.sent.at(-1)!.text, /已创建并切换 Runtime|已切换 Runtime/);
+  const switchedBinding = store.getChannelChat(address.channelType, address.chatId)!;
+  assert.notEqual(switchedBinding.bridgeSessionId, binding.bridgeSessionId);
+  assert.equal(store.getSession(switchedBinding.bridgeSessionId)?.runtime?.activeRuntime, 'cursor');
+});
+
+test('/stop on an active Codex app-server turn immediately unblocks /runtime without waiting for turn/completed', async (t) => {
+  resetBridgeTestState();
+  const f = await fixture(t, true, 'active-stop-runtime-switch');
+  f.store.updateSession(f.binding.bridgeSessionId, {
+    runtime_status: 'running',
+    health_status: 'running_active',
+  });
+  await f.send('/stop');
+  assert.match(f.adapter.sent.at(-1)!.text, /已请求中断/);
+  await f.send('/runtime cursor');
+  assert.doesNotMatch(f.adapter.sent.at(-1)!.text, /请先停止当前对话/);
+  assert.match(f.adapter.sent.at(-1)!.text, /已创建并切换 Runtime|已切换 Runtime/);
+});
+
+test('pasted error message starting with /stop is delivered to the Agent instead of triggering /stop', async (t) => {
+  resetBridgeTestState();
+  const f = await fixture(t, false, 'pasted-stop-error-text');
+  const pasted = [
+    '/stop 执行失败，请稍后重试。',
+    '？？？？',
+    '',
+    '新消息',
+    'Error: app-server (-32600): Server is draining; retry after reconnecting',
+  ].join('\n');
+  const msg = inboundMessage(f.address, pasted);
+  assert.equal(_testOnly.isBridgeCommandText(pasted), false);
+  assert.equal(_testOnly.adapterImmediateLane(msg, 'regular'), null);
+  await f.send(pasted);
+  assert.equal(f.calls.some((call) => call.method === 'turn/interrupt'), false);
+  assert.equal(f.inputCalls().length, 1);
+  assert.deepEqual(f.inputCalls()[0]!.params.input, [{ type: 'text', text: pasted }]);
+});

@@ -119,6 +119,24 @@ const KNOWN_BRIDGE_COMMANDS = new Set([
   '/help',
 ]);
 
+const STRICT_NO_ARG_COMMANDS = new Set([
+  '/stop',
+  '/clear-cancel',
+]);
+
+const MULTILINE_ARG_COMMANDS = new Set([
+  '/every',
+  '/then',
+  '/loop',
+  '/loop-until',
+  '/shell',
+  '/tmux',
+  '/tmux-key',
+  '/tmux-keys',
+  '/set',
+  '/doctor',
+]);
+
 export function isKnownBridgeCommand(rawCommand: string, args = ''): boolean {
   return KNOWN_BRIDGE_COMMANDS.has(resolveCommandAlias(rawCommand.toLowerCase(), args));
 }
@@ -129,7 +147,18 @@ export function isEscapedSlashPrompt(rawText: string): boolean {
 
 export function isBridgeCommandText(rawText: string): boolean {
   const trimmed = rawText.trim();
-  return trimmed.startsWith('/') && !trimmed.startsWith('//');
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
+  const commandToken = trimmed.split(/\s+/)[0] || '';
+  const rawCommand = commandToken.split('@')[0].toLowerCase();
+  const args = trimmed.slice(commandToken.length).trim();
+  const resolvedCommand = resolveCommandAlias(rawCommand, args);
+  // Strict no-arg control commands (e.g. /stop) must not swallow pasted error
+  // messages or prose that merely start with "/stop ...".
+  if (STRICT_NO_ARG_COMMANDS.has(resolvedCommand) && args.length > 0) return false;
+  // Multiline messages are treated as commands only for commands that accept
+  // multiline payloads (e.g. /every, /then, /shell, /tmux, /set, /doctor).
+  if (/[\r\n]/.test(trimmed) && !MULTILINE_ARG_COMMANDS.has(resolvedCommand)) return false;
+  return true;
 }
 
 export function toModelPromptText(rawText: string): string {

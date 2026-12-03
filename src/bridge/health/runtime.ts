@@ -1,3 +1,4 @@
+import { clearSessionStopRequested } from '../session/stop-running-session.js';
 import type { BridgeStore } from '../../domain/audit.js';
 import type { BridgeSession } from '../../domain/session.js';
 import type { BridgeMirrorRecord } from '../../runtime/contracts.js';
@@ -133,6 +134,7 @@ export function createSessionHealthRuntime(
   }
 
   function recordInteractiveStart(sessionId: string, detail?: string): void {
+    clearSessionStopRequested(sessionId);
     const nowIso = deps.nowIso();
     lastProgressPersistAt.set(sessionId, Date.now());
     updateSessionHealth(sessionId, {

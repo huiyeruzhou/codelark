@@ -69,7 +69,7 @@
 
 普通对话和本地记录 mirror 卡片共用 `buildStopActions`：活动时显示“停止”，正常完成时移除，异常或中断后禁用。按钮通过 `buildCommandCallbackData('/stop', sessionId)` 进入现有命令回调与 `stopRunningSession`，不另建停止流程；Codex app-server 使用协议中断，独立 tmux 使用对应终端控制。
 
-`/runtime`、配置表单保存以及需要先停止的 `/provider` 切换被阻止时，也返回同一停止按钮，并保留 `/stop` 文字入口。按钮只请求停止，任务结束前不提前切换或保存配置；确认结束后用户重试原命令。回调绑定原 BridgeSession，聊天已经切换时拒绝旧按钮，避免停止新会话。
+`/runtime`、配置表单保存以及需要先停止的 `/provider` 切换被阻止时，也返回同一停止按钮，并保留 `/stop` 文字入口。执行 `/stop` 后，无论远端是否立即回传终态或底层后端是否不可用，本地都会解除切换阻塞，用户可立即重试 `/runtime` 切换。回调绑定原 BridgeSession，聊天已经切换时拒绝旧按钮，避免停止新会话。
 
 ### 会话运行时配置
 

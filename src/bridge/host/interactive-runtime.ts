@@ -1,5 +1,6 @@
 import type { BridgeSession, BridgeStore } from '../../domain/index.js';
 import type { InteractiveTaskState } from '../turn/interactive/runner.js';
+import { clearSessionStopRequested } from '../session/stop-running-session.js';
 import {
   createSessionExecutor,
   type SessionExecutor,
@@ -113,6 +114,7 @@ export function createInteractiveRuntime(
   }
 
   function registerInteractiveTask(task: InteractiveTaskState): void {
+    clearSessionStopRequested(task.sessionId);
     getState().activeTasks.set(task.sessionId, task);
     syncSessionRuntimeState(task.sessionId);
   }

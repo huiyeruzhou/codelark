@@ -6,6 +6,7 @@ import {
   LEGACY_CONFIG_ENV_PATH as CONFIG_PATH,
   LEGACY_CONFIG_JSON_PATH as CONFIG_JSON_PATH,
 } from '../../../configuration/migrations/legacy/paths.js';
+import { clearAllSessionStopRequests } from '../../../bridge/session/stop-running-session.js';
 import { initBridgeContext } from '../../../bridge/host/context.js';
 import { BaseChannelAdapter } from '../../../channels/contracts.js';
 import type { CreateGroupChatOptions, CreatedGroupChat } from '../../../channels/contracts.js';
@@ -72,6 +73,7 @@ function cleanKimiRuntimeHome(): void {
 }
 
 export function resetBridgeTestState(options: ResetBridgeTestStateOptions = {}): void {
+  clearAllSessionStopRequests();
   fs.rmSync(BRIDGE_TEST_DATA_DIR, { recursive: true, force: true });
   fs.rmSync(path.join(CODELARK_HOME, 'config.toml'), { force: true });
   fs.rmSync(path.join(CODELARK_HOME, 'config'), { recursive: true, force: true });

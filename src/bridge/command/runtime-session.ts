@@ -31,6 +31,7 @@ import { projectSessionConfiguration } from '../session/command-use-cases/inheri
 import { getCodexThreadId } from '../turn/turn-classifier.js';
 import { sessionLooksRunning } from './session-args.js';
 import { readCodexBackendStatus, type CodexBackendStatus } from '../session/display/codex-backend-status.js';
+import { isSessionStopRequested } from '../session/stop-running-session.js';
 
 export type RuntimeName = RuntimeAgent;
 export type SupportedRuntimeName = RuntimeName;
@@ -164,6 +165,7 @@ export function sessionHasActiveRuntimeTurn(
   session: BridgeSession | null | undefined,
 ): boolean {
   if (!session) return false;
+  if (isSessionStopRequested(session.id)) return false;
   return Boolean(deps?.getActiveTask?.(session.id)) || sessionLooksRunning(session);
 }
 

@@ -218,7 +218,7 @@ import { isCodexThreadNotFoundError } from '../../runtime/codex/app-server-clien
 import { classifyCodexThreadKeyInput, CODEX_THREAD_UNSUPPORTED_KEYS } from '../command/tmux-args.js';
 import { requestCodexDesktopRestart } from '../command/codex-desktop-restart-confirmation.js';
 import { readCodexBackendStatus, type BridgeRuntimeStatus } from '../session/display/codex-backend-status.js';
-import { stopRunningSession } from '../session/stop-running-session.js';
+import { clearAllSessionStopRequests, stopRunningSession } from '../session/stop-running-session.js';
 import {
   observeAppServerRequests, handleAppServerRequestCallback, answerAppServerQuestion,
   closeAppServerRequestObservers, releaseAppServerRequestObserver, hasAppServerQuestion,
@@ -2726,6 +2726,7 @@ function resolveInboundCommandText(rawText: string): string {
 }
 
 function isHighPriorityControlCommandText(rawText: string): boolean {
+  if (!isBridgeCommandText(rawText)) return false;
   const resolvedCommand = resolveInboundCommandText(rawText);
   if (resolvedCommand === '/stop') return true;
   const args = rawText.trim().slice((rawText.trim().split(/\s+/)[0] || '').length).trim();
@@ -2756,6 +2757,7 @@ function isHighPriorityControlCallback(callbackData: string): boolean {
 }
 
 function isReadOnlyOrLongIoCommandText(rawText: string): boolean {
+  if (!isBridgeCommandText(rawText)) return false;
   const resolvedCommand = resolveInboundCommandText(rawText);
   return resolvedCommand === '/tmux-screen'
     || resolvedCommand === '/pty-screen'
@@ -2776,6 +2778,7 @@ function splitInboundCommandText(rawText: string): { resolvedCommand: string; ar
 }
 
 function sessionMutatingCommandLane(rawText: string): { jobKind: string; blocksConversation: boolean } | null {
+  if (!isBridgeCommandText(rawText)) return null;
   const { resolvedCommand, args } = splitInboundCommandText(rawText);
   if (SESSION_CONFIG_BARRIER_COMMANDS.has(resolvedCommand)) {
     // 无参数只查询当前选择，不等待正在执行或等待用户答复的轮次。
@@ -3322,6 +3325,7 @@ export async function stop(): Promise<void> {
   closeAppServerRequestObservers();
   clearCursorQuestions();
   clearCursorAcpQuestions();
+  clearAllSessionStopRequests();
   for (const type of Array.from(state.adapters.keys())) {
     await ADAPTER_RUNTIME.stopAdapterInstance(type);
   }
@@ -6230,6 +6234,7 @@ function resetStateForTests(): void {
   ADAPTER_RUNTIME.clearWarningCache();
   state.loopAborts.clear();
   state.activeTasks.clear();
+  clearAllSessionStopRequests();
   pendingCursorAcpInputs.clear();
   cursorAcpInputAdmissions.clear();
   pendingAcpRecoveries.clear();

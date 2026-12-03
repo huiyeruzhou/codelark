@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CODELARK_HOME } from '../../configuration/paths.js';
-import { CodexAppServerClient, appServerCliUrl, isCodexActiveWriterError } from './app-server-client.js';
+import { CodexAppServerClient, appServerCliUrl, isCodexActiveWriterError, isCodexServerDrainingError } from './app-server-client.js';
 import { CodexAppServerLifecycle, type AppServerSubmission, type AppServerThreadOptions } from './app-server-lifecycle.js';
 import { prepareCodexDesktopRemote, validateLocalEndpoint, type CodexDesktopRemote } from './desktop-remote.js';
 import { resolveCodexCliExecutable } from './cli-executable.js';
 import { buildCodexTuiEnv } from './tmux-provider.js';
-import { codexLocalAppServerEndpoint, prepareCodexLocalAppServer, closeCodexLocalAppServers, getCodexLocalAppServerStatuses, describeCodexAppServerError, type CodexLocalAppServerStatus } from './app-server-local.js';
+import { codexLocalAppServerEndpoint, prepareCodexLocalAppServer, recoverDrainingCodexLocalAppServer, closeCodexLocalAppServers, getCodexLocalAppServerStatuses, describeCodexAppServerError, type CodexLocalAppServerStatus } from './app-server-local.js';
 
 export interface CodexAppServerServiceStatus extends Omit<CodexLocalAppServerStatus, 'endpoint' | 'owner'> {
   id: string;
@@ -150,13 +150,25 @@ export async function prepareCodexAppServerSession(options: AppServerThreadOptio
     if (!lifecycle) {
       const backendKey = endpoint;
       const expectedHome = canonical(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+      let localDrainingPending = false;
+      const triggerLocalDrainingRecovery = async () => {
+        if (!local) return;
+        const env = buildCodexTuiEnv();
+        await recoverDrainingCodexLocalAppServer({ env, executable: resolveCodexCliExecutable({ env }) });
+      };
       lifecycle = new CodexAppServerLifecycle(endpoint, {
         connect: async () => {
           // Restart only a previously selected private backend, at the same address.
           // External/Desktop listeners remain owned by their service manager.
           if (local) {
             const env = buildCodexTuiEnv();
-            if (!await prepareCodexLocalAppServer({ env, executable: resolveCodexCliExecutable({ env }) })) {
+            const executable = resolveCodexCliExecutable({ env });
+            const shouldRecover = localDrainingPending;
+            localDrainingPending = false;
+            const prepared = shouldRecover
+              ? await recoverDrainingCodexLocalAppServer({ env, executable })
+              : await prepareCodexLocalAppServer({ env, executable });
+            if (!prepared) {
               throw new Error('此线程已绑定私有 app-server，但当前 CLI 不支持 --listen；未回退旧执行路径。');
             }
           }
@@ -167,6 +179,12 @@ export async function prepareCodexAppServerSession(options: AppServerThreadOptio
             return client;
           } catch (error) { client.close(); throw error; }
         },
+        onDraining: local ? () => {
+          localDrainingPending = true;
+          void triggerLocalDrainingRecovery().catch((recoveryError) => {
+            console.warn('[codex-app-server] 私有后端 draining 自动恢复失败:', recoveryError);
+          });
+        } : undefined,
         loadSubmission: (threadId) => read<AppServerSubmission>(`submission:${backendKey}:${threadId}`),
         saveSubmission: (threadId, submission) => save(`submission:${backendKey}:${threadId}`, submission),
         loadActiveTurn: (threadId) => read<string>(`active:${backendKey}:${threadId}`),
@@ -186,13 +204,25 @@ export async function prepareCodexAppServerSession(options: AppServerThreadOptio
     // ensureThread connects and authenticates first, then transfers ownership
     // immediately before resume. Two concurrent writers are rejected by Codex
     // and must never trigger fallback.
+    const ensureOptions = {
+      ...threadOptions,
+      threadId: options.threadId || pinned?.threadId,
+      config: { ...threadOptions.config, 'shell_environment_policy.set.CODELARK_HOME': CODELARK_HOME },
+    };
+    const beforeResume = options.threadId && !pinned && options.beforeResumeLegacyThread
+      ? async () => { await options.beforeResumeLegacyThread?.(); assertCurrent(); }
+      : undefined;
     let threadId: string;
     try {
-      threadId = await lifecycle.ensureThread({ ...threadOptions, threadId: options.threadId || pinned?.threadId,
-        config: { ...threadOptions.config, 'shell_environment_policy.set.CODELARK_HOME': CODELARK_HOME },
-      }, options.threadId && !pinned && options.beforeResumeLegacyThread
-        ? async () => { await options.beforeResumeLegacyThread?.(); assertCurrent(); }
-        : undefined);
+      try {
+        threadId = await lifecycle.ensureThread(ensureOptions, beforeResume);
+      } catch (error) {
+        if (!local || !isCodexServerDrainingError(error)) throw error;
+        const env = buildCodexTuiEnv();
+        await recoverDrainingCodexLocalAppServer({ env, executable: resolveCodexCliExecutable({ env }) });
+        assertCurrent();
+        threadId = await lifecycle.ensureThread(ensureOptions, beforeResume);
+      }
     } catch (error) {
       throw targetThread ? describeWriterMigrationFailure(error, targetThread, remote) : error;
     }

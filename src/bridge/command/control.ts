@@ -5,7 +5,7 @@ import * as router from '../session/channel-router.js';
 import type { BridgeStore } from '../../domain/index.js';
 import type { CommandThreadDisplay } from './thread-display.js';
 import type { ChannelChat, InboundMessage } from '../../domain/index.js';
-import { stopRunningSession } from '../session/stop-running-session.js';
+import { markSessionStopRequested, stopRunningSession } from '../session/stop-running-session.js';
 
 export interface StopCommandDeps {
   getActiveTask(sessionId: string): { abortController: AbortController } | undefined;
@@ -23,12 +23,30 @@ export async function handleStopCommand(options: {
   markdown: boolean;
 }): Promise<string> {
   const binding = options.binding || router.resolve(options.msg.address);
-  const result = await stopRunningSession({
-    store: options.store,
-    binding,
-    deps: options.deps,
-    detail: '用户执行 /stop，请求停止当前任务。',
-  });
+  let result;
+  try {
+    result = await stopRunningSession({
+      store: options.store,
+      binding,
+      deps: options.deps,
+      detail: '用户执行 /stop，请求停止当前任务。',
+    });
+  } catch (error) {
+    markSessionStopRequested(binding.bridgeSessionId);
+    options.deps.cancelQueuedSessionMessages?.(binding.bridgeSessionId);
+    const activeTask = options.deps.getActiveTask(binding.bridgeSessionId);
+    try {
+      if (activeTask && options.deps.forceStopSession) {
+        await options.deps.forceStopSession(binding.bridgeSessionId, '用户执行 /stop 强制停止。');
+      } else {
+        activeTask?.abortController.abort();
+      }
+    } catch {
+      activeTask?.abortController.abort();
+    }
+    const reason = error instanceof Error ? error.message : String(error || '未知错误');
+    return `已强制停止本地任务并解除切换阻塞（底层停止过程出现异常：${reason}，未收到远端中断确认）。`;
+  }
   if (result.method !== 'tmux_interrupt') return result.detail;
   return buildCommandFields(
     '已发送停止按键',

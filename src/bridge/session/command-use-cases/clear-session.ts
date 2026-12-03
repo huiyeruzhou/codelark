@@ -119,7 +119,10 @@ export async function handleClearSessionCommand(options: {
     const detail = '用户确认 /clear，终止当前任务并新建 BridgeSession。';
     if (usesProtocol) {
       try {
-        await stopRunningSession({ store: options.store, binding: previousBinding, deps: options.deps, detail });
+        const stopResult = await stopRunningSession({ store: options.store, binding: previousBinding, deps: options.deps, detail });
+        if (stopResult.method === 'forced_local_stop') {
+          cleanupNotes.push(`旧任务未能停止，请在 Codex 中查看：${stopResult.detail}`);
+        }
       } catch (error) {
         cleanupNotes.push(`旧任务未能停止，请在 Codex 中查看：${error instanceof Error ? error.message : String(error)}`);
       }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { BridgeMirrorRecord } from '../contracts.js';
-import { AppServerRpcError, CodexAppServerClient, isUnsupportedAppServerMethod, type AppServerMessage } from './app-server-client.js';
+import { AppServerRpcError, CodexAppServerClient, isCodexServerDrainingError, isUnsupportedAppServerMethod, type AppServerMessage } from './app-server-client.js';
 import {
   boundAppServerMirrorToolText,
   protocolItemRecord,
@@ -44,6 +44,7 @@ export interface AppServerThreadState {
 }
 export interface AppServerLifecycleOptions {
   connect?: () => Promise<CodexAppServerClient>;
+  onDraining?: (error: Error) => void | Promise<void>;
   loadSubmission?: (threadId: string) => AppServerSubmission | undefined;
   saveSubmission?: (threadId: string, submission: AppServerSubmission | undefined) => void;
   loadActiveTurn?: (threadId: string) => string | undefined;
@@ -185,12 +186,16 @@ export class CodexAppServerLifecycle {
       for (const [id, state] of this.threads) {
         try { await this.resume(id); }
         catch (error) {
+          if (isCodexServerDrainingError(error)) {
+            this.handleDraining(client, error instanceof Error ? error : new Error(String(error)));
+            break;
+          }
           if (this.threads.get(id) !== state) continue;
           state.snapshot.connection = 'disconnected'; state.snapshot.activity = 'unknown';
           state.snapshot.error = String(error); this.changed(id);
         }
       }
-      this.reconnectDelay = 250;
+      if (this.client === client) this.reconnectDelay = 250;
     })().catch((error) => {
       this.connectionUpdatedAt = new Date().toISOString();
       const client = this.client; this.client = undefined; client?.close();
@@ -225,7 +230,15 @@ export class CodexAppServerLifecycle {
     }
     const { threadId: _, ...config } = options;
     const client = this.client!;
-    const result = await client.request<{ thread: AppServerThread }>('thread/start', config);
+    let result: { thread: AppServerThread };
+    try {
+      result = await client.request<{ thread: AppServerThread }>('thread/start', config);
+    } catch (error) {
+      if (isCodexServerDrainingError(error)) {
+        this.handleDraining(client, error instanceof Error ? error : new Error(String(error)));
+      }
+      throw error;
+    }
     if (this.disposed || this.client !== client) throw new Error('创建线程期间连接已结束。');
     this.applyThread(result.thread, false);
     return result.thread.id;
@@ -241,12 +254,20 @@ export class CodexAppServerLifecycle {
     // puts that history in one WebSocket response and can disconnect every
     // thread sharing this backend. A summary recovers the current turn, but
     // omits later steers and cannot settle every uncertain submission.
-    const result = await client.request<AppServerResumeResult>('thread/resume', {
-      threadId,
-      ...(resumeConfig ? { config: resumeConfig } : {}),
-      excludeTurns: true,
-      initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'summary' },
-    });
+    let result: AppServerResumeResult;
+    try {
+      result = await client.request<AppServerResumeResult>('thread/resume', {
+        threadId,
+        ...(resumeConfig ? { config: resumeConfig } : {}),
+        excludeTurns: true,
+        initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'summary' },
+      });
+    } catch (error) {
+      if (isCodexServerDrainingError(error)) {
+        this.handleDraining(client, error instanceof Error ? error : new Error(String(error)));
+      }
+      throw error;
+    }
     this.assertAttached(state, client);
     const turns = result.initialTurnsPage?.data;
     this.applyThread(Array.isArray(turns) ? { ...result.thread, turns } : result.thread, true, state.revision !== before);
@@ -293,8 +314,9 @@ export class CodexAppServerLifecycle {
           if (turnId) resolve(turnId);
         });
       });
+      const submitClient = this.client!;
       try {
-        const response = this.client!.request<{ turn?: AppServerTurn; turnId?: string }>(method, {
+        const response = submitClient.request<{ turn?: AppServerTurn; turnId?: string }>(method, {
           ...(!active ? turnOptions : {}), threadId, input,
           ...(active ? { expectedTurnId: active } : {}), clientUserMessageId: submission.id,
         }).then(async (result) => {
@@ -316,7 +338,9 @@ export class CodexAppServerLifecycle {
       } catch (error) {
         if (this.threads.get(threadId) !== state) throw error;
         if (error instanceof AppServerRpcError && [-32600, -32601, -32602, -32001].includes(error.code)) this.saveSubmission(state, undefined);
-        else {
+        if (isCodexServerDrainingError(error)) {
+          this.handleDraining(submitClient, error instanceof Error ? error : new Error(String(error)));
+        } else if (!(error instanceof AppServerRpcError && [-32600, -32601, -32602, -32001].includes(error.code))) {
           state.snapshot.activity = 'unknown'; this.changed(threadId);
           // A live socket can also lose a reply to a timeout. Reconcile observation once,
           // without replaying the side effect or requiring a user to interrupt the turn.
@@ -386,7 +410,15 @@ export class CodexAppServerLifecycle {
     const turnId = state.snapshot.turnId;
     if (!turnId) return false;
     if (expectedTurnId && turnId !== expectedTurnId) return false;
-    await this.client!.request('turn/interrupt', { threadId, turnId });
+    const interruptClient = this.client!;
+    try {
+      await interruptClient.request('turn/interrupt', { threadId, turnId });
+    } catch (error) {
+      if (isCodexServerDrainingError(error)) {
+        this.handleDraining(interruptClient, error instanceof Error ? error : new Error(String(error)));
+      }
+      throw error;
+    }
     // The response acknowledges the command; only turn/completed closes the turn.
     return true;
   }
@@ -417,6 +449,24 @@ export class CodexAppServerLifecycle {
     clearTimeout(this.reconnectTimer);
     this.client?.close(); this.client = undefined;
     this.listeners.clear(); this.requestListeners.clear();
+  }
+
+  private handleDraining(client: CodexAppServerClient | undefined, error: Error): void {
+    if (!client || this.client !== client) return;
+    this.client = undefined;
+    this.connectionUpdatedAt = new Date().toISOString();
+    for (const [id, state] of this.threads) {
+      state.snapshot.connection = 'disconnected';
+      state.snapshot.activity = 'unknown';
+      state.snapshot.requests = [];
+      state.snapshot.error = String(error);
+      this.changed(id);
+    }
+    client.close();
+    try {
+      void Promise.resolve(this.options.onDraining?.(error)).catch(() => {});
+    } catch { /* Ignore observer errors during draining recovery. */ }
+    this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
@@ -600,6 +650,10 @@ export class CodexAppServerLifecycle {
 
   private receive(message: AppServerMessage): void {
     const p = (message.params || {}) as Record<string, any>;
+    if (message.method === 'serverShuttingDown') {
+      this.handleDraining(this.client, new AppServerRpcError(-32600, 'Server is draining; serverShuttingDown'));
+      return;
+    }
     const threadId = p.threadId || p.thread?.id;
     if (message.method === 'serverRequest/resolved') {
       for (const [id, state] of this.threads) {
