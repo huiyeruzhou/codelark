@@ -26,6 +26,7 @@ import {
   type AcpTurnSnapshot,
 } from '../acp/host-protocol.js';
 import { consumeHostedAcpTurn } from '../acp/hosted-session.js';
+import { formatUserPromptForDisplay } from '../../shared/user-prompt-display.js';
 
 type Connection = Pick<CursorAcpClient, 'request' | 'notify' | 'respond' | 'reject' | 'onMessage' | 'onDisconnect' | 'connected'> & { close(): void | Promise<void> };
 export interface CursorAcpProviderOptions {
@@ -129,6 +130,7 @@ interface Session {
   todos: Map<string, { content: string; status: TaskProgressInfo['status'] | 'cancelled' }>;
   disposalError?: Error;
   client?: Connection;
+  supportsSteer?: boolean;
   ready: Promise<void>;
 }
 interface Turn { cancel(): Promise<void>; done: Promise<void>; waitingForLogin?: boolean }
@@ -190,6 +192,53 @@ export async function interruptCursorAcpSession(sessionId: string): Promise<bool
   if (!host) return false;
   const res = await host.cancelTurn({ sessionKey: makeAcpSessionKey('cursor', sessionId) }).catch(() => ({ cancelled: false }));
   return res.cancelled;
+}
+
+/** False means nothing was submitted. An uncertain RPC must never be retried as a new prompt. */
+export async function steerCursorAcpSession(sessionId: string, text: string, messageId: string): Promise<boolean> {
+  const hash = createHash('sha256').update(sessionId).update('\0').update(messageId).digest('hex');
+  const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+  let response: Record<string, any>;
+  try {
+    const session = sessionFor(sessionId);
+    if (session?.client?.connected) {
+      if (!session.supportsSteer) return false;
+      response = await session.client.request('_codelark/steer', { sessionId: session.nativeId, id, text }, 15_000);
+    } else {
+      const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+      if (!host) return false;
+      const sessionKey = makeAcpSessionKey('cursor', sessionId);
+      const state = await host.getSessionStatus(sessionKey);
+      if (!state?.nativeSessionId || !state.supportsSteer || !['ready', 'running', 'waiting_permission'].includes(state.state)) return false;
+      response = record((await host.sessionRpc({ sessionKey, method: '_codelark/steer',
+        params: { sessionId: state.nativeSessionId, id, text }, timeoutMs: 15_000 })).result);
+    }
+  } catch (error) {
+    if (record(error).code === -32601) return false;
+    throw new Error(`Cursor 追加消息的投递状态尚未确认，未中断原轮或自动重发：${errorMessage(error)}`);
+  }
+  if (response.status === 'unavailable') return false;
+  if (['submitted', 'queued', 'delivered'].includes(response.status)) return true;
+  throw new Error(`Cursor 未确认接收追加消息（${response.status || 'unknown'}），未自动重发。`);
+}
+
+function cursorSteerUpdates(emit: (type: string, data: unknown) => void): (update: Record<string, any>) => boolean {
+  const shown = new Set<string>();
+  return update => {
+    if (update.sessionUpdate !== 'codelark_steer_update') return false;
+    if (typeof update.id !== 'string' || typeof update.text !== 'string') return true;
+    if (['queued', 'delivered'].includes(update.state)) {
+      if (!shown.has(update.id)) {
+        shown.add(update.id);
+        emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+      }
+      emit('status', { reasoning: update.state === 'delivered' ? 'Cursor 已接收追加指令，继续当前任务。' : '追加指令已进入当前轮次，等待 Cursor 接收。' });
+    } else if (['rejected', 'cancelled', 'queuedForNextTurn', 'unconfirmed'].includes(update.state)) {
+      emit('history_item', { type: 'markdown', role: 'system',
+        content: `追加指令${update.state === 'rejected' ? '被 Cursor 拒绝' : update.state === 'cancelled' ? '已取消' : update.state === 'queuedForNextTurn' ? '未进入当前轮次，需作为下一条消息发送' : '尚未确认送达'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
+    }
+    return true;
+  };
 }
 
 export async function closeCursorAcpSession(sessionId: string): Promise<void> {
@@ -348,6 +397,7 @@ async function prepareSession(params: StreamChatParams, options: CursorAcpProvid
         protocolVersion: 1, clientInfo: { name: 'codelark', version: '0.6.0' },
         clientCapabilities: { _meta: { parameterizedModelPicker: true } },
       });
+      session.supportsSteer = record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;
       if (params.cursorSessionId && record(initialized.agentCapabilities).loadSession !== true) {
         throw new Error('此 Cursor ACP 版本不能恢复会话，未创建替代会话或重发输入。');
       }
@@ -547,6 +597,7 @@ export class CursorAcpProvider implements LLMProvider {
     return new ReadableStream<string>({
       async start(controller) {
         const emit = (type: string, data: unknown) => { if (!readerCanceled) controller.enqueue(sseEvent(type, data)); };
+        const steerUpdate = cursorSteerUpdates(emit);
         if (turns.has(params.sessionId)) {
           emit('error', 'Cursor ACP 上一轮尚未确认结束，请等待中断确认后再提交。'); emit('done', ''); controller.close(); return;
         }
@@ -713,6 +764,7 @@ export class CursorAcpProvider implements LLMProvider {
             const payload = record(message.params);
             if (!acceptingUpdates || message.method !== 'session/update' || payload.sessionId !== session!.nativeId) return;
             const update = record(payload.update);
+            if (steerUpdate(update)) { needsTextBoundary = true; return; }
             if (update.sessionUpdate === 'codelark_goal_update') {
               needsTextBoundary = true;
               emit('status', { reasoning: update.continuing ? '目标尚未完成，Cursor 正在自动继续。' : ({ 2: 'Cursor 目标已暂停。', 3: 'Cursor 目标已完成。', 4: 'Cursor 目标已清除。' } as Record<number, string>)[Number(record(update.goal).status)] || 'Cursor 目标已停止。' });
@@ -1043,6 +1095,7 @@ export class CursorAcpProvider implements LLMProvider {
             const tools = new Map<string, { name: string; kind?: string; complete: boolean }>();
             let emittedTextInTurn = false;
             let needsTextBoundary = false;
+            const steerUpdate = cursorSteerUpdates(emit);
             let nativeFailure: string | undefined;
             let turnTextSample = '';
 
@@ -1078,6 +1131,7 @@ export class CursorAcpProvider implements LLMProvider {
               cancelTimeoutMs: options.cancelTimeoutMs,
               onSessionUpdate: (payload) => {
                 const update = record(payload.update);
+                if (steerUpdate(update)) { needsTextBoundary = true; return; }
                 if (update.sessionUpdate === 'codelark_goal_update') {
                   needsTextBoundary = true;
                   emit('status', { reasoning: update.continuing ? '目标尚未完成，Cursor 正在自动继续。' : ({ 2: 'Cursor 目标已暂停。', 3: 'Cursor 目标已完成。', 4: 'Cursor 目标已清除。' } as Record<number, string>)[Number(record(update.goal).status)] || 'Cursor 目标已停止。' });

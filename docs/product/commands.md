@@ -22,6 +22,7 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 - 发送 `//...`：把以 `/` 开头的内容作为模型 prompt，而不是 bridge 命令。
 - Cursor ACP 使用 `//goal <目标及完成条件>` 调用原生 goal skill，目标未完成时会自动续跑，结果显示在当前对话卡片；完成、暂停、清除或 `/stop` 时停止。连续输入时 goal 保持独立，不与相邻消息拼成同一个目标；空 `//goal` 仅显示用法。
 - Cursor ACP 使用 `//compact` 原地压缩上下文（同义 `//compress`、`//summarize`）。临时调用 Cursor CLI 原生压缩，再接回相同 session、目录和模型；历史和目标保留。命令期间可以 `/stop`，失败不把未完成的压缩写回原会话。
+- Cursor ACP 执行中直接发送普通消息即可 steer，无需额外命令。支持的 Cursor CLI 会在当前轮次接收追加指令，继续当前输出流；卡片会显示实际接收状态。当前阶段或版本不支持原位追加时，排队等待当前轮自然结束，不会自动中断；`/stop` 同时清除尚未执行的追加。
 - 新聊天收到普通文本或 slash 命令时，都会先按当前默认 runtime 建立隐藏的临时 BridgeSession；正式接管用 `/t`。
 - 修改当前会话参数优先用 `/runtime`、`/provider`、`/model`、`/cd` 等会话级命令。
 - 修改全局默认值用 `/set`；卡片按 TOML section 写入 `~/.codelark/config.toml`。

@@ -16,7 +16,7 @@ async function until(check: () => boolean) {
   assert.ok(check(), 'ACP input did not reach its next lifecycle state');
 }
 
-it('ACP rapid follow-ups cancel once, wait for confirmation, preserve both inputs and use the latest reply target', { timeout: 15_000 }, async t => {
+it('ACP without steer queues rapid follow-ups without cancelling, preserves both inputs and uses the latest reply target', { timeout: 15_000 }, async t => {
   const calls: StreamChatParams[] = [];
   const streams: ReadableStreamDefaultController<string>[] = [];
   const jobs: Promise<void>[] = [];
@@ -70,7 +70,7 @@ it('ACP rapid follow-ups cancel once, wait for confirmation, preserve both input
   });
   const msg = (text: string, id: string) => ({ address, text, messageId: id, timestamp: Date.now() });
   const first = msg('先分析这个问题', 'om_initial');
-  assert.equal(manager.shouldBypassSessionLock(first), true, 'ACP has an interruptible intake even before its first turn');
+  assert.equal(manager.shouldBypassSessionLock(first), true, 'ACP has an independent intake even before its first turn');
   assert.equal(manager.adapterImmediateLane(first, 'bypass')?.laneKind, 'control');
   jobs.push(manager.handleMessageWithoutDeliveryWait(adapter, first));
   await until(() => calls.length === 1);
@@ -80,12 +80,12 @@ it('ACP rapid follow-ups cancel once, wait for confirmation, preserve both input
   jobs.push(manager.handleMessageWithoutDeliveryWait(adapter, msg('先修复吞吐', 'om_followup_1')));
   jobs.push(manager.handleMessageWithoutDeliveryWait(adapter, msg('并保留数值精度', 'om_followup_2')));
   await delay(30);
-  assert.equal(cancellations, 1);
-  assert.equal(calls.length, 1, 'next prompt cannot start before backend cancellation is confirmed');
-  streams[0]!.enqueue(sseEvent('text', '取消确认前已生成的最后一句。'));
+  assert.equal(cancellations, 0);
+  assert.equal(calls.length, 1, 'next prompt must wait for natural completion when steer is unavailable');
+  streams[0]!.enqueue(sseEvent('text', '自然结束前已生成的最后一句。'));
   streams[0]!.enqueue(sseEvent('tool_use', { id: 'tail-tool', name: 'Shell', input: { command: 'pwd' } }));
   streams[0]!.enqueue(sseEvent('tool_result', { tool_use_id: 'tail-tool', content: '/isolated', is_error: false }));
-  finish(0, 'aborted');
+  finish(0);
   await until(() => calls.length === 2);
   assert.equal(calls[1]!.cursorProvider, 'acp');
   assert.equal(calls[1]!.cursorSessionId, 'acp-native-session');
@@ -98,11 +98,11 @@ it('ACP rapid follow-ups cancel once, wait for confirmation, preserve both input
   await Promise.all(jobs);
   const oldKey = adapter.starts[0]!.key!;
   await until(() => adapter.finalHistories.has(oldKey));
-  assert.match(JSON.stringify(adapter.finalHistories.get(oldKey)), /取消确认前已生成的最后一句/,
-    'the interrupted card must drain received output through the native terminal response');
+  assert.match(JSON.stringify(adapter.finalHistories.get(oldKey)), /自然结束前已生成的最后一句/,
+    'the original card must retain output through natural completion');
   assert.doesNotMatch(JSON.stringify(adapter.finalHistories.get(oldKey)), /两个要求都已接收/);
-  assert.match(JSON.stringify(store.getMessages(session.id).messages), /取消确认前已生成的最后一句/,
-    'interrupted output remains in local history exactly once');
+  assert.match(JSON.stringify(store.getMessages(session.id).messages), /自然结束前已生成的最后一句/,
+    'completed output remains in local history exactly once');
   assert.equal(calls.length, 2, 'both rapid follow-ups share one next prompt, without replay');
   jobs.push(manager.handleMessageWithoutDeliveryWait(adapter, {
     ...msg('迁移后的追加', 'manual:migration-once'),
@@ -178,7 +178,7 @@ it('ACP commands stay separate from rapid follow-ups; malformed compact and goal
   assert.equal(calls[3].prompt, '/compact');
   jobs.push(manager.handleMessageWithoutDeliveryWait(adapter, message('压缩中追加', 'om_during_compact')));
   await delay(20);
-  assert.equal(calls[3].abortController!.signal.aborted, true);
+  assert.equal(calls[3].abortController!.signal.aborted, false, 'ordinary input must not cancel compaction');
   finish(3);
   await until(() => calls.length === 5);
   assert.equal(calls[4].prompt, '补充说明\n\n压缩中追加');

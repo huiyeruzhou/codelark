@@ -51,6 +51,11 @@ export function classifyTakeoverConfirmationReply(text: string): TakeoverConfirm
   return null;
 }
 
+export function isPendingTakeoverConfirmationReply(address: ChannelAddress, text: string): boolean {
+  pruneExpired();
+  return pendingTakeoverConfirmations.has(confirmationKey(address)) && classifyTakeoverConfirmationReply(text) !== null;
+}
+
 export function consumePendingTakeoverConfirmation(
   address: ChannelAddress,
   text: string,

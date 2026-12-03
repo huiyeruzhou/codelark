@@ -113,6 +113,7 @@ export interface AcpSessionSnapshot {
   configOptions: Array<Record<string, unknown>>;
   modes?: Record<string, unknown>;
   disposalError?: string;
+  supportsSteer?: boolean;
 }
 
 export interface AcpHostHelloResult {

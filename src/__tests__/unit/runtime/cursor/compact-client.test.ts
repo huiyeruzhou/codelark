@@ -51,6 +51,8 @@ it('stop cancels the compactor and waits for restored ownership before another i
   const { c, trace } = await setup(async (o: any) => { entered(); await new Promise<void>((_, reject) => o.signal.addEventListener('abort', () => reject(new Error('cancelled')))); });
   const pending = c.request<any>('session/prompt', prompt); await ready;
   await assert.rejects(c.request('session/prompt', prompt), /不能重叠/);
+  assert.deepEqual(await c.request('_codelark/steer', { sessionId: 'native-id', id: 'followup', text: '继续' }), { status: 'unavailable' });
+  assert(!trace.some(item => item.includes('_codelark/steer')), 'the paused ACP process must not receive input');
   c.notify('session/cancel', { sessionId: 'native-id' });
   assert.equal((await pending).stopReason, 'cancelled'); assert.ok(trace.includes('new:session/load:native-id')); await c.close();
 });

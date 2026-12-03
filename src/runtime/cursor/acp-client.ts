@@ -5,6 +5,7 @@ import { AcpClient, AcpRpcError, type AcpMessage } from '../acp/client.js';
 import { cursorCliModel } from './acp-commands.js';
 import { withCursorCompaction } from './compact-client.js';
 import { withCursorGoalContinuation } from './goal-continuation.js';
+import { cursorAcpSteeringOptions } from './acp-steering-patch.js';
 
 export type CursorAcpMessage = AcpMessage;
 
@@ -32,14 +33,14 @@ export function resolveCursorAcpExecutable(): string {
 /** Owns only its ACP process and the temporary CLI compactor it starts. */
 export class CursorAcpClient extends AcpClient {
   static override async start(options: CursorAcpClientOptions): Promise<CursorAcpClient> {
-    const start = () => AcpClient.start({
+    const start = () => AcpClient.start(cursorAcpSteeringOptions({
       executable: options.executable || resolveCursorAcpExecutable(),
       args: options.args || ['acp'],
       cwd: options.cwd,
       env: options.env,
       requestTimeoutMs: options.requestTimeoutMs,
       label: 'Cursor ACP',
-    }, (code, message, data) => new CursorAcpRpcError(code, message, data));
+    }), (code, message, data) => new CursorAcpRpcError(code, message, data));
     const client = withCursorCompaction(await start(), start, { executable: options.executable || resolveCursorAcpExecutable(), cwd: options.cwd, env: options.env, model: cursorCliModel(options.args) });
     return withCursorGoalContinuation(client, options.env) as CursorAcpClient;
   }

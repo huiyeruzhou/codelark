@@ -102,7 +102,7 @@ for (const failure of ['get', 'subscribe'] as const) it(`keeps the loop owned af
   assert(f.calls.every(call => call.reattachAcpTurnId === f.turn.turnId));
 });
 
-it('a manual follow-up after observer loss waits for native cancellation and submits exactly once', { timeout: 15_000 }, async t => {
+it('observer loss cannot make ordinary input cancel; an explicit goal waits for cancellation and submits once', { timeout: 15_000 }, async t => {
   const f = await fixture(t);
   updateThenTask(f.loop.id, { status: 'cancelled' });
   const getTurn = f.host.getTurn.bind(f.host);
@@ -113,14 +113,19 @@ it('a manual follow-up after observer loss waits for native cancellation and sub
   });
   await manager.schedulePersistentAcpTurnReattachments();
   await until(() => f.calls.length === 1 && f.state.activeTasks.size === 0);
+  await assert.rejects(manager.handleMessageWithoutDeliveryWait(f.adapter, {
+    address: f.address, messageId: 'ordinary-input', text: 'ordinary instruction', timestamp: Date.now(),
+  }), /尚未提交.*未中断/);
+  assert.equal(f.cancels(), 0);
+  assert.equal(f.prompts(), 1);
   f.holdCancel();
-  const input = manager.handleMessageWithoutDeliveryWait(f.adapter, { address: f.address, messageId: 'new-input', text: 'new instruction', timestamp: Date.now() });
+  const input = manager.handleMessageWithoutDeliveryWait(f.adapter, { address: f.address, messageId: 'new-input', text: '//goal new instruction', timestamp: Date.now() });
   await until(() => f.cancels() === 1);
   assert.equal(f.prompts(), 1);
   f.finish('cancelled');
   await until(() => f.prompts() === 2);
   f.finish(); await input;
-  assert.equal(f.prompts(), 2); assert.equal(f.calls.at(-1)?.prompt, 'new instruction');
+  assert.equal(f.prompts(), 2); assert.equal(f.calls.at(-1)?.prompt, '/goal new instruction');
 });
 
 it('keeps recovery pending on a failed host query but releases it on confirmed host loss', { timeout: 15_000 }, async t => {

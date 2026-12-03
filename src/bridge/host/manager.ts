@@ -62,7 +62,7 @@ import {
   kimiTmuxSessionName,
 } from '../../runtime/kimi/tmux-provider.js';
 import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
-import { detachCursorAcpHostSessions } from '../../runtime/cursor/acp-provider.js';
+import { detachCursorAcpHostSessions, steerCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import { cursorAcpCommandNotice, isCursorCompactPrompt, isCursorControlPrompt } from '../../runtime/cursor/acp-commands.js';
 import { closeDoubaoAcpSession, detachDoubaoAcpHostSessions } from '../../runtime/doubao/acp-provider.js';
 import {
@@ -286,7 +286,7 @@ import { createTurnCoordinator } from '../turn/turn-coordinator.js';
 import type { BridgeTurnTerminalRecord } from '../turn/turn-types.js';
 import { consumeSseEvents } from '../../runtime/sse-stream-decoder.js';
 import { consumePendingClearConfirmation, isPendingClearConfirmationReply } from '../command/clear-confirmations.js';
-import { consumePendingTakeoverConfirmation } from '../command/takeover-confirmations.js';
+import { consumePendingTakeoverConfirmation, isPendingTakeoverConfirmationReply } from '../command/takeover-confirmations.js';
 import {
   consumePendingAttachmentConfirmation,
   isPendingAttachmentConfirmationReply,
@@ -2835,7 +2835,7 @@ function shouldBypassSessionLock(msg: InboundMessage): boolean {
   return Boolean(cursorAcpInputSession(msg)) || Boolean(codexThreadControlForMessage(msg)) || isPendingClearConfirmationReply(msg.address, msg.text) || shouldRouteTerminalAppendInline(msg);
 }
 
-/** ACP input must reach cancellation before waiting on the active turn's lock. */
+/** ACP input can steer or explicitly cancel without waiting on the active turn's lock. */
 function cursorAcpInputSession(msg: InboundMessage): string | undefined {
   if (msg.callbackData || msg.channelEvent || isBridgeCommandText(msg.text)
     || (!msg.text.trim() && !msg.attachments?.length)
@@ -2851,31 +2851,89 @@ function cursorAcpInputSession(msg: InboundMessage): string | undefined {
   ) ? binding.bridgeSessionId : undefined;
 }
 
-const pendingCursorAcpInputs = new Map<string, { messages: InboundMessage[]; inputs: InboundMessage[]; completion: Promise<void> }>();
+const pendingCursorAcpInputs = new Map<string, { messages: InboundMessage[]; inputs: InboundMessage[]; interruptRequested: boolean; completion: Promise<void> }>();
+
+// Serialize admission, not execution: a later control command must not overtake
+// an earlier message while its native steer acknowledgement is in flight.
+const cursorAcpInputAdmissions = new Map<string, Promise<void>>();
 
 function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage, sessionId: string): Promise<void> {
+  let completion: Promise<void> | undefined;
+  const admission = (cursorAcpInputAdmissions.get(sessionId) || Promise.resolve()).catch(() => {}).then(async () => {
+    const { store } = getBridgeContext();
+    if (store.getChannelChat(msg.address.channelType, msg.address.chatId)?.bridgeSessionId !== sessionId) {
+      enqueueBridgeNotice(adapter, msg.address, '排队期间聊天已切换会话，本条输入尚未提交。', { replyToMessageId: msg.messageId });
+      if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+      return;
+    }
+    const session = store.getSession(sessionId);
+    if (session?.pending_user_input) {
+      completion = handleMessage(adapter, msg, sessionId);
+      void completion.catch(() => {});
+      return;
+    }
+    const active = INTERACTIVE_RUNTIME.getActiveTask(sessionId);
+    const ordinaryCursorInput = getSessionActiveRuntime(session) === 'cursor'
+      && !isCursorControlPrompt(toModelPromptText(msg.text))
+      && msg.text.trim().toLowerCase() !== '//clear'
+      && !isPendingTakeoverConfirmationReply(msg.address, msg.text);
+    // Native steer bypasses the turn lock without cancelling its owner. Keep
+    // queued control commands as barriers; an ambiguous delivery is never sent
+    // again through the interrupt-and-resume path.
+    if (ordinaryCursorInput
+      && !pendingCursorAcpInputs.get(sessionId)?.messages.length
+      && !active?.abortController.signal.aborted) {
+      try {
+        const prompt = prepareTextAttachmentPrompt({
+          prompt: sanitizeInput(appendModelContextText(toModelPromptText(msg.text), msg.contextText)).text,
+          files: msg.attachments, workingDirectory: getSessionWorkingDirectory(session) || process.cwd(),
+        });
+        if (await steerCursorAcpSession(sessionId, prompt, msg.messageId)) {
+          addInboundGetReaction(adapter, msg, 'runtime_input_accepted');
+          if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+          return;
+        }
+      } catch (error) {
+        enqueueBridgeNotice(adapter, msg.address, describeUnknownError(error), { replyToMessageId: msg.messageId });
+        if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+        return;
+      }
+    }
+    completion = enqueueCursorAcpFallbackInput(adapter, msg, sessionId, !ordinaryCursorInput);
+    void completion.catch(() => {});
+  });
+  cursorAcpInputAdmissions.set(sessionId, admission);
+  const release = () => { if (cursorAcpInputAdmissions.get(sessionId) === admission) cursorAcpInputAdmissions.delete(sessionId); };
+  void admission.then(release, release);
+  return admission.then(() => completion);
+}
+
+function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: InboundMessage, sessionId: string, interrupt: boolean): Promise<void> {
   const pending = pendingCursorAcpInputs.get(sessionId);
   if (pending) {
     if (!pending.inputs.some(input => input.messageId === msg.messageId)) {
       pending.messages.push(msg);
       pending.inputs.push(msg);
-      INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
+      pending.interruptRequested ||= interrupt;
+      if (interrupt) INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
     }
     return pending.completion;
   }
-  const entry = { messages: [msg], inputs: [msg], completion: Promise.resolve() };
+  const entry = { messages: [msg], inputs: [msg], interruptRequested: interrupt, completion: Promise.resolve() };
   pendingCursorAcpInputs.set(sessionId, entry);
-  INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
+  if (interrupt) INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
   entry.completion = INTERACTIVE_RUNTIME.processWithSessionLock(sessionId, async () => {
+    if (!entry.messages.length) return;
     if (hasUnsettledHostedAcpTurn(sessionId)) {
+      if (!entry.interruptRequested) throw new Error('Cursor 原轮仍在恢复，本条追加尚未提交；未中断原轮，请恢复后重发。');
       const host = peekSharedAcpHostClient() || await tryConnectExistingAcpHost();
       if (!host) throw new Error('ACP 后台暂时无法连接，消息尚未提交。');
       const runtime = getSessionActiveRuntime(getBridgeContext().store.getSession(sessionId));
       await host.cancelTurn({ sessionKey: `${runtime}:${sessionId}` });
       pendingAcpRecoveries.delete(sessionId);
     }
-    // Keep one queue owner through every command boundary. A new steer must
-    // cancel whichever batch is running, including a goal continuation/compact.
+    // Unsupported ordinary Cursor input waits for natural completion. Only
+    // explicit controls (and the unchanged Doubao path) request cancellation.
     while (entry.messages.length) {
       const batch = [entry.messages.shift()!];
       if (!isCursorControlPrompt(toModelPromptText(batch[0]!.text))) {
@@ -2897,6 +2955,12 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
     for (const input of entry.inputs) if (input.updateId != null) adapter.acknowledgeUpdate?.(input.updateId);
   });
   return entry.completion;
+}
+
+function cancelQueuedSessionMessages(sessionId: string): void {
+  const pending = pendingCursorAcpInputs.get(sessionId);
+  if (pending) pending.messages.length = 0;
+  INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId);
 }
 
 function codexThreadControlForMessage(msg: InboundMessage): 'interrupt' | 'unsupported' | undefined {
@@ -3762,14 +3826,14 @@ async function stopBridgeSessionTurn(sessionId: string, detail: string): Promise
   const store = getBridgeContext().store;
   const binding = store.listChannelChats().find((candidate) => candidate.bridgeSessionId === sessionId);
   if (!binding) {
-    INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId);
+    cancelQueuedSessionMessages(sessionId);
     if (store.getSession(sessionId)?.runtime?.codex?.appServerEndpoint) return false;
     return INTERACTIVE_RUNTIME.forceStopSession(sessionId, detail);
   }
   const result = await stopRunningSession({ store, binding, detail, deps: {
     getActiveTask: (id) => INTERACTIVE_RUNTIME.getActiveTask(id),
     forceStopSession: (id, reason) => INTERACTIVE_RUNTIME.forceStopSession(id, reason),
-    cancelQueuedSessionMessages: (id) => INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(id),
+    cancelQueuedSessionMessages,
     recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
   } });
   return result.stopped;
@@ -6070,7 +6134,7 @@ async function handleCommand(
   await handleBridgeCommand(adapter, msg, text, {
     getActiveTask: (sessionId) => INTERACTIVE_RUNTIME.getActiveTask(sessionId),
     forceStopSession: (sessionId, detail) => INTERACTIVE_RUNTIME.forceStopSession(sessionId, detail),
-    cancelQueuedSessionMessages: (sessionId) => INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId),
+    cancelQueuedSessionMessages,
     recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
     cancelRuntimeWaits: (sessionId) => {
       broker.cancelCodexTuiSelectionWaitersForSession(sessionId);
@@ -6167,6 +6231,7 @@ function resetStateForTests(): void {
   state.loopAborts.clear();
   state.activeTasks.clear();
   pendingCursorAcpInputs.clear();
+  cursorAcpInputAdmissions.clear();
   pendingAcpRecoveries.clear();
   clearCursorAcpQuestions();
   stopAllEveryTasks();

@@ -6,6 +6,7 @@ import { AcpClient, AcpRpcError, type AcpClientOptions, type AcpConnection, type
 import { cursorCliModel } from '../cursor/acp-commands.js';
 import { withCursorCompaction } from '../cursor/compact-client.js';
 import { withCursorGoalContinuation } from '../cursor/goal-continuation.js';
+import { cursorAcpSteeringOptions } from '../cursor/acp-steering-patch.js';
 import {
   ACP_HOST_PROTOCOL_VERSION,
   isAcpTurnActiveStatus,
@@ -55,6 +56,7 @@ interface ManagedAcpSession {
   modes?: Record<string, unknown>;
   activeTurnId?: string;
   disposalError?: string;
+  supportsSteer?: boolean;
   ready: Promise<void>;
   unsubscribeMessages?: () => void;
   unsubscribeDisconnect?: () => void;
@@ -152,6 +154,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     configOptions: session.configOptions,
     modes: session.modes,
     disposalError: session.disposalError,
+    supportsSteer: session.supportsSteer,
   });
 
   const turnSnapshot = (turn: ManagedAcpTurn): AcpTurnSnapshot => ({
@@ -404,7 +407,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     broadcastSessionState(session);
 
     session.ready = (async () => {
-      const start = () => clientFactory({
+      const startOptions: AcpClientOptions = {
         executable: params.executable,
         args: params.args,
         cwd: params.cwd,
@@ -412,7 +415,8 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         requestTimeoutMs: params.requestTimeoutMs ?? 30_000,
         label: params.label,
         stdinPipe: params.stdinPipe,
-      });
+      };
+      const start = () => clientFactory(params.runtime === 'cursor' ? cursorAcpSteeringOptions(startOptions) : startOptions);
       const connection = await start();
       const client = params.runtime === 'cursor'
         ? withCursorGoalContinuation(withCursorCompaction(connection, start, { executable: params.executable, cwd: params.cwd, env: sanitizeEnv(params.env), model: cursorCliModel(params.args) }), sanitizeEnv(params.env)) : connection;
@@ -426,6 +430,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
 
       try {
         const initialized = await client.request<Record<string, unknown>>('initialize', params.initializeParams);
+        session.supportsSteer = params.runtime === 'cursor' && record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;
         if (params.nativeSessionId && params.requireLoadCapability !== false) {
           if (record(initialized.agentCapabilities).loadSession !== true) {
             throw new Error(params.loadUnsupportedMessage || `当前 ${params.label} 版本不支持恢复会话，未创建替代会话或重发输入。`);

@@ -48,6 +48,7 @@ export function withCursorCompaction(
       await client.close(); await compactDone?.catch(() => {});
     },
     async request<T>(method: string, params: any = {}, timeoutMs?: number): Promise<T> {
+      if (compaction && method === '_codelark/steer') return { status: 'unavailable' } as T;
       if (compaction) throw new Error('Cursor 正在压缩，不能重叠提交输入。');
       if (method === 'session/prompt' && isCursorCompactPrompt(params.prompt?.[0]?.text || '')) {
         if (!load || load.sessionId !== params.sessionId) throw new Error('无法确认待压缩的 Cursor 会话。');
