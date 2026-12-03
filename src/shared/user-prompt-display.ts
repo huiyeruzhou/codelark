@@ -1,7 +1,8 @@
-/** Render platform quotes for people without changing the model's input envelope. */
+/** Render source envelopes and quotes without changing the model's input. */
 export function formatUserPromptForDisplay(text: string, contextText?: string): string {
-  const quote = contextText?.trim().startsWith('<quoted_message platform="feishu"') ? contextText.trim() : '';
-  const input = quote ? `${quote}\n\n${text}` : text;
+  const context = contextText?.trim() || '';
+  const visibleContext = context.startsWith('<quoted_message platform="feishu"') || context.startsWith('<codelark_source>');
+  const input = visibleContext ? `${context}\n\n${text}` : text;
   if (!input.includes('<quoted_message platform="feishu"')) return input;
   const render = (body: string): string => {
     const readable = body.replace(/<interactive_card>\s*([\s\S]*?)\s*<\/interactive_card>/g, (_card, json: string) => {

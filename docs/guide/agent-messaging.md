@@ -99,6 +99,8 @@ codelark sessions --home /home/user/.codelark --chat-name "项目群" --bot-name
 字段值使用 JSON 字符串转义，并保护 XML 外壳终止符。“来源会话 ID”标识发送方，目标模型向来源回复时把它原样放入字符串 `target`；“当前会话 ID”标识正在阅读消息的接收方，可直接作为后续 `codelark send agent --source`。模型不会看到或使用 binding、platform 或 Home 辅助字段。
 这里的“来源 Bot”和 discovery 的 `bot_name` 都来自发送通道解析出的真实 Bot 名称，不会用群聊名冒充。
 
+接收群的对话卡在消息正文前原样显示上述 `<codelark_source>`，包含来源群聊、Bot、来源和当前会话 ID。Cursor 与 Codex 使用相同的展示规则，不额外添加标题或代码块。连续追加合并时，每条正文保留各自来源；恢复已有卡片时不会重复添加。模型输入保持不变。
+
 ## 安全边界
 
 - 控制服务只监听 `127.0.0.1`，每次 Bridge 启动生成随机 bearer token；descriptor 仅写入当前用户的临时目录。

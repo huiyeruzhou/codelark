@@ -332,6 +332,7 @@ class ScriptedSessionSimulator {
     messageId: string;
     text: string;
     modelText?: string;
+    contextText?: string;
     preparedPrompt?: string;
     steps: ScriptedTurnStep[];
     finalText: string;
@@ -343,6 +344,7 @@ class ScriptedSessionSimulator {
         messageId: turn.messageId,
         address: this.address,
         text: turn.text,
+        contextText: turn.contextText,
         timestamp: Date.now(),
       },
       turn.modelText || turn.text,
@@ -522,7 +524,7 @@ stream_status_check_interval_seconds = 3
     }
   });
 
-  it('keeps model-only relay metadata out of user-visible stream history', async () => {
+  it('shows Agent source XML in stream history while keeping the model input unchanged', async () => {
     const simulator = new ScriptedSessionSimulator('chat-model-context');
     const sourceXml = [
       '<codelark_source>',
@@ -534,15 +536,17 @@ stream_status_check_interval_seconds = 3
     await simulator.send({
       messageId: 'incoming-model-context-1',
       text: '请处理这条内部消息',
-      modelText: `请处理这条内部消息\n\n${sourceXml}`,
+      contextText: sourceXml,
+      modelText: `${sourceXml}\n\n请处理这条内部消息`,
       finalText: '处理完成',
       steps: [],
     });
 
-    assert.match(simulator.processedTexts[0] || '', /<codelark_source>/u);
+    assert.equal(simulator.processedTexts[0], `${sourceXml}\n\n请处理这条内部消息`);
     const userHistory = (simulator.adapter.streamedHistories.at(-1) || [])
       .find((item) => item.type === 'markdown' && item.role === 'user');
-    assert.equal(userHistory?.type === 'markdown' ? userHistory.content : '', '请处理这条内部消息');
+    const displayed = userHistory?.type === 'markdown' ? userHistory.content : '';
+    assert.equal(displayed, `${sourceXml}\n\n请处理这条内部消息`);
   });
 
   it('simulates a basic dialogue turn with controlled tool, context, and stream-card checkpoints', async () => {
