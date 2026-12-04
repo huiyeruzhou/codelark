@@ -347,6 +347,9 @@ const TMUX_PROVIDER_EXIT_NOTICE_COOLDOWN_MS = 60_000;
 const TMUX_SCREEN_STOP_CALLBACK_PREFIX = 'tmux-screen:stop:';
 const PTY_SCREEN_STOP_CALLBACK_PREFIX = 'pty-screen:stop:';
 const INBOUND_GET_REACTION = 'Get';
+const INBOUND_WAITING_REACTION = 'Typing';
+const queuedWaitingReactions = new Map<string, { adapter: BaseChannelAdapter; reactionPromise: Promise<string | null> }>();
+let cursorAcpSteerHandler: typeof steerCursorAcpSession = steerCursorAcpSession;
 // Timeout after the last Codex event before we flush a buffered mirror turn
 // without seeing task_complete. This is an internal mirror buffer guard, not an
 // IM idle reminder. Active streaming turns never use this fallback timeout.
@@ -402,6 +405,39 @@ function tmuxSelectionUpdateExitProbeDelayMs(): number {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : TMUX_SELECTION_UPDATE_EXIT_PROBE_DELAY_MS;
 }
 
+function addQueuedWaitingReaction(adapter: BaseChannelAdapter, msg: InboundMessage): void {
+  const raw = msg.raw as { manualIngress?: unknown } | undefined;
+  const syntheticManualIngress = raw?.manualIngress === true || msg.messageId?.startsWith('manual:');
+  if (syntheticManualIngress || !msg.messageId) return;
+  if (typeof adapter.addMessageReaction !== 'function') return;
+  if (queuedWaitingReactions.has(msg.messageId)) return;
+  const reactionPromise = Promise.resolve(adapter.addMessageReaction(msg.messageId, INBOUND_WAITING_REACTION))
+    .catch((error) => {
+      console.warn('[bridge-manager] Failed to add inbound Typing waiting reaction:', {
+        messageId: msg.messageId,
+        error: describeUnknownError(error),
+      });
+      return null;
+    });
+  queuedWaitingReactions.set(msg.messageId, { adapter, reactionPromise });
+}
+
+function clearQueuedWaitingReaction(messageId: string | undefined): void {
+  if (!messageId) return;
+  const pending = queuedWaitingReactions.get(messageId);
+  if (!pending) return;
+  queuedWaitingReactions.delete(messageId);
+  void pending.reactionPromise.then((reactionId) => {
+    if (!reactionId || typeof pending.adapter.removeMessageReaction !== 'function') return;
+    return pending.adapter.removeMessageReaction(messageId, reactionId, INBOUND_WAITING_REACTION);
+  }).catch((error) => {
+    console.warn('[bridge-manager] Failed to remove inbound Typing waiting reaction:', {
+      messageId,
+      error: describeUnknownError(error),
+    });
+  });
+}
+
 function addInboundGetReaction(
   adapter: BaseChannelAdapter,
   msg: InboundMessage,
@@ -411,6 +447,7 @@ function addInboundGetReaction(
   const raw = msg.raw as { manualIngress?: unknown } | undefined;
   const syntheticManualIngress = raw?.manualIngress === true || msg.messageId?.startsWith('manual:');
   if (syntheticManualIngress || !msg.messageId) return;
+  clearQueuedWaitingReaction(msg.messageId);
   if (reason === 'app_server_input_accepted' || reason === 'tmux_input_actions_completed' || reason === 'runtime_input_accepted') {
     const binding = getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId);
     const task = binding ? getState().activeTasks.get(binding.bridgeSessionId) : undefined;
@@ -2854,11 +2891,34 @@ function cursorAcpInputSession(msg: InboundMessage): string | undefined {
   ) ? binding.bridgeSessionId : undefined;
 }
 
-const pendingCursorAcpInputs = new Map<string, { messages: InboundMessage[]; inputs: InboundMessage[]; interruptRequested: boolean; completion: Promise<void> }>();
+type PendingCursorAcpInputEntry = {
+  messages: InboundMessage[];
+  inputs: InboundMessage[];
+  interruptRequested: boolean;
+  steerDrain?: Promise<void>;
+  completion: Promise<void>;
+};
+
+const pendingCursorAcpInputs = new Map<string, PendingCursorAcpInputEntry>();
 
 // Serialize admission, not execution: a later control command must not overtake
 // an earlier message while its native steer acknowledgement is in flight.
 const cursorAcpInputAdmissions = new Map<string, Promise<void>>();
+
+function isOrdinaryCursorAcpInput(session: ReturnType<BridgeStore['getSession']>, msg: InboundMessage): boolean {
+  return getSessionActiveRuntime(session) === 'cursor'
+    && !isCursorControlPrompt(toModelPromptText(msg.text))
+    && msg.text.trim().toLowerCase() !== '//clear'
+    && !isPendingTakeoverConfirmationReply(msg.address, msg.text);
+}
+
+function buildCursorAcpSteerPrompt(session: ReturnType<BridgeStore['getSession']>, msg: InboundMessage): string {
+  return prepareTextAttachmentPrompt({
+    prompt: sanitizeInput(appendModelContextText(toModelPromptText(msg.text), msg.contextText)).text,
+    files: msg.attachments,
+    workingDirectory: getSessionWorkingDirectory(session) || process.cwd(),
+  });
+}
 
 function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage, sessionId: string): Promise<void> {
   let completion: Promise<void> | undefined;
@@ -2876,30 +2936,63 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
       return;
     }
     const active = INTERACTIVE_RUNTIME.getActiveTask(sessionId);
-    const ordinaryCursorInput = getSessionActiveRuntime(session) === 'cursor'
-      && !isCursorControlPrompt(toModelPromptText(msg.text))
-      && msg.text.trim().toLowerCase() !== '//clear'
-      && !isPendingTakeoverConfirmationReply(msg.address, msg.text);
+    const ordinaryCursorInput = isOrdinaryCursorAcpInput(session, msg);
     // Native steer bypasses the turn lock without cancelling its owner. Keep
     // queued control commands as barriers; an ambiguous delivery is never sent
     // again through the interrupt-and-resume path.
-    if (ordinaryCursorInput
-      && !pendingCursorAcpInputs.get(sessionId)?.messages.length
-      && !active?.abortController.signal.aborted) {
-      try {
-        const prompt = prepareTextAttachmentPrompt({
-          prompt: sanitizeInput(appendModelContextText(toModelPromptText(msg.text), msg.contextText)).text,
-          files: msg.attachments, workingDirectory: getSessionWorkingDirectory(session) || process.cwd(),
-        });
-        if (await steerCursorAcpSession(sessionId, prompt, msg.messageId)) {
-          addInboundGetReaction(adapter, msg, 'runtime_input_accepted');
+    if (ordinaryCursorInput && !active?.abortController.signal.aborted && !hasUnsettledHostedAcpTurn(sessionId)) {
+      let drainErrored = false;
+      const pending = pendingCursorAcpInputs.get(sessionId);
+      const canDrainPendingOrdinary = Boolean(
+        pending
+        && !pending.interruptRequested
+        && pending.messages.length > 0
+        && pending.messages.every((queued) => isOrdinaryCursorAcpInput(session, queued)),
+      );
+      if (canDrainPendingOrdinary && pending) {
+        let finishDrain!: () => void;
+        const drainGate = new Promise<void>((resolve) => { finishDrain = resolve; });
+        pending.steerDrain = drainGate;
+        try {
+          while (pending.messages.length > 0) {
+            const queued = pending.messages[0]!;
+            const queuedPrompt = buildCursorAcpSteerPrompt(session, queued);
+            try {
+              if (await cursorAcpSteerHandler(sessionId, queuedPrompt, queued.messageId)) {
+                pending.messages.shift();
+                addInboundGetReaction(adapter, queued, 'runtime_input_accepted');
+                if (queued.updateId != null) adapter.acknowledgeUpdate?.(queued.updateId);
+                continue;
+              }
+              break;
+            } catch (error) {
+              // Ambiguous steer delivery must never be re-sent as a new prompt.
+              pending.messages.shift();
+              clearQueuedWaitingReaction(queued.messageId);
+              drainErrored = true;
+              enqueueBridgeNotice(adapter, queued.address, describeUnknownError(error), { replyToMessageId: queued.messageId });
+              if (queued.updateId != null) adapter.acknowledgeUpdate?.(queued.updateId);
+              break;
+            }
+          }
+        } finally {
+          if (pending.steerDrain === drainGate) pending.steerDrain = undefined;
+          finishDrain();
+        }
+      }
+      if (!drainErrored && !pendingCursorAcpInputs.get(sessionId)?.messages.length) {
+        try {
+          const prompt = buildCursorAcpSteerPrompt(session, msg);
+          if (await cursorAcpSteerHandler(sessionId, prompt, msg.messageId)) {
+            addInboundGetReaction(adapter, msg, 'runtime_input_accepted');
+            if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+            return;
+          }
+        } catch (error) {
+          enqueueBridgeNotice(adapter, msg.address, describeUnknownError(error), { replyToMessageId: msg.messageId });
           if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
           return;
         }
-      } catch (error) {
-        enqueueBridgeNotice(adapter, msg.address, describeUnknownError(error), { replyToMessageId: msg.messageId });
-        if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
-        return;
       }
     }
     completion = enqueueCursorAcpFallbackInput(adapter, msg, sessionId, !ordinaryCursorInput);
@@ -2913,31 +3006,41 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
 
 function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: InboundMessage, sessionId: string, interrupt: boolean): Promise<void> {
   const pending = pendingCursorAcpInputs.get(sessionId);
+  const queuedBehindActive = Boolean(INTERACTIVE_RUNTIME.getActiveTask(sessionId))
+    || hasUnsettledHostedAcpTurn(sessionId);
   if (pending) {
     if (!pending.inputs.some(input => input.messageId === msg.messageId)) {
       pending.messages.push(msg);
       pending.inputs.push(msg);
       pending.interruptRequested ||= interrupt;
+      if (queuedBehindActive) addQueuedWaitingReaction(adapter, msg);
       if (interrupt) INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
     }
     return pending.completion;
   }
-  const entry = { messages: [msg], inputs: [msg], interruptRequested: interrupt, completion: Promise.resolve() };
+  const entry: PendingCursorAcpInputEntry = {
+    messages: [msg],
+    inputs: [msg],
+    interruptRequested: interrupt,
+    completion: Promise.resolve(),
+  };
   pendingCursorAcpInputs.set(sessionId, entry);
+  if (queuedBehindActive) addQueuedWaitingReaction(adapter, msg);
   if (interrupt) INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
   entry.completion = INTERACTIVE_RUNTIME.processWithSessionLock(sessionId, async () => {
-    if (!entry.messages.length) return;
-    if (hasUnsettledHostedAcpTurn(sessionId)) {
-      if (!entry.interruptRequested) throw new Error('Cursor 原轮仍在恢复，本条追加尚未提交；未中断原轮，请恢复后重发。');
-      const host = peekSharedAcpHostClient() || await tryConnectExistingAcpHost();
-      if (!host) throw new Error('ACP 后台暂时无法连接，消息尚未提交。');
-      const runtime = getSessionActiveRuntime(getBridgeContext().store.getSession(sessionId));
-      await host.cancelTurn({ sessionKey: `${runtime}:${sessionId}` });
-      pendingAcpRecoveries.delete(sessionId);
-    }
-    // Unsupported ordinary Cursor input waits for natural completion. Only
-    // explicit controls (and the unchanged Doubao path) request cancellation.
-    while (entry.messages.length) {
+    while (true) {
+      await entry.steerDrain?.catch(() => {});
+      if (!entry.messages.length) return;
+      if (hasUnsettledHostedAcpTurn(sessionId)) {
+        if (!entry.interruptRequested) throw new Error('Cursor 原轮仍在恢复，本条追加尚未提交；未中断原轮，请恢复后重发。');
+        const host = peekSharedAcpHostClient() || await tryConnectExistingAcpHost();
+        if (!host) throw new Error('ACP 后台暂时无法连接，消息尚未提交。');
+        const runtime = getSessionActiveRuntime(getBridgeContext().store.getSession(sessionId));
+        await host.cancelTurn({ sessionKey: `${runtime}:${sessionId}` });
+        pendingAcpRecoveries.delete(sessionId);
+      }
+      // Unsupported ordinary Cursor input waits for natural completion. Only
+      // explicit controls (and the unchanged Doubao path) request cancellation.
       const batch = [entry.messages.shift()!];
       if (!isCursorControlPrompt(toModelPromptText(batch[0]!.text))) {
         while (entry.messages.length && !isCursorControlPrompt(toModelPromptText(entry.messages[0]!.text))) {
@@ -2951,9 +3054,14 @@ function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: Inbound
         contextText: undefined,
         attachments: batch.flatMap(input => input.attachments || []),
       };
-      await handleMessage(adapter, combined, sessionId, batch);
+      try {
+        await handleMessage(adapter, combined, sessionId, batch);
+      } finally {
+        for (const input of batch) clearQueuedWaitingReaction(input.messageId);
+      }
     }
   }, { jobKind: 'interactive-turn:cursor-acp' }).finally(() => {
+    for (const input of entry.inputs) clearQueuedWaitingReaction(input.messageId);
     if (pendingCursorAcpInputs.get(sessionId) === entry) pendingCursorAcpInputs.delete(sessionId);
     for (const input of entry.inputs) if (input.updateId != null) adapter.acknowledgeUpdate?.(input.updateId);
   });
@@ -2962,7 +3070,10 @@ function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: Inbound
 
 function cancelQueuedSessionMessages(sessionId: string): void {
   const pending = pendingCursorAcpInputs.get(sessionId);
-  if (pending) pending.messages.length = 0;
+  if (pending) {
+    for (const input of pending.messages) clearQueuedWaitingReaction(input.messageId);
+    pending.messages.length = 0;
+  }
   INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId);
 }
 
@@ -6237,6 +6348,8 @@ function resetStateForTests(): void {
   clearAllSessionStopRequests();
   pendingCursorAcpInputs.clear();
   cursorAcpInputAdmissions.clear();
+  queuedWaitingReactions.clear();
+  cursorAcpSteerHandler = steerCursorAcpSession;
   pendingAcpRecoveries.clear();
   clearCursorAcpQuestions();
   stopAllEveryTasks();
@@ -6363,5 +6476,8 @@ export const _testOnly = {
   startPersistedThenTasks,
   startPersistedConditionMonitors,
   stopConditionMonitor,
+  setCursorAcpSteerHandlerForTests: (handler?: typeof steerCursorAcpSession) => {
+    cursorAcpSteerHandler = handler || steerCursorAcpSession;
+  },
   resetStateForTests,
 };
