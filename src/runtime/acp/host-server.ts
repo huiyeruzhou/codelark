@@ -281,7 +281,31 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     const client = session.client;
     if (!client) return;
     session.unsubscribeMessages = client.onMessage((message: AcpMessage) => {
-      const activeTurn = session.activeTurnId ? turns.get(session.activeTurnId) : undefined;
+      let activeTurn = session.activeTurnId ? turns.get(session.activeTurnId) : undefined;
+      if (session.runtime === 'doubao' && message.method === 'session/update') {
+        const payload = record(message.params);
+        const update = record(payload.update);
+        if (update.sessionUpdate === 'codelark_remote_start' && (!activeTurn || !isAcpTurnActiveStatus(activeTurn.status))) {
+          const turnId = randomUUID();
+          let resolveDone!: () => void;
+          const done = new Promise<void>(resolve => { resolveDone = resolve; });
+          activeTurn = { turnId, sessionKey: session.sessionKey, runtime: session.runtime,
+            bridgeSessionId: session.bridgeSessionId, nativeSessionId: session.nativeSessionId,
+            status: 'running', startedAt: Date.now(), updatedAt: Date.now(), nextSeq: 1, acked: false,
+            meta: { runtime: session.runtime, bridgeSessionId: session.bridgeSessionId, cwd: session.cwd },
+            events: [], pendingRequests: new Map(), subscribers: new Set(), done, resolveDone };
+          turns.set(turnId, activeTurn);
+          session.activeTurnId = turnId;
+          session.state = 'running';
+          broadcastSessionState(session);
+        }
+        if (update.sessionUpdate === 'codelark_remote_start') return;
+        if (update.sessionUpdate === 'codelark_remote_end' && activeTurn && isAcpTurnActiveStatus(activeTurn.status)) {
+          finishTurn(session, activeTurn, update.status === 'failed' ? 'failed' : update.status === 'interrupted' ? 'aborted' : 'completed',
+            { stopReason: update.status === 'interrupted' ? 'cancelled' : 'end_turn' });
+          return;
+        }
+      }
       if (!activeTurn || !isAcpTurnActiveStatus(activeTurn.status)) {
         if (message.id !== undefined && message.method) {
           client.reject(message.id, -32601, 'No active turn on ACP session');

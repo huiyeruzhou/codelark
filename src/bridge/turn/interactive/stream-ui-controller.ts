@@ -63,6 +63,8 @@ export interface CreateInteractiveStreamUiControllerParams {
   taskState: InteractiveStreamUiTaskState;
   statusTiming: StreamStatusTimingConfig;
   stopCallbackData?: string;
+  /** Passive cloud recovery must not create UI until actual new text/tools arrive. */
+  deferUntilContent?: boolean;
   nowMs(): number;
   setIntervalFn(callback: () => void, intervalMs: number): unknown;
   clearIntervalFn(handle: unknown): void;
@@ -135,23 +137,52 @@ export function createInteractiveStreamUiController(
   };
   const baseFeedback = createInteractiveStreamFeedback(target);
   let hasStructuredContent = false;
+  let deferredMetadata: StructuredStreamingUiMetadata | undefined;
+  let deferredActions: StructuredStreamingUiActionButton[][] | undefined;
+  const activateContent = () => {
+    if (!params.deferUntilContent || hasStructuredContent) return;
+    hasStructuredContent = true;
+    if (deferredMetadata) baseFeedback.pushMetadata(deferredMetadata);
+    if (deferredActions) baseFeedback.pushActions(deferredActions);
+  };
   const feedback: InteractiveStreamFeedback = {
     ...baseFeedback,
     pushText(text) {
+      if (params.deferUntilContent && !text.trim()) return;
+      activateContent();
       hasStructuredContent = hasStructuredContent || Boolean(text.trim());
       baseFeedback.pushText(text);
     },
     pushHistory(items) {
+      if (params.deferUntilContent && items.length === 0) return;
+      activateContent();
       hasStructuredContent = hasStructuredContent || items.length > 0;
       baseFeedback.pushHistory(items);
     },
     pushTools(tools) {
+      if (params.deferUntilContent && tools.length === 0) return;
+      activateContent();
       hasStructuredContent = hasStructuredContent || tools.length > 0;
       baseFeedback.pushTools(tools);
     },
     pushTasks(tasks) {
+      if (params.deferUntilContent && !hasStructuredContent) return;
       hasStructuredContent = hasStructuredContent || tasks.length > 0;
       baseFeedback.pushTasks(tasks);
+    },
+    pushMetadata(metadata) {
+      deferredMetadata = metadata;
+      if (params.deferUntilContent && !hasStructuredContent) return false;
+      return baseFeedback.pushMetadata(metadata);
+    },
+    pushActions(actions) {
+      deferredActions = actions;
+      if (params.deferUntilContent && !hasStructuredContent) return false;
+      return baseFeedback.pushActions(actions);
+    },
+    pushStatus(text) {
+      if (params.deferUntilContent && !hasStructuredContent) return false;
+      return baseFeedback.pushStatus(text);
     },
   };
   const hasStreamingCards = typeof params.adapter.onStreamText === 'function';
@@ -261,6 +292,7 @@ export function createInteractiveStreamUiController(
       stopStatusUpdates();
       this.recordInactiveOnce();
       params.endPreview();
+      if (params.deferUntilContent && !hasStructuredContent && !responseText.trim()) return false;
       if (supportsStructuredStreamUi && params.stopCallbackData) {
         feedback.pushActions(buildStopActions(params.stopCallbackData, status));
       }

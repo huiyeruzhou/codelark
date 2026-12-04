@@ -4,8 +4,9 @@ import { it } from 'node:test';
 import vm from 'node:vm';
 import { parse } from 'acorn';
 import { doubaoRouterReplacements, patchDoubaoAcpSteering } from '../../../runtime/doubao/acp-steering-patch.js';
+import { doubaoCloudFollowReplacements } from '../../../runtime/doubao/acp-cloud-follow.js';
 
-const routerFixture = () => doubaoRouterReplacements.map(([before]) => before).join('\n') + '\ne.turn=void 0,e.prompt=void 0,e.cancel=void 0,a()';
+const routerFixture = () => [...doubaoRouterReplacements, ...doubaoCloudFollowReplacements].map(([before]) => before).join('\n') + '\ne.turn=void 0,e.prompt=void 0,e.cancel=void 0,a()';
 const moaFixture = 'class Api { AGWUploadToolCallResultV1(e,t){let r=e||{},i="url",n=r;return this.request({url:i,method:"POST",data:n},t)}AGWUploadToolCallResult(e,t){return null}}';
 
 it('validates every Doubao compatibility anchor and never patches changed bundles', () => {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { CODELARK_HOME } from '../../configuration/paths.js';
 import type { AcpClientOptions } from '../acp/client.js';
+import { doubaoCloudFollowReplacements } from './acp-cloud-follow.js';
 
 const CHANNEL = 'codelark-doubao-steer-v1';
 const STEER_HANDLER = String.raw`
@@ -70,11 +71,11 @@ export const doubaoRouterReplacements: ReadonlyArray<readonly [string, string]> 
 ];
 
 export function patchDoubaoAcpSteering(router: string, moa: string): { router: string; moa: string } | undefined {
-  const replacements = doubaoRouterReplacements;
+  const replacements = [...doubaoRouterReplacements, ...doubaoCloudFollowReplacements];
   const finish = 'e.turn=void 0,e.prompt=void 0,e.cancel=void 0,a()';
   if (replacements.some(([before]) => router.split(before).length !== 2) || router.split(finish).length !== 2) return undefined;
   for (const [before, after] of replacements) router = router.replace(before, after);
-  router = router.replace(finish, `e.turn=void 0,e.prompt=void 0,e.cancel=void 0;await Promise.all((e.clSteerCleanup||[]).map(cleanup=>cleanup()));e.clSteerCleanup=[];for(const entry of e.clSteers?.values()||[])if(entry.state==="unconfirmed")globalThis.neotixChannel.broadcast(${JSON.stringify(CHANNEL)},"cancel",{sandbox:entry.sandbox,sessionId:e.record.id});a()`);
+  router = router.replace(finish, `e.turn=void 0,e.prompt=void 0,e.cancel=void 0;await Promise.all((e.clSteerCleanup||[]).map(cleanup=>cleanup()));e.clSteerCleanup=[];await e.clCloudSave?.();for(const entry of e.clSteers?.values()||[])if(entry.state==="unconfirmed")globalThis.neotixChannel.broadcast(${JSON.stringify(CHANNEL)},"cancel",{sandbox:entry.sandbox,sessionId:e.record.id});a()`);
   const anchor = 'AGWUploadToolCallResultV1(e,t){let r=e||{},';
   const next = 'return this.request({url:i,method:"POST",data:n},t)}AGWUploadToolCallResult(e,t)';
   if (moa.split(anchor).length !== 2 || moa.split(next).length !== 2) return undefined;

@@ -675,6 +675,17 @@ export class DoubaoAcpProvider implements LLMProvider {
             const payload = record(message.params);
             if (!acceptingUpdates || message.method !== 'session/update' || payload.sessionId !== session!.nativeId) return;
             const update = record(payload.update);
+            if (update.sessionUpdate === 'codelark_cloud_wait') {
+              emit('status', { reasoning: update.reason });
+              return;
+            }
+            if (update.sessionUpdate === 'user_message_chunk') {
+              const text = record(update.content).text;
+              if (typeof text === 'string' && text !== prepareTextAttachmentPrompt(params)) {
+                emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(text) });
+              }
+              return;
+            }
             if (steerUpdate(update)) return;
             if (update.sessionUpdate === 'current_mode_update') {
               const modeId = update.currentModeId;
@@ -820,7 +831,11 @@ export class DoubaoAcpProvider implements LLMProvider {
 
     return new ReadableStream<string>({
       async start(controller) {
+        let visibleCloudUpdates = 0;
+        const passiveRecovery = Boolean(params.reattachAcpTurnId);
         const emit = (type: string, data: unknown) => {
+          if (['text', 'tool_use', 'tool_result', 'history_item'].includes(type)) visibleCloudUpdates++;
+          if (passiveRecovery && visibleCloudUpdates === 0 && type === 'task_update') return;
           if (!readerCanceled) controller.enqueue(sseEvent(type, data));
         };
         const waitingPermissions = new Map<string, string>();
@@ -1025,6 +1040,28 @@ export class DoubaoAcpProvider implements LLMProvider {
             params.onHostedAcpTurn?.(currentTurn.turnId);
             const steerUpdate = doubaoSteerUpdates(emit);
             const tools = new Map<string, { name: string; kind?: string; complete: boolean; input?: unknown }>();
+            const priorDelivered = params.doubaoDeliveredCloudMessages && params.doubaoDeliveredCloudMessages.nativeSessionId === nativeSessionId
+              ? params.doubaoDeliveredCloudMessages.messages : {};
+            const delivered = new Map(Object.entries(priorDelivered));
+            const streamedTexts = new Map<string, string>();
+            const oldAnswers = new Set<string>();
+            for (const item of params.conversationHistory || []) {
+              if (item.role !== 'assistant') continue;
+              try {
+                const blocks = JSON.parse(item.content);
+                if (!Array.isArray(blocks)) continue;
+                for (const block of blocks) {
+                  if (block.type === 'text' && typeof block.text === 'string') oldAnswers.add(block.text);
+                  if (block.type === 'tool_result' && typeof block.tool_use_id === 'string' && !delivered.has(block.tool_use_id)) {
+                    delivered.set(block.tool_use_id, { turnId: 'stored-history', terminal: true });
+                  }
+                }
+              } catch { oldAnswers.add(item.content); }
+            }
+            const remember = (id: string, delivery: { turnId: string; text?: string; terminal?: boolean }) => {
+              delivered.set(id, delivery);
+              if (nativeSessionId) params.onDoubaoCloudMessageDelivered?.(nativeSessionId, id, delivery);
+            };
 
             const waitPermission = async (req: AcpPendingServerRequest) => {
               const payload = record(req.params);
@@ -1056,6 +1093,38 @@ export class DoubaoAcpProvider implements LLMProvider {
               cancelTimeoutMs: options.cancelTimeoutMs,
               onSessionUpdate: (payload) => {
                 const update = record(payload.update);
+                const cloudId = typeof update.toolCallId === 'string' ? update.toolCallId : typeof update.messageId === 'string' ? update.messageId : undefined;
+                const previous = cloudId ? delivered.get(cloudId) : undefined;
+                if (!currentTurn.meta.requestMessageId && update.sessionUpdate === 'agent_message_chunk' && cloudId && !previous && oldAnswers.has(record(update.content).text)) {
+                  remember(cloudId, { turnId: 'stored-history', text: record(update.content).text });
+                  return;
+                }
+                if (cloudId && previous?.turnId !== currentTurn.turnId && previous) {
+                  if (typeof update.toolCallId === 'string' && previous.terminal) return;
+                  if (typeof update.messageId === 'string' && typeof previous.text === 'string') {
+                    const content = record(update.content), text = content.text;
+                    if (typeof text === 'string' && (text === previous.text || previous.text.startsWith(text))) return;
+                    if (typeof text === 'string' && text.startsWith(previous.text)) update.content = { ...content, text: text.slice(previous.text.length) };
+                  }
+                }
+                if (cloudId && typeof update.messageId === 'string' && typeof record(update.content).text === 'string') {
+                  const currentText = streamedTexts.get(cloudId) || '';
+                  const prefix = previous?.turnId !== currentTurn.turnId ? previous?.text || '' : '';
+                  const text = currentText + record(update.content).text;
+                  streamedTexts.set(cloudId, text);
+                  remember(cloudId, { turnId: currentTurn.turnId, text: prefix + text });
+                }
+                if (update.sessionUpdate === 'codelark_cloud_wait') {
+                  emit('status', { reasoning: update.reason });
+                  return;
+                }
+                if (update.sessionUpdate === 'user_message_chunk') {
+                  const text = record(update.content).text;
+                  if (typeof text === 'string' && text !== prepareTextAttachmentPrompt(params)) {
+                    emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(text) });
+                  }
+                  return;
+                }
                 if (steerUpdate(update)) return;
                 if (update.sessionUpdate === 'current_mode_update') {
                   const modeId = update.currentModeId;
@@ -1108,6 +1177,7 @@ export class DoubaoAcpProvider implements LLMProvider {
                       is_error: update.status !== 'completed' || (tool.name === 'Shell' && Number.isInteger(exitCode) && exitCode !== 0),
                       show_output: !patch || Boolean(output),
                     });
+                    remember(update.toolCallId, { turnId: currentTurn.turnId, terminal: true });
                   }
                 }
               },
@@ -1213,7 +1283,8 @@ export class DoubaoAcpProvider implements LLMProvider {
               return;
             }
 
-            if (outcome.status !== 'aborted') markAccepted();
+            const emptyCloudReplay = Boolean(params.reattachAcpTurnId && !currentTurn.meta.requestMessageId && visibleCloudUpdates === 0);
+            if (outcome.status !== 'aborted' && !emptyCloudReplay) markAccepted();
             const finalModel = displayedModelFromConfigOptions(configOptions);
             emit('result', {
               ...(outcome.nativeSessionId || nativeSessionId ? { session_id: outcome.nativeSessionId || nativeSessionId } : {}),
@@ -1221,6 +1292,7 @@ export class DoubaoAcpProvider implements LLMProvider {
               outcome: outcome.status,
               stop_reason: outcome.stopReason || (outcome.status === 'aborted' ? 'cancelled' : 'end_turn'),
               hosted_turn_id: currentTurn.turnId,
+              ...(emptyCloudReplay ? { suppress_empty_cloud_replay: true } : {}),
             });
             return;
           }

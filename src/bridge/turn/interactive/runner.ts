@@ -512,6 +512,7 @@ export async function runInteractiveMessage(
       heartbeatMs: streamStatusHeartbeatMs,
     },
     stopCallbackData: deps.buildStopCallbackData?.(binding.bridgeSessionId),
+    deferUntilContent: isDoubaoAcpTurn && Boolean(deps.reattachAcpTurn) && !deps.reattachAcpTurn?.card,
     nowMs,
     setIntervalFn,
     clearIntervalFn,
@@ -586,6 +587,7 @@ export async function runInteractiveMessage(
   };
 
   let finalDeliveryCompletion: Promise<boolean> | null = null;
+  let suppressEmptyCloudReplay = false;
   const enqueueFinalUiWork = (
     status: 'completed' | 'interrupted' | 'error',
     responseText: string,
@@ -853,6 +855,15 @@ export async function runInteractiveMessage(
       shouldRecordHealthEnd = false;
       return;
     }
+    if (result.suppressEmptyCloudReplay) {
+      suppressEmptyCloudReplay = true;
+      finalOutcome = result.outcome || 'completed';
+      externalTerminal.markProcessSettled();
+      await streamingArtifacts?.close();
+      streamUi.stopStatusUpdates();
+      endMessageUiOnce();
+      return;
+    }
     await streamingArtifacts?.close();
     if (result.codexThreadId) {
       ensureMirrorSuppression(preparedPromptText);
@@ -992,7 +1003,7 @@ export async function runInteractiveMessage(
       // Leave the streaming card available for reconnection or restart adoption.
       endMessageUiOnce();
       externalTerminal.settleCompletion(false);
-    } else if (useInteractiveStreamUi || (isRuntimeMirrorTurn && streamUi.shouldSkipTextDelivery())) {
+    } else if (!suppressEmptyCloudReplay && (useInteractiveStreamUi || (isRuntimeMirrorTurn && streamUi.shouldSkipTextDelivery()))) {
       void enqueueFinalUiWork(
         taskAbort.signal.aborted || finalOutcome === 'aborted'
           ? 'interrupted'

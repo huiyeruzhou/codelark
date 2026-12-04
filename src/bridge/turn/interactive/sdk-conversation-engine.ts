@@ -129,6 +129,7 @@ export interface ConversationResult {
   outcome?: RuntimeTurnOutcome;
   /** True when the observer detached from a persistent ACP turn for shutdown or connection recovery. */
   detached?: boolean;
+  suppressEmptyCloudReplay?: boolean;
   /** Durable turn ID on persistent `acp-host` when this turn ran on or re-attached to `acp-host`. */
   hostedTurnId?: string;
   errorMessage: string;
@@ -298,7 +299,7 @@ export async function processMessage(
 
     // Load conversation history for context
     const { messages: recentMsgs } = store.getMessages(sessionId, { limit: 50 });
-    const historyMsgs = recentMsgs.slice(0, -1).map(m => ({
+    const historyMsgs = (options?.reattachAcpTurnId ? recentMsgs : recentMsgs.slice(0, -1)).map(m => ({
       role: m.role as 'user' | 'assistant',
       content: m.content,
     }));
@@ -332,6 +333,15 @@ export async function processMessage(
       doubaoProvider: doubaoRuntimeConfig?.provider,
       doubaoMode: doubaoRuntimeConfig?.mode,
       doubaoReasoningEffort: doubaoRuntimeConfig?.reasoningEffort,
+      doubaoDeliveredCloudMessages: session?.runtime?.doubao?.deliveredCloudMessages,
+      onDoubaoCloudMessageDelivered: (nativeSessionId, messageId, delivery) => {
+        const current = store.getSession(sessionId);
+        if (current?.runtime?.activeRuntime !== 'doubao' || current.runtime.doubao?.sessionId !== nativeSessionId) return;
+        const checkpoint = current.runtime.doubao.deliveredCloudMessages;
+        const messages = { ...(checkpoint?.nativeSessionId === nativeSessionId ? checkpoint.messages : {}), [messageId]: delivery };
+        const bounded = Object.fromEntries(Object.entries(messages).slice(-4096));
+        store.updateSession(sessionId, { runtime: { doubao: { deliveredCloudMessages: { nativeSessionId, messages: bounded } } } }, { touch: false });
+      },
       claudeExecutable: claudeRuntimeConfig?.executable,
       claudeProvider: claudeRuntimeConfig?.provider,
       model: effectiveModel,
@@ -443,6 +453,7 @@ async function consumeStream(
   let hasError = false;
   let outcome: RuntimeTurnOutcome | undefined;
   let detached = false;
+  let suppressEmptyCloudReplay = false;
   let hostedTurnId: string | undefined;
   let errorMessage = '';
   const seenToolResultIds = new Set<string>();
@@ -831,6 +842,7 @@ async function consumeStream(
           try {
             const resultData = JSON.parse(event.data);
             if (resultData.detached === true) detached = true;
+            if (resultData.suppress_empty_cloud_replay === true) suppressEmptyCloudReplay = true;
             if (typeof resultData.hosted_turn_id === 'string' && resultData.hosted_turn_id) {
               hostedTurnId = resultData.hosted_turn_id;
             }
@@ -991,6 +1003,7 @@ async function consumeStream(
       hasError,
       ...(outcome ? { outcome } : {}),
       ...(hostedTurnId ? { hostedTurnId } : {}),
+      ...(suppressEmptyCloudReplay ? { suppressEmptyCloudReplay: true } : {}),
       errorMessage,
       permissionRequests,
       codexThreadId: capturedCodexThreadId,

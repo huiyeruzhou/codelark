@@ -259,6 +259,7 @@ export interface BridgeSessionDoubaoRuntimeState {
   provider?: DoubaoProviderChoice;
   mode?: DoubaoMode;
   reasoningEffort?: DoubaoReasoningEffort;
+  deliveredCloudMessages?: { nativeSessionId: string; messages: Record<string, { turnId: string; text?: string; terminal?: boolean }> };
 }
 
 export interface BridgeSessionGeneralState {

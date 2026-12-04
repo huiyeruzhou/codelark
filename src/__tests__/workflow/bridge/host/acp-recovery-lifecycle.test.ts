@@ -128,6 +128,26 @@ it('observer loss cannot make ordinary input cancel; an explicit goal waits for 
   assert.equal(f.prompts(), 2); assert.equal(f.calls.at(-1)?.prompt, '/goal new instruction');
 });
 
+it('does not replay a completed turn while its final card delivery and acknowledgement are pending', { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  updateThenTask(f.loop.id, { status: 'cancelled' });
+  let release!: () => void;
+  const delivery = new Promise<void>(resolve => { release = resolve; });
+  const ack = f.host.ackTurn.bind(f.host);
+  let ackStarted = false, ackCompleted = false;
+  t.mock.method(f.host, 'ackTurn', async (turnId: string) => { ackStarted = true; await delivery; const result = await ack(turnId); ackCompleted = result.ok; return result; });
+  await manager.schedulePersistentAcpTurnReattachments();
+  await until(() => f.state.activeTasks.size === 1);
+  f.finish();
+  await until(() => f.calls.length === 1 && f.state.activeTasks.size === 0 && ackStarted);
+  await manager.schedulePersistentAcpTurnReattachments(true);
+  assert.equal(f.calls.length, 1, 'pending UI acknowledgement must not create another replay runner');
+  release();
+  await until(() => ackCompleted);
+  await manager.schedulePersistentAcpTurnReattachments(true);
+  assert.equal(f.calls.length, 1);
+});
+
 it('keeps recovery pending on a failed host query but releases it on confirmed host loss', { timeout: 15_000 }, async t => {
   const f = await fixture(t);
   const getTurn = f.host.getTurn.bind(f.host);

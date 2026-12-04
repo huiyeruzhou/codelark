@@ -251,6 +251,29 @@ describe('runStartupStorageMigrations', () => {
     assert.equal(recovery[0].retiredChannelDefaultTargets[0].rawText, '{incomplete');
   });
 
+  for (const activeRuntime of ['doubao', 'zcode'] as const) {
+    it(`preserves ${activeRuntime} native identity and binding across repeated startups`, () => {
+      const identity = { sessionId: `native-${activeRuntime}`, cwd: `/tmp/${activeRuntime}`, provider: activeRuntime === 'doubao' ? 'acp' : 'tmux' };
+      fs.writeFileSync(SESSIONS_PATH, JSON.stringify({
+        session: { id: 'session', runtime: { activeRuntime, [activeRuntime]: identity, codex: { threadId: 'retired' } } },
+      }));
+      fs.writeFileSync(CHANNEL_CHATS_PATH, JSON.stringify({
+        chat: { id: 'chat', channelType: 'feishu', chatId: 'chat', bridgeSessionId: 'session' },
+      }));
+      const first = runStartupStorageMigrations({ logger: false });
+      assert.equal(first.errors.length, 0);
+      const sessions = readJson(SESSIONS_PATH);
+      assert.equal(sessions.session.runtime.activeRuntime, activeRuntime);
+      assert.deepEqual(sessions.session.runtime[activeRuntime], identity);
+      assert.equal(sessions.session.runtime.codex, undefined);
+      assert.deepEqual(readJson(CHANNEL_CHATS_PATH).chat.runtimeBridgeSessionIds, { [activeRuntime]: 'session' });
+      const before = fs.readFileSync(SESSIONS_PATH, 'utf8');
+      const second = runStartupStorageMigrations({ logger: false });
+      assert.equal(second.changed, false, 'another startup must not erase the retained native identity');
+      assert.equal(fs.readFileSync(SESSIONS_PATH, 'utf8'), before);
+    });
+  }
+
   it('normalizes mixed runtime sessions and backfills per-chat runtime mappings', () => {
     fs.writeFileSync(SESSIONS_PATH, JSON.stringify({
       'codex-session': {

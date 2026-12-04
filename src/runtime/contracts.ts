@@ -90,6 +90,8 @@ export interface StreamChatParams {
   doubaoProvider?: 'acp';
   doubaoMode?: DoubaoMode;
   doubaoReasoningEffort?: DoubaoReasoningEffort;
+  doubaoDeliveredCloudMessages?: { nativeSessionId: string; messages: Record<string, { turnId: string; text?: string; terminal?: boolean }> };
+  onDoubaoCloudMessageDelivered?: (nativeSessionId: string, messageId: string, delivery: { turnId: string; text?: string; terminal?: boolean }) => void;
   claudeExecutable?: ClaudeExecutable;
   claudeProvider?: ClaudeProviderChoice;
   model?: string;

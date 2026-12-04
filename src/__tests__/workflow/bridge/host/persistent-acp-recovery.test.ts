@@ -5,12 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { initBridgeTestContext, RecordingAdapter } from '../../../helpers/bridge/test-bridge-utils.js';
+import { initBridgeTestContext, RecordingAdapter, resetBridgeTestState } from '../../../helpers/bridge/test-bridge-utils.js';
 import { _testOnly as manager, registerAdapter } from '../../../../bridge/host/manager.js';
 import { createConfigService } from '../../../../configuration/service.js';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
 import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
 import { detachSharedAcpHostClient, tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
+import { JsonFileStore } from '../../../../storage/json-store.js';
+import { initBridgeContext } from '../../../../bridge/host/context.js';
 import { sseEvent } from '../../../../runtime/sse.js';
 import type { StreamChatParams } from '../../../../runtime/contracts.js';
 
@@ -95,4 +97,54 @@ it('recovers a failed attachment once, preserves the native input, and leaves pe
   t.mock.method(host, 'listUnackedTurns', async () => [terminal]);
   await manager.schedulePersistentAcpTurnReattachments(true);
   assert.equal(calls.length, 2);
+});
+
+it('cold startup retains both bound Doubao identities and loads cloud observers without new prompts', { timeout: 15000 }, async t => {
+  const disabled = process.env.CODELARK_ACP_HOST_DISABLE;
+  process.env.CODELARK_ACP_HOST_DISABLE = '0';
+  resetBridgeTestState();
+  const store = initBridgeTestContext();
+  manager.resetStateForTests();
+  const targets = ['tbs2', 'tbs3'].map(name => {
+    const session = store.createSession(name, 'model', undefined, os.tmpdir());
+    store.updateSession(session.id, { runtime: { activeRuntime: 'doubao', doubao: { sessionId: `native-${name}`, cwd: os.tmpdir(), provider: 'acp' } } });
+    store.upsertChannelChat({ channelType: 'feishu', chatId: `oc_${name}`, bridgeSessionId: session.id });
+    return session.id;
+  });
+  // Creating the restarted store runs the production startup migration first.
+  const restartedStore = new JsonFileStore(new Map());
+  initBridgeContext({ store: restartedStore, llm: { streamChat() { throw new Error('observer recovery must not submit a prompt'); } },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+  registerAdapter(new RecordingAdapter());
+  const state = (globalThis as any).__bridge_manager__;
+  state.running = true;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-cloud-cold-'));
+  const loaded: string[] = [];
+  let prompts = 0;
+  const server = await startAcpHostServer({ socketPath: acpHostEndpoint(home), clientFactory: async () => ({
+    connected: true, async request<T>(method: string, params: any): Promise<T> {
+      if (method === 'initialize') return { agentCapabilities: { loadSession: true } } as T;
+      if (method === 'session/load') loaded.push(params.sessionId);
+      if (method === 'session/new' || method === 'session/prompt') prompts++;
+      return {} as T;
+    },
+    notify() {}, respond() {}, reject() {}, onMessage() { return () => {}; }, onDisconnect() { return () => {}; }, close() {},
+  }) });
+  t.after(async () => {
+    state.running = false;
+    detachSharedAcpHostClient();
+    await server.close(true);
+    manager.resetStateForTests();
+    fs.rmSync(home, { recursive: true, force: true });
+    if (disabled === undefined) delete process.env.CODELARK_ACP_HOST_DISABLE;
+    else process.env.CODELARK_ACP_HOST_DISABLE = disabled;
+  });
+  const host = await tryConnectExistingAcpHost(home); assert.ok(host);
+  await manager.schedulePersistentAcpTurnReattachments();
+  assert.deepEqual(loaded.sort(), ['native-tbs2', 'native-tbs3']);
+  assert.equal(prompts, 0);
+  for (const id of targets) assert.equal((await host.getSessionStatus(`doubao:${id}`))?.connected, true);
+  await manager.schedulePersistentAcpTurnReattachments(true);
+  assert.equal(loaded.length, 2, 'periodic scans reuse the connected native observers');
+  assert.equal(prompts, 0);
 });

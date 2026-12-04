@@ -150,14 +150,10 @@ function ensureNestedContainer(parent: Record<string, unknown>, key: string): Re
 function normalizeRuntimeBridgeSessionIds(value: unknown): Record<string, string> {
   if (!isRecord(value)) return {};
   const result: Record<string, string> = {};
-  const codex = typeof value.codex === 'string' && value.codex.trim() ? value.codex.trim() : '';
-  const claude = typeof value.claude === 'string' && value.claude.trim() ? value.claude.trim() : '';
-  const kimi = typeof value.kimi === 'string' && value.kimi.trim() ? value.kimi.trim() : '';
-  const cursor = typeof value.cursor === 'string' && value.cursor.trim() ? value.cursor.trim() : '';
-  if (codex) result.codex = codex;
-  if (claude) result.claude = claude;
-  if (kimi) result.kimi = kimi;
-  if (cursor) result.cursor = cursor;
+  for (const runtime of RUNTIME_KEYS) {
+    const id = readString(value, runtime);
+    if (id) result[runtime] = id;
+  }
   return result;
 }
 
@@ -189,13 +185,7 @@ function migrateSessions(
   for (const [key, value] of Object.entries(sessions)) {
     if (!isRecord(value)) continue;
     const runtime = ensureRuntimeContainer(value);
-    const activeRuntime = runtime.activeRuntime === 'claude'
-      ? 'claude'
-      : runtime.activeRuntime === 'kimi'
-        ? 'kimi'
-        : runtime.activeRuntime === 'cursor'
-          ? 'cursor'
-          : 'codex';
+    const activeRuntime = RUNTIME_KEYS.find(runtimeKey => runtimeKey === runtime.activeRuntime) || 'codex';
     const activeRuntimeState = ensureNestedContainer(runtime, activeRuntime);
     const codex = activeRuntime === 'codex' ? activeRuntimeState : {};
     const claude = activeRuntime === 'claude' ? activeRuntimeState : {};
@@ -269,13 +259,8 @@ function migrateChannelChats(
     const bridgeSessionId = readString(value, 'bridgeSessionId');
     if (!bridgeSessionId) continue;
     const session = isRecord(sessions[bridgeSessionId]) ? sessions[bridgeSessionId] as Record<string, unknown> : null;
-    const runtime = isRecord(session?.runtime) && session?.runtime.activeRuntime === 'claude'
-      ? 'claude'
-      : isRecord(session?.runtime) && session?.runtime.activeRuntime === 'kimi'
-        ? 'kimi'
-        : isRecord(session?.runtime) && session?.runtime.activeRuntime === 'cursor'
-          ? 'cursor'
-        : 'codex';
+    const sessionRuntime = isRecord(session?.runtime) ? session.runtime.activeRuntime : undefined;
+    const runtime = RUNTIME_KEYS.find(runtimeKey => runtimeKey === sessionRuntime) || 'codex';
     const runtimeBridgeSessionIds = normalizeRuntimeBridgeSessionIds(value.runtimeBridgeSessionIds);
     if (!runtimeBridgeSessionIds[runtime]) {
       runtimeBridgeSessionIds[runtime] = bridgeSessionId;

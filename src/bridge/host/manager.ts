@@ -68,10 +68,12 @@ import { closeDoubaoAcpSession, detachDoubaoAcpHostSessions, steerDoubaoAcpSessi
 import {
   detachSharedAcpHostClient,
   peekSharedAcpHostClient,
+  getSharedAcpHostClient,
   tryConnectExistingAcpHost,
 } from '../../runtime/acp/host-client.js';
 import { isAcpTurnActiveStatus, type AcpCardCheckpoint } from '../../runtime/acp/host-protocol.js';
 import { archiveDoubaoSession } from '../../runtime/doubao/session-index.js';
+import { resolveDoubaoExecutable } from '../../runtime/doubao/models.js';
 import { zcodeTmuxSessionName } from '../../runtime/zcode/tmux-provider.js';
 import {
   sanitizeInput,
@@ -157,6 +159,7 @@ import {
   formatDisplayedModel,
   getCodexSessionByThreadIdSafe,
   resolveDisplayedModel,
+  resolveDoubaoRuntimeConfig,
   resolveEffectiveClaudeProvider,
   resolveEffectiveCodexProvider,
   resolveEffectiveRuntimeProvider,
@@ -6065,11 +6068,18 @@ async function syncHostedAcpCardCheckpoint(turnId: string, card: AcpCardCheckpoi
 async function ackHostedAcpTurn(turnId: string): Promise<void> {
   const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (!host?.connected) return;
-  await host.ackTurn(turnId).catch(() => {});
+  const acknowledged = await host.ackTurn(turnId).catch(() => null);
+  if (acknowledged?.ok) {
+    pendingAcpAcknowledgements.delete(turnId);
+    reattachingAcpTurns.delete(turnId);
+  } else {
+    pendingAcpAcknowledgements.add(turnId);
+  }
 }
 
 let persistentAcpScan: Promise<void> | null = null;
 const reattachingAcpTurns = new Set<string>();
+const pendingAcpAcknowledgements = new Set<string>();
 // Survives a failed observer attempt. Cleared only by a native terminal result
 // (or confirmed cancellation), not by release of the local session executor.
 const pendingAcpRecoveries = new Map<string, string>();
@@ -6089,8 +6099,42 @@ function schedulePersistentAcpTurnReattachments(activeOnly = false): Promise<voi
 async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
   if (!getState().running) return;
   if (process.env.CODELARK_ACP_HOST_DISABLE === '1') return;
-  const host = await tryConnectExistingAcpHost();
+  const { store } = getBridgeContext();
+  const doubaoBindings = store.listChannelChats().filter(binding => {
+    const session = store.getSession(binding.bridgeSessionId);
+    return getSessionActiveRuntime(session) === 'doubao' && Boolean(getSessionDoubaoSessionId(session));
+  });
+  const host = await tryConnectExistingAcpHost() || (doubaoBindings.length ? await getSharedAcpHostClient() : null);
   if (!host?.connected) return;
+  for (const turnId of pendingAcpAcknowledgements) {
+    const acknowledged = await host.ackTurn(turnId).catch(() => null);
+    if (acknowledged?.ok) {
+      pendingAcpAcknowledgements.delete(turnId);
+      reattachingAcpTurns.delete(turnId);
+    }
+  }
+  const hostedSessions = await host.listSessions();
+  // Restore cloud observation after a machine/host restart, without submitting
+  // a prompt. Bridge restarts leave existing native owners completely alone.
+  for (const binding of doubaoBindings) {
+    const sessionKey = `doubao:${binding.bridgeSessionId}`;
+    const existing = hostedSessions.find(item => item.sessionKey === sessionKey);
+    if (existing?.connected) continue;
+    const session = store.getSession(binding.bridgeSessionId)!;
+    const nativeId = getSessionDoubaoSessionId(session)!;
+    const cwd = getSessionWorkingDirectory(session) || getSessionDoubaoCwd(session) || process.cwd();
+    const config = resolveDoubaoRuntimeConfig(session, binding);
+    try {
+      await host.ensureSession({ sessionKey, runtime: 'doubao', bridgeSessionId: session.id,
+        executable: resolveDoubaoExecutable(), args: ['acp', 'serve', '-C', cwd,
+          ...(config.model ? ['--model', config.model] : []), ...(config.reasoningEffort ? ['--effort', config.reasoningEffort] : [])],
+        cwd, stdinPipe: true, label: 'Doubao ACP', fingerprint: JSON.stringify({ cwd, nativeId }),
+        initializeParams: { protocolVersion: 1, clientInfo: { name: 'codelark', version: '0.6.0' }, clientCapabilities: {} },
+        nativeSessionId: nativeId, requireLoadCapability: true });
+    } catch (error) {
+      console.warn('[bridge-manager] Doubao cloud observer restore failed:', { sessionId: session.id, error: describeUnknownError(error) });
+    }
+  }
   // A failed query is unknown, not an empty host. Keep recovery ownership.
   const unackedTurns = await host.listUnackedTurns();
   const state = getState();
@@ -6111,13 +6155,13 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       turn?.error || (!turn ? 'ACP 后台已不再保留上一轮执行记录。' : undefined));
   }
   if (unackedTurns.length === 0) return;
-  const { store } = getBridgeContext();
   const displayService = new ThreadDisplayService(store);
 
   for (const turn of unackedTurns) {
     // Only adopt terminal turns periodically when an observer was lost. Normal
     // final card delivery and acknowledgement still belong to their live runner.
-    if (activeOnly && !isAcpTurnActiveStatus(turn.status) && pendingAcpRecoveries.get(turn.bridgeSessionId) !== turn.turnId) continue;
+    if (activeOnly && !isAcpTurnActiveStatus(turn.status) && pendingAcpRecoveries.get(turn.bridgeSessionId) !== turn.turnId
+      && !(turn.runtime === 'doubao' && !turn.meta.requestMessageId)) continue;
     if (reattachingAcpTurns.has(turn.turnId) || state.activeTasks.has(turn.bridgeSessionId)) continue;
     const binding = (turn.meta.channelType && turn.meta.chatId
       ? store.getChannelChat(turn.meta.channelType, turn.meta.chatId)
@@ -6237,7 +6281,16 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
         bridgeSessionId: binding.bridgeSessionId,
         error: describeUnknownError(error),
       });
-    }).finally(() => { reattachingAcpTurns.delete(turn.turnId); });
+    }).finally(async () => {
+      // The runner can finish before its queued final card flush/ack. Keep the
+      // attachment claimed through that window; retry only the ack, not replay.
+      if (!reattachingAcpTurns.has(turn.turnId)) return;
+      const latest = await host.getTurn(turn.turnId).catch(() => null);
+      if (latest?.acked) reattachingAcpTurns.delete(turn.turnId);
+      else if (latest && isAcpTurnActiveStatus(latest.status) || pendingAcpRecoveries.get(turn.bridgeSessionId) === turn.turnId) {
+        reattachingAcpTurns.delete(turn.turnId);
+      }
+    });
   }
 }
 
@@ -6367,6 +6420,8 @@ function resetStateForTests(): void {
   queuedWaitingReactions.clear();
   cursorAcpSteerHandler = steerCursorAcpSession;
   pendingAcpRecoveries.clear();
+  reattachingAcpTurns.clear();
+  pendingAcpAcknowledgements.clear();
   clearCursorAcpQuestions();
   stopAllEveryTasks();
   stopAllConditionMonitors();

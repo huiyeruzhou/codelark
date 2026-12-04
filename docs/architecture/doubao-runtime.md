@@ -16,17 +16,21 @@ Doubao 在 CodeLark 中是独立 runtime，当前唯一 provider 是 `doubao:acp
 - **进程与握手**：每个活跃 BridgeSession 对应一个 `doubao acp serve -C <cwd>` 子进程（可选附带 `--model` / `--effort`，权限模式统一在建连后经 ACP `session/set_mode` 同步）；复用 `doubao login` 本机凭据（`authMethods: []`），未登录时透出明确引导运行 `doubao login`。
 - **POSIX `stdin` 管道兼容**：真实 `doubao` CLI 要求 `stdin` 为 terminal、POSIX `pipe`（`S_IFIFO`）或 regular file，会拒绝 Node.js `child_process` 默认通过 `socketpair()` 创建的 `S_IFSOCK`。因此共享 `AcpClient` 为 Doubao 开启 `stdinPipe: true`（在 POSIX 平台通过临时 FIFO 与后台 feeder 桥接真正的内核 `S_IFIFO`，并在目标进程提前退出时立即清理 feeder、透传真实退出码，同时继续丢弃 `stderr` 避免泄露凭据），`listDoubaoModels` 与 `archiveDoubaoSession`（自动解析数值云端 ID 并执行 `doubao delete <id> --yes`）则以 `stdio: ['ignore', 'pipe', 'pipe']` 运行。
 - **新建与恢复**：首次对话调用 `session/new` 获取原生 UUID `sessionId`、当前模式与可用 `configOptions`；已有 `doubaoSessionId` 时调用 `session/load`（要求 `cwd` 与创建会话时一致），并在注册 turn listener 前屏蔽 `session/load` 触发的历史 `session/update` 回放，避免旧消息重新流向当前卡片。
+- **跨设备云对话同步**：Native `createRealChatApi` 本已有常驻云消息推送与 `sync.follow`，旧 ACP 仅在本端 prompt 内转发，导致远程继续和本地 SSE 超时后工具进展不可见。`acp-cloud-follow.ts` 把同一云对话的消息、工具快照和完成回执接回 ACP；`opened` 本地等待超时继续同步真实云端回复而非立即收口。空闲时远程消息创建只读观察轮次，由 Host 记账、Bridge 原卡片流程接管，不额外发送业务 prompt。Bridge 重启复用独立 Host，Host/整机重启后仅为当前已绑定 Doubao 历史重新 load 云观察者；用户新消息和工具更新通过原事件路径显示，load 历史以 tracker 基线去重；记录云 order 与末轮稳定消息签名（排除本地 sessionId/turnId），重启仅补停机期间新增/改变的消息，旧历史不泛洪。原生 cloud sync 的异步 message service 先 await，再 fetch/follow；常驻增量轮询补偿推送缺口。仅 `/stop` 显式中断（远端观察轮走既有 break-stream/organizer terminate），停机只断开观察连接。
+- **Bridge出口跨轮去重**：Provider 按原生会话隔离持久化已显示云 `messageId` / `toolCallId`。新的被动轮重复发送已完成工具或已有答案时抑制重复，未完成到完成与真正新消息仍发送；同一个 durable turn 重启仍能恢复原卡片。升级前已有工具结果以该聊天本地历史建立基线，不依赖更换正在运行的 Native 进程。全是旧消息的被动轮只确认收口，不另建空状态卡。无原卡的被动接续在第一条真实新文本/工具出现前缓存元信息、按钮和心跳，旧plan不算新内容，不能提前调用消息启动入口；正常用户输入及已有卡的重启续接不受影响。
+- **历史去重边界**：云消息签名排除本地 `sessionId` / `turnId` 与补充时间戳，并递归稳定排序字段；兼容旧签名记录。已交付终态消息的再次云刷新或补充字段不创建被动新轮，当前本地轮与空闲观察者共用已见消息基线；未完成到完成的真实更新仍转发。被动轮的卡片收尾与确认尚未完成时，Bridge 保留接续占有权，重试确认而不再整轮回放。
+- **Native模块作用域**：正常轮 `Q` 与空闲云观察 router 不在同一打包模块；纯签名/终态判定 helper 必须定义在正常轮模块本地，不能引用 router 闭包变量。否则 chat 事件总线吞掉 ReferenceError，正常卡仅剩用户输入，完成后云轮又生成第二张卡。回归须独立执行 Q，不注入模拟的全局 helper；真实验收同时覆盖 ACP 本端 prompt 与异端云跟随。
 - **实时流式事件**：`agent_message_chunk` 映射为正文流、`agent_thought_chunk` 映射为思考状态、`tool_call` / `tool_call_update`（含 diff patch 渲染）映射为工具块、`plan` 映射为任务列表更新。工具折叠标题优先显示输入的 `description`，保留原技术 kind、输入与结果；缺少描述时再使用动作/文件等兜底标题。
 - **权限审批**：`normal` / `plan` 模式下 `session/request_permission` 经由 `PendingPermissions` 路由到 IM 审批卡片；`yolo`（`bypass_permissions`）模式下直接自动选择 `allow_always` / `allow_once` 放行。
 - **steer 兼容层（Linux x64）**：`acp-steering-patch.ts` 校验已安装 Native JS 精确锚点，把完整运行时复制到 CodeLark 私有目录，以独立 socket 名称启动共享 JS service，绝不覆写已安装 CLI。通过 Native 内部消息通道路由 session/sandbox 与稳定消息 ID，在工具结果边界注入用户指令并返回回执；保留真实工具内容和错误状态，移除仅会覆盖文本的结构化渲染字段。取消/终态清理未送达项，不自动重投不确定请求。锚点不匹配或不支持平台时回退无中断排队。
 - **瞬态错误自动续接**：遇到 `429` / `resource_exhausted` / `unavailable` / `http/2 stream closed` 等瞬态错误且无未完成工具或挂起审批时，自动在同原生会话发起最多 2 次续接，明确提示不要重复已完成操作。
-- **镜像边界**：与 `cursor:acp` 一致，Doubao ACP 实时事件直连流式卡片，不注册后台本地文件 mirror；Bridge 停止或 `/clear` 时主动关闭受管 ACP 子进程。
+- **镜像边界**：与 `cursor:acp` 一致，Doubao ACP 实时事件直连流式卡片，不注册后台本地文件 mirror；Bridge 停止时仅 detach 独立 Host，保留原生观察/执行连接；`/clear` 才主动关闭绑定的受管 ACP 子进程。
 
 ## 配置与存储契约
 
 - `config.toml`（v2）：`[runtime.doubao]` 支持 `model`（默认 `""`）、`provider`（固定 `"acp"`）、`mode`（`"normal" | "plan" | "yolo"`，默认 `"normal"`）、`reasoning_effort`（`"" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`，默认 `""`）。
-- `sessions.json`：`runtime.activeRuntime = "doubao"`，并在 `runtime.doubao` 中持久化 `sessionId`、`cwd`、`provider: "acp"`、`model`、`mode`、`reasoningEffort`。
-- `channel-chats.json`：`runtimeBridgeSessionIds.doubao` 记住每个聊天独立的 Doubao BridgeSession。
+- `sessions.json`：`runtime.activeRuntime = "doubao"`，并在 `runtime.doubao` 中持久化 `sessionId`、`cwd`、`provider: "acp"`、`model`、`mode`、`reasoningEffort`。启动存储迁移按完整运行时集合识别活跃运行时，保留 Doubao/ZCode 原生身份，不回落 Codex 清理；重复启动不得删除原会话 ID。冷启动观察恢复依赖这份身份，只调用 `session/load`，不发送业务 prompt。
+- `channel-chats.json`：`runtimeBridgeSessionIds.doubao` 记住每个聊天独立的 Doubao BridgeSession。历史故障导致原生身份丢失时，恢复前须核对 Native `acp:session:<id>` 的云 `conversationId` 与该聊天历史的用户指令、工作阶段连续对应；仅 Host 已连接或两处原生 UUID 相同不等于恢复到正确工作对话。后起告警/临时分支不替代完整工作历史；修正只重载目标空闲观察者，不重发历史指令，也不删除分支成果。
 - Operator UI、`/set`、`/current` 和 `codelark setup` 向导（自动探测 `~/.doubao` / `~/.local/share/doubao_cli`）均原生支持 Doubao 配置与会话管理。
 
 ## 模块结构
