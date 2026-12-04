@@ -7,8 +7,8 @@ import path from 'node:path';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
 import { acpHostEndpoint, type AcpRuntimeKind } from '../../../../runtime/acp/host-protocol.js';
 import { AcpHostTransportError, detachSharedAcpHostClient, tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
-import { CursorAcpProvider } from '../../../../runtime/cursor/acp-provider.js';
-import { DoubaoAcpProvider } from '../../../../runtime/doubao/acp-provider.js';
+import { CursorAcpProvider, interruptCursorAcpSession } from '../../../../runtime/cursor/acp-provider.js';
+import { DoubaoAcpProvider, interruptDoubaoAcpSession } from '../../../../runtime/doubao/acp-provider.js';
 
 async function runningTurn(t: TestContext, runtime: AcpRuntimeKind = 'cursor') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-recovery-'));
@@ -34,6 +34,12 @@ async function runningTurn(t: TestContext, runtime: AcpRuntimeKind = 'cursor') {
     meta: { runtime, bridgeSessionId: 'recovery' } });
   return { client, turn, release, home, promptCount: () => prompts };
 }
+
+for (const runtime of ['cursor', 'doubao'] as const) it(`propagates ${runtime} hosted cancel failure instead of claiming idle`, async t => {
+  const { client } = await runningTurn(t, runtime);
+  t.mock.method(client, 'cancelTurn', async () => { throw new AcpHostTransportError('cancel acknowledgement lost'); });
+  await assert.rejects(runtime === 'cursor' ? interruptCursorAcpSession('recovery') : interruptDoubaoAcpSession('recovery'), /cancel acknowledgement lost/);
+});
 
 it('does not acknowledge a native turn when only its Bridge delivery failed', async t => {
   const { client, turn } = await runningTurn(t);

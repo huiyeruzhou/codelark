@@ -7,6 +7,7 @@ import { cursorCliModel } from '../cursor/acp-commands.js';
 import { withCursorCompaction } from '../cursor/compact-client.js';
 import { withCursorGoalContinuation } from '../cursor/goal-continuation.js';
 import { cursorAcpSteeringOptions } from '../cursor/acp-steering-patch.js';
+import { doubaoAcpSteeringOptions } from '../doubao/acp-steering-patch.js';
 import {
   ACP_HOST_PROTOCOL_VERSION,
   isAcpTurnActiveStatus,
@@ -416,7 +417,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         label: params.label,
         stdinPipe: params.stdinPipe,
       };
-      const start = () => clientFactory(params.runtime === 'cursor' ? cursorAcpSteeringOptions(startOptions) : startOptions);
+      const start = () => clientFactory(params.runtime === 'cursor' ? cursorAcpSteeringOptions(startOptions) : doubaoAcpSteeringOptions(startOptions));
       const connection = await start();
       const client = params.runtime === 'cursor'
         ? withCursorGoalContinuation(withCursorCompaction(connection, start, { executable: params.executable, cwd: params.cwd, env: sanitizeEnv(params.env), model: cursorCliModel(params.args) }), sanitizeEnv(params.env)) : connection;
@@ -430,7 +431,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
 
       try {
         const initialized = await client.request<Record<string, unknown>>('initialize', params.initializeParams);
-        session.supportsSteer = params.runtime === 'cursor' && record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;
+        session.supportsSteer = record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;
         if (params.nativeSessionId && params.requireLoadCapability !== false) {
           if (record(initialized.agentCapabilities).loadSession !== true) {
             throw new Error(params.loadUnsupportedMessage || `当前 ${params.label} 版本不支持恢复会话，未创建替代会话或重发输入。`);

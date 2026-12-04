@@ -64,7 +64,7 @@ import {
 import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
 import { detachCursorAcpHostSessions, steerCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import { cursorAcpCommandNotice, isCursorCompactPrompt, isCursorControlPrompt } from '../../runtime/cursor/acp-commands.js';
-import { closeDoubaoAcpSession, detachDoubaoAcpHostSessions } from '../../runtime/doubao/acp-provider.js';
+import { closeDoubaoAcpSession, detachDoubaoAcpHostSessions, steerDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
 import {
   detachSharedAcpHostClient,
   peekSharedAcpHostClient,
@@ -2906,8 +2906,8 @@ const pendingCursorAcpInputs = new Map<string, PendingCursorAcpInputEntry>();
 const cursorAcpInputAdmissions = new Map<string, Promise<void>>();
 
 function isOrdinaryCursorAcpInput(session: ReturnType<BridgeStore['getSession']>, msg: InboundMessage): boolean {
-  return getSessionActiveRuntime(session) === 'cursor'
-    && !isCursorControlPrompt(toModelPromptText(msg.text))
+  return (getSessionActiveRuntime(session) === 'cursor' || getSessionActiveRuntime(session) === 'doubao')
+    && !(getSessionActiveRuntime(session) === 'cursor' && isCursorControlPrompt(toModelPromptText(msg.text)))
     && msg.text.trim().toLowerCase() !== '//clear'
     && !isPendingTakeoverConfirmationReply(msg.address, msg.text);
 }
@@ -2937,10 +2937,12 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
     }
     const active = INTERACTIVE_RUNTIME.getActiveTask(sessionId);
     const ordinaryCursorInput = isOrdinaryCursorAcpInput(session, msg);
+    const steerHandler = getSessionActiveRuntime(session) === 'doubao' ? steerDoubaoAcpSession : cursorAcpSteerHandler;
     // Native steer bypasses the turn lock without cancelling its owner. Keep
     // queued control commands as barriers; an ambiguous delivery is never sent
     // again through the interrupt-and-resume path.
-    if (ordinaryCursorInput && !active?.abortController.signal.aborted && !hasUnsettledHostedAcpTurn(sessionId)) {
+    if (ordinaryCursorInput && !active?.abortController.signal.aborted
+      && !pendingAcpRecoveries.has(sessionId) && (active || !hasUnsettledHostedAcpTurn(sessionId))) {
       let drainErrored = false;
       const pending = pendingCursorAcpInputs.get(sessionId);
       const canDrainPendingOrdinary = Boolean(
@@ -2958,7 +2960,7 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
             const queued = pending.messages[0]!;
             const queuedPrompt = buildCursorAcpSteerPrompt(session, queued);
             try {
-              if (await cursorAcpSteerHandler(sessionId, queuedPrompt, queued.messageId)) {
+              if (await steerHandler(sessionId, queuedPrompt, queued.messageId)) {
                 pending.messages.shift();
                 addInboundGetReaction(adapter, queued, 'runtime_input_accepted');
                 if (queued.updateId != null) adapter.acknowledgeUpdate?.(queued.updateId);
@@ -2983,7 +2985,7 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
       if (!drainErrored && !pendingCursorAcpInputs.get(sessionId)?.messages.length) {
         try {
           const prompt = buildCursorAcpSteerPrompt(session, msg);
-          if (await cursorAcpSteerHandler(sessionId, prompt, msg.messageId)) {
+          if (await steerHandler(sessionId, prompt, msg.messageId)) {
             addInboundGetReaction(adapter, msg, 'runtime_input_accepted');
             if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
             return;
@@ -3032,15 +3034,15 @@ function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: Inbound
       await entry.steerDrain?.catch(() => {});
       if (!entry.messages.length) return;
       if (hasUnsettledHostedAcpTurn(sessionId)) {
-        if (!entry.interruptRequested) throw new Error('Cursor 原轮仍在恢复，本条追加尚未提交；未中断原轮，请恢复后重发。');
+        if (!entry.interruptRequested) throw new Error('ACP 原轮仍在恢复，本条追加尚未提交；未中断原轮，请恢复后重发。');
         const host = peekSharedAcpHostClient() || await tryConnectExistingAcpHost();
         if (!host) throw new Error('ACP 后台暂时无法连接，消息尚未提交。');
         const runtime = getSessionActiveRuntime(getBridgeContext().store.getSession(sessionId));
         await host.cancelTurn({ sessionKey: `${runtime}:${sessionId}` });
         pendingAcpRecoveries.delete(sessionId);
       }
-      // Unsupported ordinary Cursor input waits for natural completion. Only
-      // explicit controls (and the unchanged Doubao path) request cancellation.
+      // Ordinary ACP input waits for natural completion if native steer is unavailable.
+      // Never cancel and resubmit to imitate current-turn steering.
       const batch = [entry.messages.shift()!];
       if (!isCursorControlPrompt(toModelPromptText(batch[0]!.text))) {
         while (entry.messages.length && !isCursorControlPrompt(toModelPromptText(entry.messages[0]!.text))) {
@@ -5485,6 +5487,20 @@ async function handleMessage(
   const hasAttachments = msg.attachments && msg.attachments.length > 0;
   if (isBridgeCommandText(rawText)) {
     addInboundGetReaction(adapter, msg, 'command_received');
+  }
+
+  if (isHighPriorityControlCommandText(rawText)) {
+    // Stop must not depend on provider selection, questions, or long-running probes.
+    try {
+      await handleCommand(adapter, msg, rawText);
+    } catch (error) {
+      console.error('[bridge-manager] Control command failed:', error);
+      enqueueBridgeNotice(adapter, msg.address, toUserVisibleCommandError(resolveInboundCommandText(rawText), error), {
+        replyToMessageId: msg.messageId,
+      });
+    }
+    ack();
+    return;
   }
 
   if (controlAuthorized && rawText && !hasAttachments) {

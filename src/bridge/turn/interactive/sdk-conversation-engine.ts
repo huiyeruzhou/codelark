@@ -520,6 +520,7 @@ async function consumeStream(
           }
           break;
 
+        case 'tool_use_update':
         case 'tool_use': {
           if (expandToolCalls && currentText.trim()) {
             contentBlocks.push({ type: 'text', text: currentText });
@@ -527,7 +528,7 @@ async function consumeStream(
           }
           try {
             const toolData = JSON.parse(event.data);
-            if (expandToolCalls) {
+            if (expandToolCalls && event.type !== 'tool_use_update') {
               contentBlocks.push({
                 type: 'tool_use',
                 id: toolData.id,
@@ -535,13 +536,17 @@ async function consumeStream(
                 input: toolData.input,
               });
             }
+            if (event.type === 'tool_use_update') {
+              const block = contentBlocks.find(block => block.type === 'tool_use' && block.id === toolData.id);
+              if (block?.type === 'tool_use') block.input = toolData.input;
+            }
             toolPreview.set(toolData.id, { name: toolData.name, input: toolData.input });
             if (onToolEvent) {
               try {
                 onToolEvent(toolData.id, toolData.name, 'running', { input: toolData.input });
               } catch { /* non-critical */ }
             }
-            if (onPartialText && includeToolSnippets) {
+            if (onPartialText && includeToolSnippets && event.type !== 'tool_use_update') {
               const snippet = buildInlineToolBlock({ name: toolData.name, status: 'running', input: toolData.input });
               previewText = appendStreamPreviewChunk(previewText, snippet, true);
               separateNextPreviewText = false;

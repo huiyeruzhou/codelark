@@ -123,6 +123,8 @@ export type ToolCallDetail =
     };
 
 export interface ToolCallInfo {
+  /** User-facing purpose from tool input, independent of its technical kind/name. */
+  description?: string;
   /** Show a bounded output preview in the expanded panel; retain the original output separately. */
   showOutput?: boolean;
   id: string;

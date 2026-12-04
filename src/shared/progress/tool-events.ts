@@ -5,6 +5,7 @@ import {
   buildToolCallDetailFromOutput,
   mergeToolCallDetail,
   summarizeToolDetailValue,
+  toolInputDescription,
 } from './tool-call-details.js';
 
 export type ToolCallEvent = {
@@ -48,12 +49,14 @@ export function applyToolCallEventToTools(
     input: existing?.input ?? null,
     output: existing?.output ?? null,
     detail: existing?.detail ?? null,
+    ...(existing?.description ? { description: existing.description } : {}),
     ...(event.showOutput !== undefined || existing?.showOutput !== undefined
       ? { showOutput: event.showOutput ?? existing?.showOutput } : {}),
   };
 
   if (event.detail) next.detail = mergeToolCallDetail(next.detail, event.detail);
   if (typeof event.input !== 'undefined') {
+    next.description = toolInputDescription(event.input) || existing?.description;
     next.detail = mergeToolCallDetail(next.detail, buildToolCallDetailFromInput(toolName, event.input));
     next.input = summarizeToolDetailValue(event.input, 32_000);
   }

@@ -3,8 +3,37 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { getToolPresentation } from '../../../shared/progress/tool-presentation.js';
+import { applyToolCallEventToTools } from '../../../shared/progress/tool-events.js';
+import type { ToolCallInfo } from '../../../domain/progress.js';
 
 describe('getToolPresentation', () => {
+  it('prefers explicit description and preserves it across output and patch enrichment', () => {
+    const tools = new Map<string, ToolCallInfo>();
+    const description = '核对配置文件，验证停止链路';
+    applyToolCallEventToTools(tools, { type: 'tool', toolId: 'description', toolName: 'Read', status: 'running',
+      input: { description, path: 'config.ts' } });
+    assert.equal(getToolPresentation(tools.get('description')!).primary, `🔄 ${description}`);
+    applyToolCallEventToTools(tools, { type: 'tool', toolId: 'description', status: 'complete', output: 'one\ntwo' });
+    const complete = tools.get('description')!;
+    assert.equal(complete.description, description);
+    assert.equal(complete.detail?.kind, 'file_read');
+    assert.equal(getToolPresentation(complete).primary, `📖 ${description}`);
+    assert.equal(getToolPresentation(complete).secondary, '输出 2 行');
+    applyToolCallEventToTools(tools, { type: 'tool', toolId: 'description', toolName: 'apply_patch', status: 'complete',
+      input: { patch: '*** Begin Patch\n*** Update File: config.ts\n*** End Patch' } });
+    assert.equal(tools.get('description')!.description, description);
+  });
+
+  it('handles JSON input, long/multiline description, and invalid description fallback', () => {
+    const primary = getToolPresentation({ id: 'json', name: 'Read', status: 'running',
+      input: JSON.stringify({ description: '读取\n配置 ' + '内容'.repeat(90) }), detail: { kind: 'file_read' } }).primary;
+    assert.match(primary, /^🔄 读取 配置 /);
+    assert.ok(Array.from(primary).length <= 110);
+    assert.doesNotMatch(primary, /\n/);
+    assert.equal(getToolPresentation({ id: 'empty', name: 'Read', status: 'complete',
+      input: JSON.stringify({ description: '  ' }), detail: { kind: 'file_read', path: 'config.ts' } }).primary, '📖 读取 `config.ts`');
+  });
+
   it('uses a single-line action summary for read-like shell commands without repeating success', () => {
     const presentation = getToolPresentation({
       id: 'read-shell',

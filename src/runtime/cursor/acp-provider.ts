@@ -190,7 +190,7 @@ export async function interruptCursorAcpSession(sessionId: string): Promise<bool
   }
   const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (!host) return false;
-  const res = await host.cancelTurn({ sessionKey: makeAcpSessionKey('cursor', sessionId) }).catch(() => ({ cancelled: false }));
+  const res = await host.cancelTurn({ sessionKey: makeAcpSessionKey('cursor', sessionId) });
   return res.cancelled;
 }
 

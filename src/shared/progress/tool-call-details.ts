@@ -40,6 +40,15 @@ function parseJsonMaybe(value: unknown): unknown {
   }
 }
 
+export function toolInputDescription(input: unknown): string | undefined {
+  const parsed = parseJsonMaybe(input);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const description = (parsed as Record<string, unknown>).description;
+  return typeof description === 'string' && description.trim()
+    ? sanitizeToolText(description).replace(/\s+/g, ' ').trim() || undefined
+    : undefined;
+}
+
 function normalizeToolName(name: string | undefined): string {
   return (name || '').trim().toLowerCase();
 }

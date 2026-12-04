@@ -1,4 +1,5 @@
 import type { ToolCallDetail, ToolCallInfo } from '../../domain/progress.js';
+import { toolInputDescription } from './tool-call-details.js';
 
 const TITLE_PRIMARY_CHAR_LIMIT = 110;
 const TITLE_SECONDARY_CHAR_LIMIT = 120;
@@ -240,7 +241,10 @@ export function getToolPresentation(tool: ToolCallInfo): ToolPresentation {
       : tool.status === 'error'
         ? '❌'
         : COMPLETED_ACTION_ICONS[action] || '🔧';
-  const primary = truncateInline([icon, action, target].filter(Boolean).join(' '), TITLE_PRIMARY_CHAR_LIMIT);
+  const description = tool.description || toolInputDescription(tool.input)
+    || (tool.detail && 'input' in tool.detail ? toolInputDescription(tool.detail.input) : undefined);
+  const primary = truncateInline(description ? `${icon} ${description}`
+    : [icon, action, target].filter(Boolean).join(' '), TITLE_PRIMARY_CHAR_LIMIT);
   const secondary = truncateInline(meta.filter(Boolean).join(' · '), TITLE_SECONDARY_CHAR_LIMIT);
   return {
     icon,

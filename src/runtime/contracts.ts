@@ -33,6 +33,7 @@ export type SSEEventType =
   | 'history_replay_complete'
   | 'native_turn'
   | 'tool_use'
+  | 'tool_use_update'
   | 'tool_result'
   | 'tool_output'
   | 'tool_timeout'

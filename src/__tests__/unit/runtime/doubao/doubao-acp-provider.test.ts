@@ -212,6 +212,22 @@ afterEach(async () => {
 });
 
 describe('Doubao ACP provider', () => {
+  it('enriches late tool title and description without adding another tool or losing original input', async () => {
+    const { client, provider, sessionId } = setup();
+    client.onPrompt = () => {
+      client.update({ sessionUpdate: 'tool_call', toolCallId: 'late', kind: 'read', rawInput: { path: 'config.ts' } });
+      client.update({ sessionUpdate: 'tool_call_update', toolCallId: 'late', title: '检查停止链路', rawInput: { description: '核对停止逻辑' } });
+      client.update({ sessionUpdate: 'tool_call_update', toolCallId: 'late', status: 'completed', rawOutput: 'ok' });
+      client.end();
+    };
+    const events = await collect(provider.streamChat({ sessionId, prompt: 'test', workingDirectory: '/tmp/late-title' }));
+    assert.equal(events.filter(event => event.type === 'tool_use').length, 1);
+    const update = events.find(event => event.type === 'tool_use_update');
+    assert.equal(update?.data.input.path, 'config.ts');
+    assert.equal(update?.data.input.description, '核对停止逻辑');
+    assert.equal(events.filter(event => event.type === 'tool_result').length, 1);
+  });
+
   it('maps doubao modes to ACP mode ids', () => {
     assert.equal(doubaoModeToAcpModeId('normal'), 'default');
     assert.equal(doubaoModeToAcpModeId('plan'), 'plan');
