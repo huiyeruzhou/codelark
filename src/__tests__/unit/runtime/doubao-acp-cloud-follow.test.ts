@@ -204,7 +204,8 @@ it('checks cloud idleness and clears stop_unconfirmed failure records only when 
     D: { CF: (message: any) => ({ index: message.index }) },
   });
   vm.runInContext(patch(source.slice(eQStart, eQEnd)) + '\nglobalThis.CloudSync=eQ;', eQCtx);
-  const deps = { im: { async getMessageService() { return { async fetchAndUpdateMessageList() { return { messages: [], has_more: false }; } }; } } };
+  let pageMessages: any[] = [];
+  const deps = { im: { async getMessageService() { return { async fetchAndUpdateMessageList() { return { messages: pageMessages, has_more: false }; } }; } } };
   const session: any = { conversationId: 'conv-1', lastIndex: 0, turn: undefined, unfinished: new Map(), agents: new Map() };
   const sync = new (eQCtx as any).CloudSync(deps, session);
   sync.refresh = async () => {};
@@ -217,4 +218,67 @@ it('checks cloud idleness and clears stop_unconfirmed failure records only when 
   session.agents.clear();
   session.unfinished.set('turn-1', {});
   assert.equal(await sync.isCloudIdle(), false, 'unfinished local turn -> must stay locked');
+
+  // 3. Verify receivingLocally unblocks clCloudWaiting turns so 2s sync polls still forward updates,
+  // and resolveResume upgrades sync fallback to async when fetchChanges reports an active async job.
+  const normalTurn = { isReceiving: () => true };
+  session.unfinished.set('turn-1', normalTurn);
+  assert.equal(sync.receivingLocally({ messageId: 'm1' }), true);
+  session.unfinished.set('turn-1', { clCloudWaiting: true, isReceiving: () => true });
+  assert.equal(sync.receivingLocally({ messageId: 'm1' }), false);
+
+  pageMessages = [{ message_id: 'm1', index: 1 }];
+  assert.equal((await sync.resolveResume(undefined)).stage, 'sync');
+  cloudActive = { stage: 'async', job: { job_id: 'job-42', append_scene: 'agent_main' }, question: { message_id: 'm1' } };
+  assert.deepEqual(JSON.parse(JSON.stringify(await sync.resolveResume(undefined))), {
+    stage: 'async',
+    asyncTask: { task_id: 'job-42', append_scene: 'agent_main', seq_start: 0, ext: {} },
+  });
+});
+
+it('resets cloud recovery attempt budget when real cloud progress arrives between timeouts', { skip: !fs.existsSync(nativeRouter) }, async () => {
+  const router = fs.readFileSync(nativeRouter, 'utf8');
+  const start = router.indexOf('class Q{notify(e)');
+  const end = router.indexOf('let D={default:', start);
+  const patched = patch(router.slice(start, end));
+  const listeners = new Set<(e: any) => void>();
+  const output: any[] = [];
+  const local: any = { unfinished: new Map(), clAcpSeen: new Map(), sync: { refresh: async () => {} } };
+  const api = { subscribe(fn: (e: any) => void) { listeners.add(fn); return () => listeners.delete(fn); }, requireSession() { return local; }, async interrupt() {} };
+  const context = vm.createContext({
+    Map, Set, AbortController, Promise, Error,
+    b: (obj: any, key: string, value: any) => { obj[key] = value; },
+    B: (error: any) => error,
+    h: { nl: (p: Promise<any>) => p, e3: 1, V3: (phase: string) => Error(phase) },
+    _: class { snapshot(msg: any) { return { sessionUpdate: 'tool_call', toolCallId: msg.id }; } delta() { return undefined; } finish() { return []; } },
+    E: () => {}, w: async () => {},
+  });
+  vm.runInContext(patched + '\nglobalThis.NativeTurn=Q;', context);
+  const client = { async notify(_method: string, params: any) { output.push(params.update); } };
+  const turn = new (context as any).NativeTurn(api, 'local', 'public', client, {}, undefined, undefined, undefined);
+  const recoveryParams = { sessionId: 'original-turn', messages: [{ local_message_id: 'original-question', create_time: 1000 }], resume: undefined as any };
+  const recoveries: any[] = [];
+  local.unfinished.set('original-turn', {
+    turnId: 'original-turn',
+    task: { params: recoveryParams, abortLocally: () => {} },
+    deps: { im: { async getMessageService() { return { followMain(params: any) { recoveries.push(params); return {}; } }; } } },
+    async run(work: () => Promise<any>) { await work(); },
+    isReceiving: (reply: any) => reply?.replyTo === 'original-question',
+    organizers: new Set(),
+    stopCloud: async () => {},
+    releaseLocalTools: async () => {},
+  });
+  const done = turn.run(new AbortController().signal, async () => ({ turnId: 'original-turn' }));
+  await new Promise(resolve => setImmediate(resolve));
+  const emit = (event: any) => { for (const fn of listeners) fn({ sessionId: 'local', ...event }); };
+  for (let i = 0; i < 3; i++) {
+    emit({ type: 'turn.completed', turnId: 'original-turn', outcome: 'failed', error: Error('Local wait timed out (opened).') });
+    await new Promise(resolve => setImmediate(resolve));
+    emit({ type: 'message.upsert', message: { id: `cloud-tool-${i}`, type: 'tool', title: `step-${i}`, turnId: 'remote-turn' } });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(recoveries.length, 3, 'real cloud progress between timeouts must allow continued recovery');
+  emit({ type: 'codelark.cloud_reply', finished: true, status: 'completed', reply: { replyTo: 'original-question' } });
+  assert.equal((await done).stopReason, 'end_turn');
+  assert.equal(local.unfinished.has('original-turn'), false, 'cloud_reply completion must release unfinished turn');
 });

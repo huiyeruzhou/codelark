@@ -4,7 +4,9 @@ import { afterEach, describe, it } from 'node:test';
 import { randomUUID } from 'node:crypto';
 
 import {
+  DOUBAO_ACP_REQUEST_TIMEOUT_MS,
   DoubaoAcpProvider,
+  buildDoubaoHostSessionEnsureParams,
   closeAllDoubaoAcpSessions,
   closeDoubaoAcpSession,
   doubaoModeToAcpModeId,
@@ -594,6 +596,41 @@ describe('Doubao ACP provider', () => {
     assert.equal(busy.clearedFailure, null);
     assert.equal(busy.failure, 'chat_stop');
     assert.equal(rpcs.length, 1, 'must not call session/set_mode while cloud is busy');
+  });
+
+  it('builds consistent Doubao host ensure params with cold-start 60s timeout and executable fingerprint', async () => {
+    const params = buildDoubaoHostSessionEnsureParams({
+      sessionId: 'bridge-ensure-1',
+      nativeSessionId: 'native-ensure-1',
+      cwd: '/tmp/doubao-ensure',
+      model: 'doubao-seed-2.0-pro',
+      reasoningEffort: 'high',
+      executable: '/nonexistent/doubao-custom',
+    });
+    assert.equal(params.sessionKey, 'doubao:bridge-ensure-1');
+    assert.equal(params.executable, '/nonexistent/doubao-custom');
+    assert.equal(params.requestTimeoutMs, DOUBAO_ACP_REQUEST_TIMEOUT_MS);
+    assert.equal(DOUBAO_ACP_REQUEST_TIMEOUT_MS >= 60_000, true);
+    assert.deepEqual(JSON.parse(params.fingerprint), {
+      cwd: '/tmp/doubao-ensure',
+      nativeId: 'native-ensure-1',
+      executable: '/nonexistent/doubao-custom',
+    });
+
+    await assert.rejects(
+      () => restartDoubaoAcpSession({
+        sessionId: 'bridge-timeout-1',
+        nativeSessionId: 'native-timeout-1',
+        cwd: '/tmp/doubao-timeout',
+        hostClient: {
+          async closeSession() {},
+          async ensureSession() {
+            throw new Error('ACP Host (-32000): Doubao ACP 请求超时：initialize');
+          },
+        } as any,
+      }),
+      (err: unknown) => err instanceof Error && err.message.includes('请求超时：initialize'),
+    );
   });
 });
 

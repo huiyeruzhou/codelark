@@ -64,7 +64,7 @@ import {
 import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
 import { detachCursorAcpHostSessions, steerCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import { cursorAcpCommandNotice, isCursorCompactPrompt, isCursorControlPrompt } from '../../runtime/cursor/acp-commands.js';
-import { closeDoubaoAcpSession, detachDoubaoAcpHostSessions, steerDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
+import { buildDoubaoHostSessionEnsureParams, closeDoubaoAcpSession, detachDoubaoAcpHostSessions, steerDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
 import {
   detachSharedAcpHostClient,
   peekSharedAcpHostClient,
@@ -73,7 +73,6 @@ import {
 } from '../../runtime/acp/host-client.js';
 import { isAcpTurnActiveStatus, type AcpCardCheckpoint } from '../../runtime/acp/host-protocol.js';
 import { archiveDoubaoSession } from '../../runtime/doubao/session-index.js';
-import { resolveDoubaoExecutable } from '../../runtime/doubao/models.js';
 import { zcodeTmuxSessionName } from '../../runtime/zcode/tmux-provider.js';
 import {
   sanitizeInput,
@@ -6239,12 +6238,13 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
     const cwd = getSessionWorkingDirectory(session) || getSessionDoubaoCwd(session) || process.cwd();
     const config = resolveDoubaoRuntimeConfig(session, binding);
     try {
-      await host.ensureSession({ sessionKey, runtime: 'doubao', bridgeSessionId: session.id,
-        executable: resolveDoubaoExecutable(), args: ['acp', 'serve', '-C', cwd,
-          ...(config.model ? ['--model', config.model] : []), ...(config.reasoningEffort ? ['--effort', config.reasoningEffort] : [])],
-        cwd, stdinPipe: true, label: 'Doubao ACP', fingerprint: JSON.stringify({ cwd, nativeId }),
-        initializeParams: { protocolVersion: 1, clientInfo: { name: 'codelark', version: '0.6.0' }, clientCapabilities: {} },
-        nativeSessionId: nativeId, requireLoadCapability: true });
+      await host.ensureSession(buildDoubaoHostSessionEnsureParams({
+        sessionId: session.id,
+        nativeSessionId: nativeId,
+        cwd,
+        model: config.model,
+        reasoningEffort: config.reasoningEffort,
+      }));
     } catch (error) {
       console.warn('[bridge-manager] Doubao cloud observer restore failed:', { sessionId: session.id, error: describeUnknownError(error) });
     }

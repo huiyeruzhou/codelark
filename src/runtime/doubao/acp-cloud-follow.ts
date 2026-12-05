@@ -31,10 +31,11 @@ export const doubaoCloudFollowReplacements: ReadonlyArray<readonly [string, stri
   // Q belongs to a separate bundle module from the router closure. Never reference
   // the router's lexical helpers here: the chat bus swallows that ReferenceError,
   // silently dropping every live message while idle replay continues to work.
-  ['if("sessionId"in e&&e.sessionId===this.localId){', `if("sessionId"in e&&e.sessionId===this.localId){if(e.type==="message.upsert"){let clSignature,clUnchanged,clTerminalReplay;${doubaoCloudMessageIdentity.slice(0, -1)};const local=this.api.requireSession(this.localId),seen=local.clAcpSeen;if(seen&&(clUnchanged(seen,e.message)||e.message.turnId!==this.turnId&&clTerminalReplay(seen,e.message)))return;seen?.set(e.message.id,clSignature(e.message));local.clAcpTranscript?.snapshot(e.message,true,false)}`],
+  ['if("sessionId"in e&&e.sessionId===this.localId){', `if("sessionId"in e&&e.sessionId===this.localId){if(e.type==="message.upsert"){let clSignature,clUnchanged,clTerminalReplay;${doubaoCloudMessageIdentity.slice(0, -1)};const local=this.api.requireSession(this.localId),seen=local.clAcpSeen;if(seen&&(clUnchanged(seen,e.message)||e.message.turnId!==this.turnId&&clTerminalReplay(seen,e.message)))return;seen?.set(e.message.id,clSignature(e.message));local.clAcpTranscript?.snapshot(e.message,true,false);if(this.clCloudWaiting)this.clRecoveryAttempts=0}else if(e.type==="message.delta"&&this.clCloudWaiting){this.clRecoveryAttempts=0}`],
   ['return await S(n,m,{sessionUpdate:"available_commands_update",availableCommands:L})', 'U.chat.requireSession(U.info.sessionId).clAcpSeen=U.clCloudSeen;U.chat.requireSession(U.info.sessionId).clAcpTranscript=U.clCloudTranscript;for(const msg of U.chat.requireSession(U.info.sessionId).tracker.all()){if(!C.clCloudCheckpoint||Math.floor(msg.order/1000)<Math.floor(C.clCloudCheckpoint.order/1000)){U.clCloudSeen.set(msg.id,clSignature(msg));U.clCloudTranscript.snapshot(msg,true,false)}else if(clUnchanged(U.clCloudSeen,msg)||clTerminalReplay(U.clCloudSeen,msg)){U.clCloudTranscript.snapshot(msg,true,false)}else{U.clCloudReplay??=[];U.clCloudReplay.push(msg)}}U.clCloudReady=true;U.clCloudReplayTimer=setTimeout(async()=>{try{for(const msg of U.clCloudReplay||[]){const signature=clSignature(msg);if(clUnchanged(U.clCloudSeen,msg)||clTerminalReplay(U.clCloudSeen,msg))continue;U.clCloudSeen.set(msg.id,signature);const update=U.clCloudTranscript.snapshot(msg,true,false);if(update){if(!U.clCloudActive){U.clCloudActive=true;U.clCloudReplyKeys=new Set;await S(n,m,{sessionUpdate:"codelark_remote_start"})}if(msg.imMessageId)U.clCloudReplyKeys.add(msg.imMessageId);await S(n,m,update)}}U.clCloudReplay=[];await U.chat.requireSession(U.info.sessionId).sync.refresh();}catch{U.chat.requireSession(U.info.sessionId).sync.scheduleRetry()}},100);U.clCloudPoll=setInterval(()=>{U.chat.requireSession(U.info.sessionId).sync.refresh().catch(()=>{})},2000);return await S(n,m,{sessionUpdate:"available_commands_update",availableCommands:L})'],
   ['let a=await i.im.getMessageService().fetchAndUpdateMessageList({', 'let a=await (await i.im.getMessageService()).fetchAndUpdateMessageList({'],
   ['for(let e of(s&&this.follow(s),n))', 'for(let e of(s&&await this.follow(s),n))'],
+  ['receivingLocally(e){return[...this.session.unfinished.values()].some(t=>t.isReceiving(e))}', 'receivingLocally(e){return[...this.session.unfinished.values()].some(t=>!t.clCloudWaiting&&t.isReceiving(e))}'],
   ['follow(e){if(this.follows.has(e.uniqueKey)', String.raw`async isCloudIdle(){
    const {session:s}=this;
    if(s.turn||s.unfinished?.size)return false;
@@ -43,6 +44,15 @@ export const doubaoCloudFollowReplacements: ReadonlyArray<readonly [string, stri
    const recent=await this.fetchChanges(),active=await (0,ed.xs)(this.deps,s.conversationId,recent);
    if(active)return false;
    return ![...(s.agents?.values()||[])].some(a=>a.displayType==="organizer"&&a.status==="processing");
+  }async resolveResume(fallback){
+   if(fallback?.stage==="async")return fallback;
+   const {session:s}=this;
+   if(!s.conversationId)return{stage:"sync"};
+   const recent=await this.fetchChanges().catch(()=>[]),active=recent.length?await (0,ed.xs)(this.deps,s.conversationId,recent).catch(()=>undefined):undefined;
+   if(active&&active.stage!=="sync"&&active.job?.job_id){
+    return{stage:"async",asyncTask:{task_id:active.job.job_id,append_scene:active.job.append_scene,seq_start:0,ext:{}}};
+   }
+   return{stage:"sync"};
   }async stopRemote(){
    const {session:s}=this;
    await this.refresh();
@@ -70,21 +80,26 @@ export const doubaoCloudFollowReplacements: ReadonlyArray<readonly [string, stri
     if(source?.task?.params&&this.clRecoveryAttempts!==2){
      this.clRecoveryAttempts=(this.clRecoveryAttempts||0)+1;
      this.clCloudWaiting=true;
+     source.clCloudWaiting=true;
      this.notify({sessionUpdate:"codelark_cloud_wait",reason:"连接超时，正在按原消息标识重新连接，未重发业务任务。"});
      source.task.abortLocally?.("local transport recovery");
      source.done=false;source.detached=false;
      local.turn=source;local.unfinished.set(source.turnId,source);
-     source.run(async()=>{const service=await source.deps.im.getMessageService();return service.followMain({...source.task.params,resume:source.task.params.resume?.stage==="async"?source.task.params.resume:{stage:"sync"}})});
+     source.run(async()=>{const service=await source.deps.im.getMessageService();const resume=await (local.sync?.resolveResume?.(source.task.params.resume)??Promise.resolve(source.task.params.resume?.stage==="async"?source.task.params.resume:{stage:"sync"}));return service.followMain({...source.task.params,resume})});
      local.sync.refresh().catch(()=>{});return;
     }
+    if(source)source.clCloudWaiting=false;
     this.clCloudWaiting=false;
    }
+   if(this.clCloudWaiting){const source=this.clSourceTurn;if(source)source.clCloudWaiting=false;this.clCloudWaiting=false;}
    return void(this.turnId?this.resolve(e):this.earlyCompletions.push(e));
   }
   if(e.type==="codelark.cloud_reply"&&e.finished&&this.clCloudWaiting&&this.clSourceTurn?.isReceiving(e.reply)){
+   const source=this.clSourceTurn,local=this.api.requireSession(this.localId);
+   if(source){source.clCloudWaiting=false;source.task?.abortLocally?.("cloud_follow");source.done=true;if(local.turn===source)local.turn=void 0;local.unfinished.delete(source.turnId);}
    this.clCloudWaiting=false;this.resolve({outcome:e.status==="failed"?"failed":e.status==="interrupted"?"stopped":"completed",reason:"cloud_follow",error:e.status==="failed"?{message:"Cloud response failed"}:undefined});return;
   }`],
-  ['async interrupt(){this.turnId&&await (this.stopping??', 'async interrupt(){if(this.clCloudWaiting){const source=this.clSourceTurn;await source?.stopCloud([...source.organizers]);await source?.releaseLocalTools("user");this.clCloudWaiting=false;this.resolve({outcome:"stopped",reason:"user_stop"});return;}this.turnId&&await (this.stopping??'],
+  ['async interrupt(){this.turnId&&await (this.stopping??', 'async interrupt(){if(this.clCloudWaiting){const source=this.clSourceTurn,local=this.api.requireSession(this.localId);if(source)source.clCloudWaiting=false;await source?.stopCloud([...source.organizers]);await source?.releaseLocalTools("user");if(source){source.done=true;if(local.turn===source)local.turn=void 0;local.unfinished.delete(source.turnId);}this.clCloudWaiting=false;this.resolve({outcome:"stopped",reason:"user_stop"});return;}this.turnId&&await (this.stopping??'],
   // Emit raw reply completion after the message/tool snapshots, not the local
   // SSE wait timer. Reuses both push-triggered refresh and followMain updates.
   ['s.length&&this.updateUsage(e)}let s=e.at(-1)', 's.length&&this.updateUsage(e);e.isReply&&!e.threadId&&this.deps.emit({type:"codelark.cloud_reply",sessionId:i.sessionId,reply:e,finished:e.finished,status:e.status})}let s=e.at(-1)'],

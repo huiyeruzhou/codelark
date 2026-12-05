@@ -18,6 +18,7 @@ import {
 import {
   makeAcpSessionKey,
   type AcpPendingServerRequest,
+  type AcpSessionEnsureParams,
   type AcpTurnSnapshot,
 } from '../acp/host-protocol.js';
 import { consumeHostedAcpTurn } from '../acp/hosted-session.js';
@@ -92,7 +93,69 @@ function errorMessage(error: unknown): string {
   if (/getDeviceInfo did not respond within/iu.test(raw)) {
     return `${raw}（豆包本地共享服务响应超时，可重试或发送 \`/p acp\` 重启拉起）`;
   }
+  if (/请求超时：initialize/u.test(raw)) {
+    return `${raw}（豆包冷启动或旧版共享服务 \`doubao --type=service\` 仍占用控制锁时可能超时；请在空闲后清理旧私有 service 再重试或发送 \`/p acp\`）`;
+  }
   return raw;
+}
+
+export const DOUBAO_ACP_REQUEST_TIMEOUT_MS = 60_000;
+
+export function buildDoubaoHostSessionEnsureParams(params: {
+  sessionId: string;
+  nativeSessionId?: string;
+  cwd: string;
+  model?: string;
+  reasoningEffort?: string;
+  executable?: string;
+  extraArgs?: string[];
+  env?: NodeJS.ProcessEnv;
+  requestTimeoutMs?: number;
+  resetFingerprint?: boolean;
+}): AcpSessionEnsureParams {
+  const cwd = path.resolve(params.cwd);
+  const requestedModel = params.model?.trim() || '';
+  const requestedEffort = params.reasoningEffort?.trim() || '';
+  const patchedExecutable = doubaoAcpSteeringOptions({
+    executable: params.executable || resolveDoubaoExecutable(params.env),
+    args: [],
+    cwd,
+    env: params.env,
+  }).executable;
+  return {
+    sessionKey: makeAcpSessionKey('doubao', params.sessionId),
+    runtime: 'doubao',
+    bridgeSessionId: params.sessionId,
+    executable: patchedExecutable,
+    args: [
+      'acp', 'serve',
+      '-C', cwd,
+      ...(requestedModel ? ['--model', requestedModel] : []),
+      ...(requestedEffort ? ['--effort', requestedEffort] : []),
+      ...(params.extraArgs || []),
+    ],
+    cwd,
+    ...(params.env ? { env: params.env as Record<string, string | undefined> } : {}),
+    stdinPipe: true,
+    requestTimeoutMs: params.requestTimeoutMs ?? DOUBAO_ACP_REQUEST_TIMEOUT_MS,
+    label: 'Doubao ACP',
+    fingerprint: JSON.stringify({
+      cwd,
+      nativeId: params.nativeSessionId || '',
+      executable: patchedExecutable,
+      ...(params.resetFingerprint ? { resetAt: Date.now() } : {}),
+    }),
+    initializeParams: {
+      protocolVersion: 1,
+      clientInfo: { name: 'codelark', version: '0.6.0' },
+      clientCapabilities: {},
+    },
+    ...(params.nativeSessionId ? { nativeSessionId: params.nativeSessionId } : {}),
+    requireLoadCapability: true,
+    loadUnsupportedMessage: '当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。',
+    duplicateNativeMessage: '这个豆包 ACP 会话已有执行者，未启动第二个进程。',
+    missingNativeIdMessage: '豆包 ACP 未返回原生会话 ID。',
+  };
 }
 
 function retryableEnsureSessionError(error: unknown): boolean {
@@ -272,48 +335,17 @@ export async function restartDoubaoAcpSession(params: {
   }
   const host = params.hostClient || await getSharedAcpHostClient();
   const cwd = path.resolve(params.cwd || process.cwd());
-  const requestedModel = params.model?.trim() || '';
-  const requestedEffort = params.reasoningEffort?.trim() || '';
   const sessionKey = makeAcpSessionKey('doubao', params.sessionId);
-  const fingerprint = JSON.stringify({
-    cwd,
-    nativeId: params.nativeSessionId,
-    executable: doubaoAcpSteeringOptions({
-      executable: params.executable || resolveDoubaoExecutable(params.env),
-      args: [],
-      cwd,
-      env: params.env,
-    }).executable,
-  });
-  const launchArgs = [
-    'acp', 'serve',
-    '-C', cwd,
-    ...(requestedModel ? ['--model', requestedModel] : []),
-    ...(requestedEffort ? ['--effort', requestedEffort] : []),
-  ];
-  const ensured = await ensureDoubaoHostSessionWithRetry(host, {
-    sessionKey,
-    runtime: 'doubao',
-    bridgeSessionId: params.sessionId,
-    executable: params.executable || resolveDoubaoExecutable(params.env),
-    args: launchArgs,
-    cwd,
-    env: params.env as Record<string, string | undefined> | undefined,
-    stdinPipe: true,
-    requestTimeoutMs: params.requestTimeoutMs ?? 30_000,
-    label: 'Doubao ACP',
-    fingerprint,
-    initializeParams: {
-      protocolVersion: 1,
-      clientInfo: { name: 'codelark', version: '0.6.0' },
-      clientCapabilities: {},
-    },
+  const ensured = await ensureDoubaoHostSessionWithRetry(host, buildDoubaoHostSessionEnsureParams({
+    sessionId: params.sessionId,
     nativeSessionId: params.nativeSessionId,
-    requireLoadCapability: true,
-    loadUnsupportedMessage: '当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。',
-    duplicateNativeMessage: '这个豆包 ACP 会话已有执行者，未启动第二个进程。',
-    missingNativeIdMessage: '豆包 ACP 未返回原生会话 ID。',
-  }, params.retryDelayMs ?? 600);
+    cwd,
+    model: params.model,
+    reasoningEffort: params.reasoningEffort,
+    executable: params.executable,
+    env: params.env,
+    requestTimeoutMs: params.requestTimeoutMs,
+  }), params.retryDelayMs ?? 600);
   const nativeSessionId = ensured.session.nativeSessionId || params.nativeSessionId;
   let clearedFailure: string | null = null;
   let cloudBusy = false;
@@ -472,7 +504,7 @@ async function prepareSession(params: StreamChatParams, options: DoubaoAcpProvid
       args: launchArgs,
       cwd,
       env: options.env,
-      requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
+      requestTimeoutMs: options.requestTimeoutMs ?? DOUBAO_ACP_REQUEST_TIMEOUT_MS,
       label: 'Doubao ACP',
       stdinPipe: true,
     }));
@@ -1070,41 +1102,18 @@ export class DoubaoAcpProvider implements LLMProvider {
           } else {
             const clearedModelOverride = Boolean(hostedDoubaoAppliedModel.get(params.sessionId) && !requestedModel);
             const clearedEffortOverride = Boolean(hostedDoubaoAppliedEffort.get(params.sessionId) && !requestedEffort);
-            const fingerprint = JSON.stringify({
-              cwd,
-              nativeId: params.doubaoSessionId || '',
-              ...(clearedModelOverride || clearedEffortOverride ? { resetAt: Date.now() } : {}),
-            });
-            const launchArgs = [
-              'acp', 'serve',
-              '-C', cwd,
-              ...(requestedModel ? ['--model', requestedModel] : []),
-              ...(requestedEffort ? ['--effort', requestedEffort] : []),
-              ...(options.args || []),
-            ];
-            const ensured = await ensureDoubaoHostSessionWithRetry(host, {
-              sessionKey,
-              runtime: 'doubao',
-              bridgeSessionId: params.sessionId,
-              executable: options.executable || resolveDoubaoExecutable(options.env),
-              args: launchArgs,
-              cwd,
-              env: options.env as Record<string, string | undefined> | undefined,
-              stdinPipe: true,
-              requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
-              label: 'Doubao ACP',
-              fingerprint,
-              initializeParams: {
-                protocolVersion: 1,
-                clientInfo: { name: 'codelark', version: '0.6.0' },
-                clientCapabilities: {},
-              },
+            const ensured = await ensureDoubaoHostSessionWithRetry(host, buildDoubaoHostSessionEnsureParams({
+              sessionId: params.sessionId,
               nativeSessionId: params.doubaoSessionId,
-              requireLoadCapability: true,
-              loadUnsupportedMessage: '当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。',
-              duplicateNativeMessage: '这个豆包 ACP 会话已有执行者，未启动第二个进程。',
-              missingNativeIdMessage: '豆包 ACP 未返回原生会话 ID。',
-            }, options.retryDelayMs ?? 600);
+              cwd,
+              model: requestedModel,
+              reasoningEffort: requestedEffort,
+              executable: options.executable,
+              extraArgs: options.args,
+              env: options.env,
+              requestTimeoutMs: options.requestTimeoutMs,
+              resetFingerprint: clearedModelOverride || clearedEffortOverride,
+            }), options.retryDelayMs ?? 600);
             if (clearedModelOverride) hostedDoubaoAppliedModel.delete(params.sessionId);
             if (clearedEffortOverride) hostedDoubaoAppliedEffort.delete(params.sessionId);
 
