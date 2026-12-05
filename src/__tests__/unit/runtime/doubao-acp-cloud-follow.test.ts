@@ -38,11 +38,17 @@ it('uses the installed Native code to reproduce opened timeout, late cloud tools
     vm.runInContext(source + '\nglobalThis.NativeTurn=Q;', context);
     const client = { async notify(_method: string, params: any) { output.push(params.update); } };
     const turn = new (context as any).NativeTurn(api, 'local', 'public', client, {}, undefined, undefined, undefined);
-    local.unfinished.set('original-turn', { isReceiving: (reply: any) => reply?.replyTo === 'original-question', organizers: new Set(), stopCloud: async () => {}, releaseLocalTools: async () => {} });
+    const recoveryParams = { sessionId: 'original-turn', messages: [{ local_message_id: 'original-question', create_time: 1000 }], resume: undefined as any };
+    const recoveries: any[] = [];
+    local.unfinished.set('original-turn', { turnId: 'original-turn', task: { params: recoveryParams },
+      deps: { im: { async getMessageService() { return { followMain(params: any) { recoveries.push(params); return {}; } }; } } },
+      async run(work: () => Promise<any>) { await work(); },
+      isReceiving: (reply: any) => reply?.replyTo === 'original-question', organizers: new Set(), stopCloud: async () => {}, releaseLocalTools: async () => {} });
     let settled = false;
     const done = turn.run(new AbortController().signal, async () => ({ turnId: 'original-turn' })).then((result: any) => { settled = true; return result; });
+    void done.catch(() => {});
     const emit = (event: any) => { for (const fn of listeners) fn({ sessionId: 'local', ...event }); };
-    return { output, emit, done, turn, settled: () => settled };
+    return { output, emit, done, turn, recoveries, recoveryParams, settled: () => settled };
   };
   const old = make(original);
   await new Promise(resolve => setImmediate(resolve));
@@ -56,6 +62,10 @@ it('uses the installed Native code to reproduce opened timeout, late cloud tools
   fixed.emit({ type: 'turn.completed', turnId: 'original-turn', outcome: 'failed', error: Error('Local wait timed out (opened). Remote task completion is not confirmed.') });
   await new Promise(resolve => setImmediate(resolve));
   assert(!fixed.settled(), 'local timeout must not end the live cloud observer');
+  assert.equal(fixed.recoveries.length, 1);
+  assert.equal(fixed.recoveries[0].sessionId, fixed.recoveryParams.sessionId);
+  assert.equal(fixed.recoveries[0].messages, fixed.recoveryParams.messages, 'reuse original message identity, never submit a new prompt');
+  assert.equal(fixed.recoveries[0].resume.stage, 'sync');
   fixed.emit({ type: 'message.upsert', message: { id: 'cloud-tool', type: 'tool', title: 'remote tool', turnId: 'remote-turn' } });
   assert(fixed.output.some(item => item.toolCallId === 'cloud-tool'));
   fixed.emit({ type: 'codelark.cloud_reply', finished: true, status: 'completed', reply: { replyTo: 'unrelated-old-question' } });
@@ -63,6 +73,14 @@ it('uses the installed Native code to reproduce opened timeout, late cloud tools
   fixed.emit({ type: 'codelark.cloud_reply', finished: true, status: 'completed', reply: { replyTo: 'original-question' } });
   assert.equal((await fixed.done).stopReason, 'end_turn');
   assert(fixed.output.some(item => item.sessionUpdate === 'codelark_cloud_wait'));
+  const exhausted = make(patch(original));
+  await new Promise(resolve => setImmediate(resolve));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    exhausted.emit({ type: 'turn.completed', turnId: 'original-turn', outcome: 'failed', error: Error('Local wait timed out (opened).') });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await assert.rejects(exhausted.done, /Local wait timed out/);
+  assert.equal(exhausted.recoveries.length, 2, 'same-message recovery is bounded instead of infinite heartbeat-only execution');
   const stopped = make(patch(original));
   await new Promise(resolve => setImmediate(resolve));
   stopped.emit({ type: 'turn.completed', turnId: 'original-turn', outcome: 'failed', error: Error('Local wait timed out (opened).') });
@@ -137,4 +155,66 @@ it('parses the fully patched Native bundle with exact production anchors', { ski
   assert(result, 'all production anchors must match exactly');
   parse(result.router, { ecmaVersion: 'latest', sourceType: 'script' });
   parse(result.moa, { ecmaVersion: 'latest', sourceType: 'script' });
+});
+
+it('stores compact v2 message fingerprints instead of raw diffs and stays compatible with legacy JSON checkpoints', () => {
+  const context = vm.createContext({ Math, JSON, Object, Array });
+  vm.runInContext(`var clSignature,clUnchanged,clTerminalReplay;${doubaoCloudMessageIdentity.slice(0, -1)};`, context);
+  const bigMsg = { id: 'tool-big', type: 'tool', status: 'completed', detail: { diff: '+'.repeat(12_000) } };
+  const sig: string = vm.runInContext('clSignature', context)(bigMsg);
+  assert.match(sig, /^v2:completed:[0-9a-f]{32}$/);
+  assert(sig.length < 64, `compact signature must stay tiny, got ${sig.length} bytes`);
+  const seen = new Map<string, string>([[bigMsg.id, sig]]);
+  assert.equal(vm.runInContext('clUnchanged', context)(seen, { ...bigMsg, sessionId: 'other', turnId: 'other', createdAt: 999 }), true);
+  assert.equal(vm.runInContext('clTerminalReplay', context)(seen, { id: bigMsg.id, status: 'completed', detail: { diff: 'enriched' } }), true);
+  // Legacy raw-JSON checkpoint remains readable and matches both unchanged and terminal replay checks.
+  const legacySeen = new Map<string, string>([[bigMsg.id, JSON.stringify(bigMsg)]]);
+  assert.equal(vm.runInContext('clUnchanged', context)(legacySeen, bigMsg), true);
+  assert.equal(vm.runInContext('clTerminalReplay', context)(legacySeen, { id: bigMsg.id, status: 'completed', detail: { extra: 1 } }), true);
+});
+
+it('checks cloud idleness and clears stop_unconfirmed failure records only when safe', { skip: !fs.existsSync(nativeRouter) }, async () => {
+  const source = fs.readFileSync(nativeRouter, 'utf8');
+  // 1. Verify class f.clearFailure clears both session and conversation lock keys.
+  const fStart = source.indexOf('class f{async failure(e)');
+  const fEnd = source.indexOf('async mutationHistory(', fStart);
+  const patchedF = patch(source.slice(fStart, fEnd) + '}');
+  const kv = new Map<string, string>();
+  const fCtx = vm.createContext({ Promise });
+  vm.runInContext(patchedF + '\nglobalThis.Store=f;', fCtx);
+  const store = new (fCtx as any).Store();
+  store.db = {
+    async get({ key }: { key: string }) { return kv.has(key) ? kv.get(key) : null; },
+    async set({ key, value }: { key: string; value: string }) { kv.set(key, value); },
+  };
+  const rec = { id: 'native-1', conversationId: 'conv-1' };
+  await store.fail(rec, 'chat_stop');
+  assert.equal(await store.failure(rec), 'chat_stop');
+  await store.clearFailure(rec);
+  assert.equal(Boolean(await store.failure(rec)), false);
+
+  // 2. Verify class eQ.isCloudIdle returns true only when local and cloud are both idle.
+  const eQStart = source.indexOf('class eQ{notify(e)');
+  const eQEnd = source.indexOf('var eD=i(2152)', eQStart);
+  let cloudActive: any = null;
+  const eQCtx = vm.createContext({
+    Map, Set, clearTimeout, setTimeout, Promise,
+    eB: (obj: any, key: string, value: any) => { obj[key] = value; },
+    ed: { x9: (page: any) => page.messages, xs: async () => cloudActive },
+    D: { CF: (message: any) => ({ index: message.index }) },
+  });
+  vm.runInContext(patch(source.slice(eQStart, eQEnd)) + '\nglobalThis.CloudSync=eQ;', eQCtx);
+  const deps = { im: { async getMessageService() { return { async fetchAndUpdateMessageList() { return { messages: [], has_more: false }; } }; } } };
+  const session: any = { conversationId: 'conv-1', lastIndex: 0, turn: undefined, unfinished: new Map(), agents: new Map() };
+  const sync = new (eQCtx as any).CloudSync(deps, session);
+  sync.refresh = async () => {};
+  assert.equal(await sync.isCloudIdle(), true, 'idle local + idle cloud -> safe to unlock');
+  cloudActive = { uniqueKey: 'k1', question: { message_id: 'm1' } };
+  assert.equal(await sync.isCloudIdle(), false, 'active cloud reply -> must stay locked');
+  cloudActive = null;
+  session.agents.set('org-1', { displayType: 'organizer', status: 'processing', threadId: 't1' });
+  assert.equal(await sync.isCloudIdle(), false, 'processing organizer -> must stay locked');
+  session.agents.clear();
+  session.unfinished.set('turn-1', {});
+  assert.equal(await sync.isCloudIdle(), false, 'unfinished local turn -> must stay locked');
 });

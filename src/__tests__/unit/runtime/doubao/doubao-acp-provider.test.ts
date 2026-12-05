@@ -10,6 +10,7 @@ import {
   doubaoModeToAcpModeId,
   getDoubaoAcpSessionActivity,
   interruptDoubaoAcpSession,
+  restartDoubaoAcpSession,
 } from '../../../../runtime/doubao/acp-provider.js';
 import type { AcpConnection, AcpMessage } from '../../../../runtime/acp/client.js';
 import {
@@ -524,6 +525,75 @@ describe('Doubao ACP provider', () => {
     assert.ok(!launches[1]?.includes('--model'));
     assert.ok(!launches[1]?.includes('--effort'));
     assert.equal(clients[1]!.calls.find((c) => c.method === 'session/load')?.params.sessionId, nativeId);
+  });
+
+  it('restarts and revives a Doubao ACP session via host with transient getDeviceInfo retry', async () => {
+    let ensureCalls = 0;
+    const closedKeys: string[] = [];
+    const rpcs: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let reviveResult: Record<string, unknown> = { revived: true, clearedFailure: 'chat_stop', cloudBusy: false };
+    const fakeHost: any = {
+      async closeSession(key: string) { closedKeys.push(key); },
+      async ensureSession(params: any) {
+        ensureCalls += 1;
+        if (ensureCalls === 1) {
+          throw new Error('ACP Host (-32603): Doubao ACP (-32603): Unable to obtain the device ID: getDeviceInfo did not respond within 2000 ms.');
+        }
+        return {
+          reused: false,
+          session: {
+            sessionKey: params.sessionKey,
+            runtime: 'doubao',
+            bridgeSessionId: params.bridgeSessionId,
+            nativeSessionId: params.nativeSessionId,
+            cwd: params.cwd,
+            state: 'ready',
+            connected: true,
+            configOptions: [],
+            modes: { currentModeId: 'default' },
+          },
+        };
+      },
+      async sessionRpc(params: { method: string; params: Record<string, unknown> }) {
+        rpcs.push({ method: params.method, params: params.params });
+        if (params.method === '_codelark/revive') return { result: reviveResult, session: {} };
+        return { result: {}, session: {} };
+      },
+    };
+
+    const revived = await restartDoubaoAcpSession({
+      sessionId: 'bridge-revive-1',
+      nativeSessionId: 'native-revive-1',
+      cwd: '/tmp/doubao-revive',
+      mode: 'yolo',
+      hostClient: fakeHost,
+      retryDelayMs: 0,
+    });
+    assert.equal(ensureCalls, 2, 'must retry transient getDeviceInfo startup timeout once');
+    assert.equal(closedKeys.length, 1, 'must close failed session before retrying ensureSession');
+    assert.equal(revived.reloaded, true);
+    assert.equal(revived.clearedFailure, 'chat_stop');
+    assert.equal(revived.cloudBusy, false);
+    assert.equal(rpcs[0]?.method, '_codelark/revive');
+    assert.equal(rpcs[1]?.method, 'session/set_mode');
+    assert.equal(rpcs[1]?.params.modeId, 'bypass_permissions');
+
+    // When cloud is still busy, revive must report cloudBusy and skip set_mode.
+    rpcs.length = 0;
+    reviveResult = { revived: false, clearedFailure: null, cloudBusy: true, failure: 'chat_stop' };
+    const busy = await restartDoubaoAcpSession({
+      sessionId: 'bridge-revive-2',
+      nativeSessionId: 'native-revive-2',
+      cwd: '/tmp/doubao-revive',
+      mode: 'yolo',
+      hostClient: fakeHost,
+      retryDelayMs: 0,
+    });
+    assert.equal(busy.reloaded, true);
+    assert.equal(busy.cloudBusy, true);
+    assert.equal(busy.clearedFailure, null);
+    assert.equal(busy.failure, 'chat_stop');
+    assert.equal(rpcs.length, 1, 'must not call session/set_mode while cloud is busy');
   });
 });
 

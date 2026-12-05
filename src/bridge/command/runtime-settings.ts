@@ -663,7 +663,7 @@ export function handleModeCommand(options: {
     return buildCommandFields(
       '已更新 Doubao 模式',
       [['模式', requested], ['Provider', 'acp']],
-      ['下一轮发消息时 Doubao ACP 会通过 `session/set_mode` 自动热更新权限模式，无需重启进程。'],
+      ['配置已保存；当前轮同步由命令处理器执行，离线时在下一轮通过 session/set_mode 生效。无需重启进程。'],
       options.markdown,
     );
   }

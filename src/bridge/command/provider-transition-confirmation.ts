@@ -16,18 +16,24 @@ export function requestProviderTransition(binding: ChannelChat, session: BridgeS
   for (const [key, value] of confirmations) {
     if (Date.now() - value.createdAt > ttlMs || value.bindingId === binding.id) confirmations.delete(key);
   }
+  const runtime = getSessionActiveRuntime(session) || 'codex';
   const id = randomUUID();
   confirmations.set(id, { bindingId: binding.id, sessionId: session.id,
-    runtime: getSessionActiveRuntime(session) || 'codex', provider, task, createdAt: Date.now() });
+    runtime, provider, task, createdAt: Date.now() });
+  const isDoubaoRestart = runtime === 'doubao' && provider === 'acp';
   const response = provider === 'tmux'
     ? '当前对话可能还有未结束的任务。点击“结束并重启”后会结束旧任务并继续 /p tmux，保留对话上下文；无需先执行 /stop。'
-    : '点击“结束并切换 ACP”后会停止当前执行并切换到 ACP。旧会话记录保留；ACP 使用独立的原生会话，下一条消息开始使用实时事件。';
+    : isDoubaoRestart
+      ? '当前 Doubao 对话可能还有未结束的任务。点击“结束并重启 ACP”后会停止当前轮次、重启 Doubao ACP 子进程并重新拉回原原生会话（保留上下文）；无需先执行 /stop。'
+      : '点击“结束并切换 ACP”后会停止当前执行并切换到 ACP。旧会话记录保留；ACP 使用独立的原生会话，下一条消息开始使用实时事件。';
   return {
     response,
     richCard: {
-      title: provider === 'tmux' ? '重启当前对话' : '切换到 ACP', template: 'orange', sections: [{ text: response }],
+      title: provider === 'tmux' || isDoubaoRestart ? '重启当前对话' : '切换到 ACP',
+      template: 'orange',
+      sections: [{ text: response }],
       actions: [[
-        { text: provider === 'tmux' ? '结束并重启' : '结束并切换 ACP', type: 'danger', callbackData: buildCommandCallbackData(`/p ${provider} --restart=${id}`, session.id) },
+        { text: provider === 'tmux' ? '结束并重启' : isDoubaoRestart ? '结束并重启 ACP' : '结束并切换 ACP', type: 'danger', callbackData: buildCommandCallbackData(`/p ${provider} --restart=${id}`, session.id) },
         { text: '取消', callbackData: buildCommandCallbackData(`/p ${provider} --cancel-restart=${id}`, session.id) },
       ]],
     },

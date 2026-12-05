@@ -86,7 +86,35 @@ function errorMessage(error: unknown): string {
   if (/\b(?:unauthenticated|not logged in|please login|auth(?:entication)? required)\b|未登录/iu.test(raw)) {
     return `${raw}（请先在终端运行 \`doubao login\` 完成登录）`;
   }
+  if (/Execution could not be confirmed stopped|history-only/iu.test(raw)) {
+    return `${raw}（豆包上一次停止未在超时内确认，会话被锁定为只读；发送 \`/p acp\` 可重启 ACP 并尝试自动解锁拉回原会话，若云端仍在运行请稍候再试，或用 \`/new\` 开启新会话）`;
+  }
+  if (/getDeviceInfo did not respond within/iu.test(raw)) {
+    return `${raw}（豆包本地共享服务响应超时，可重试或发送 \`/p acp\` 重启拉起）`;
+  }
   return raw;
+}
+
+function retryableEnsureSessionError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  return /getDeviceInfo did not respond within|与共享服务断开|ServiceIPC|econnreset|etimedout/iu.test(raw);
+}
+
+async function ensureDoubaoHostSessionWithRetry(
+  host: AcpHostClient,
+  params: Parameters<AcpHostClient['ensureSession']>[0],
+  retryDelayMs = 600,
+): Promise<Awaited<ReturnType<AcpHostClient['ensureSession']>>> {
+  try {
+    return await host.ensureSession(params);
+  } catch (error) {
+    if (!retryableEnsureSessionError(error)) throw error;
+    await host.closeSession(params.sessionKey).catch(() => {});
+    if (retryDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+    }
+    return await host.ensureSession(params);
+  }
 }
 
 function retryableError(message: string): 'resource_exhausted' | 'transport' | undefined {
@@ -143,6 +171,35 @@ export async function interruptDoubaoAcpSession(sessionId: string): Promise<bool
   return res.cancelled;
 }
 
+export async function syncDoubaoAcpMode(sessionId: string, mode: DoubaoMode): Promise<'active' | 'idle' | 'offline'> {
+  const modeId = doubaoModeToAcpModeId(mode);
+  const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+  if (!host) return 'offline';
+  const sessionKey = makeAcpSessionKey('doubao', sessionId);
+  const state = await host.getSessionStatus(sessionKey);
+  if (!state?.connected || !state.nativeSessionId) return 'offline';
+  // Busy Native rejects set_mode. The host owns live permission requests and can
+  // change their policy immediately, without interrupting or restarting execution.
+  if (state.activeTurnId) {
+    await host.updateTurnMeta(state.activeTurnId, { metaPatch: { doubaoMode: modeId } });
+    if (modeId === 'bypass_permissions') {
+      const turn = await host.getTurn(state.activeTurnId);
+      for (const req of turn?.pendingRequests || []) {
+        if (req.method !== 'session/request_permission') continue;
+        const choices = Array.isArray(req.params.options) ? req.params.options : [];
+        const allow = choices.find((choice: any) => choice.kind === 'allow_always')
+          || choices.find((choice: any) => choice.kind === 'allow_once');
+        if (allow) await host.respondTurnRequest({ turnId: state.activeTurnId, requestId: req.requestId,
+          result: { outcome: { outcome: 'selected', optionId: (allow as any).optionId } } });
+      }
+    }
+    return 'active';
+  }
+  await host.sessionRpc({ sessionKey, method: 'session/set_mode',
+    params: { sessionId: state.nativeSessionId, modeId }, timeoutMs: 15_000 });
+  return 'idle';
+}
+
 export async function steerDoubaoAcpSession(sessionId: string, text: string, messageId: string): Promise<boolean> {
   const id = createHash('sha256').update(sessionId).update('\0').update(messageId).digest('hex');
   let response: Record<string, any>;
@@ -184,6 +241,114 @@ function doubaoSteerUpdates(emit: (type: string, data: unknown) => void): (updat
       emit('history_item', { type: 'markdown', role: 'system', content: `追加指令${update.state === 'cancelled' ? '已取消' : '未确认进入当前轮次'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
     }
     return true;
+  };
+}
+
+export interface RestartDoubaoAcpSessionResult {
+  closed: boolean;
+  reloaded: boolean;
+  nativeSessionId?: string;
+  clearedFailure?: string | null;
+  cloudBusy?: boolean;
+  failure?: string;
+}
+
+export async function restartDoubaoAcpSession(params: {
+  sessionId: string;
+  nativeSessionId?: string;
+  cwd?: string;
+  model?: string;
+  reasoningEffort?: string;
+  mode?: DoubaoMode;
+  executable?: string;
+  env?: NodeJS.ProcessEnv;
+  hostClient?: AcpHostClient;
+  requestTimeoutMs?: number;
+  retryDelayMs?: number;
+}): Promise<RestartDoubaoAcpSessionResult> {
+  await closeDoubaoAcpSession(params.sessionId);
+  if (!params.nativeSessionId || (!params.hostClient && process.env.CODELARK_ACP_HOST_DISABLE === '1')) {
+    return { closed: true, reloaded: false, nativeSessionId: params.nativeSessionId };
+  }
+  const host = params.hostClient || await getSharedAcpHostClient();
+  const cwd = path.resolve(params.cwd || process.cwd());
+  const requestedModel = params.model?.trim() || '';
+  const requestedEffort = params.reasoningEffort?.trim() || '';
+  const sessionKey = makeAcpSessionKey('doubao', params.sessionId);
+  const fingerprint = JSON.stringify({
+    cwd,
+    nativeId: params.nativeSessionId,
+    executable: doubaoAcpSteeringOptions({
+      executable: params.executable || resolveDoubaoExecutable(params.env),
+      args: [],
+      cwd,
+      env: params.env,
+    }).executable,
+  });
+  const launchArgs = [
+    'acp', 'serve',
+    '-C', cwd,
+    ...(requestedModel ? ['--model', requestedModel] : []),
+    ...(requestedEffort ? ['--effort', requestedEffort] : []),
+  ];
+  const ensured = await ensureDoubaoHostSessionWithRetry(host, {
+    sessionKey,
+    runtime: 'doubao',
+    bridgeSessionId: params.sessionId,
+    executable: params.executable || resolveDoubaoExecutable(params.env),
+    args: launchArgs,
+    cwd,
+    env: params.env as Record<string, string | undefined> | undefined,
+    stdinPipe: true,
+    requestTimeoutMs: params.requestTimeoutMs ?? 30_000,
+    label: 'Doubao ACP',
+    fingerprint,
+    initializeParams: {
+      protocolVersion: 1,
+      clientInfo: { name: 'codelark', version: '0.6.0' },
+      clientCapabilities: {},
+    },
+    nativeSessionId: params.nativeSessionId,
+    requireLoadCapability: true,
+    loadUnsupportedMessage: '当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。',
+    duplicateNativeMessage: '这个豆包 ACP 会话已有执行者，未启动第二个进程。',
+    missingNativeIdMessage: '豆包 ACP 未返回原生会话 ID。',
+  }, params.retryDelayMs ?? 600);
+  const nativeSessionId = ensured.session.nativeSessionId || params.nativeSessionId;
+  let clearedFailure: string | null = null;
+  let cloudBusy = false;
+  let failure: string | undefined;
+  try {
+    const reviveRes = await host.sessionRpc({
+      sessionKey,
+      method: '_codelark/revive',
+      params: { sessionId: nativeSessionId },
+      timeoutMs: 15_000,
+    });
+    const res = record(reviveRes.result);
+    clearedFailure = typeof res.clearedFailure === 'string' ? res.clearedFailure : null;
+    cloudBusy = res.cloudBusy === true;
+    failure = typeof res.failure === 'string' ? res.failure : undefined;
+  } catch (error) {
+    if (record(error).code !== -32601) throw error;
+  }
+  const desiredModeId = doubaoModeToAcpModeId(params.mode);
+  const currentModeId = record(ensured.session.modes).currentModeId;
+  if (!cloudBusy && currentModeId !== desiredModeId) {
+    await host.sessionRpc({
+      sessionKey,
+      method: 'session/set_mode',
+      params: { sessionId: nativeSessionId, modeId: desiredModeId },
+      timeoutMs: 15_000,
+    }).catch(() => {});
+  }
+  return {
+    closed: true,
+    reloaded: true,
+    nativeSessionId,
+    clearedFailure,
+    cloudBusy,
+    ...(failure ? { failure } : {}),
   };
 }
 
@@ -917,7 +1082,7 @@ export class DoubaoAcpProvider implements LLMProvider {
               ...(requestedEffort ? ['--effort', requestedEffort] : []),
               ...(options.args || []),
             ];
-            const ensured = await host.ensureSession({
+            const ensured = await ensureDoubaoHostSessionWithRetry(host, {
               sessionKey,
               runtime: 'doubao',
               bridgeSessionId: params.sessionId,
@@ -939,7 +1104,7 @@ export class DoubaoAcpProvider implements LLMProvider {
               loadUnsupportedMessage: '当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。',
               duplicateNativeMessage: '这个豆包 ACP 会话已有执行者，未启动第二个进程。',
               missingNativeIdMessage: '豆包 ACP 未返回原生会话 ID。',
-            });
+            }, options.retryDelayMs ?? 600);
             if (clearedModelOverride) hostedDoubaoAppliedModel.delete(params.sessionId);
             if (clearedEffortOverride) hostedDoubaoAppliedEffort.delete(params.sessionId);
 
@@ -1186,7 +1351,9 @@ export class DoubaoAcpProvider implements LLMProvider {
                 if (req.method === 'session/request_permission') {
                   markAccepted();
                   const choices = Array.isArray(payload.options) ? payload.options : [];
-                  if (currentModeId === 'bypass_permissions') {
+                  const liveTurn = await host.getTurn(currentTurn.turnId);
+                  const permissionMode = liveTurn?.meta.doubaoMode || currentModeId;
+                  if (permissionMode === 'bypass_permissions') {
                     const autoAllow = choices.find((choice: any) => choice.kind === 'allow_always')
                       || choices.find((choice: any) => choice.kind === 'allow_once')
                       || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));

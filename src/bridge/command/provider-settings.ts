@@ -18,6 +18,7 @@ import {
   getSessionCursorNativeProvider,
   getSessionCursorSessionIdForProvider,
   setSessionCursorProviderUpdate,
+  getSessionDoubaoSessionId,
   getSessionZcodeSessionId,
   getSessionWorkingDirectory,
   mergeSessionRuntimeUpdates,
@@ -33,6 +34,7 @@ import {
   cursorTmuxSessionName,
 } from '../../runtime/cursor/tmux-provider.js';
 import { closeCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
+import { restartDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
 import {
   restartZcodeTmuxInputSession,
   zcodeTmuxSessionName,
@@ -55,6 +57,7 @@ import {
   resolveKimiRuntimeConfig,
   resolveCursorRuntimeConfig,
   resolveCursorInvocationModel,
+  resolveDoubaoRuntimeConfig,
   resolveZcodeRuntimeConfig,
   resolveCodexInvocationModel,
   resolveSessionRuntimeConfig,
@@ -320,33 +323,35 @@ export async function handleProviderCommand(options: ProviderCommandOptions): Pr
   if (!session) return { response: '当前会话不存在。' };
   const runtime = getSessionActiveRuntime(session) || 'codex';
   const cursorAliasedFromTmux = runtime === 'cursor' && (rawRequested === 'tmux' || rawRequested === 'tmux --confirm');
-  const requested = cursorAliasedFromTmux
+  const doubaoAliasedFromTmux = runtime === 'doubao' && (rawRequested === 'tmux' || rawRequested === 'tmux --confirm');
+  const requested = (cursorAliasedFromTmux || doubaoAliasedFromTmux)
     ? (rawRequested === 'tmux --confirm' ? 'acp --confirm' : 'acp')
     : rawRequested;
-  if (runtime === 'cursor' && requested === 'acp --confirm') {
+  if ((runtime === 'cursor' || runtime === 'doubao') && requested === 'acp --confirm') {
     const id = pendingProviderTransitionId(binding, session, 'acp');
-    if (!id) return { response: '没有待确认的 ACP 切换，请先执行 /p acp。' };
+    if (!id) return { response: runtime === 'doubao' ? '没有待确认的 Doubao ACP 重启，请先执行 /p acp。' : '没有待确认的 ACP 切换，请先执行 /p acp。' };
     return handleProviderCommand({ ...options, args: `acp --restart=${id}` });
   }
   const isCursorAcp = runtime === 'cursor' && requested === 'acp';
-  if (runtime === 'doubao' || (requested !== 'tmux' && !isCursorAcp)) {
+  const isDoubaoAcp = runtime === 'doubao' && requested === 'acp';
+  if ((runtime === 'doubao' && !isDoubaoAcp) || (requested !== 'tmux' && !isCursorAcp && !isDoubaoAcp)) {
     let richCard: OutboundRichCard | undefined;
     const response = await applyProviderCommand({ ...options, richCard: card => { richCard = card; } });
     return { response, richCard };
   }
-  const provider = isCursorAcp ? 'acp' : 'tmux';
+  const provider = isCursorAcp || isDoubaoAcp ? 'acp' : 'tmux';
   const task = options.deps.getActiveTask?.(session.id)?.abortController;
   if (cursorAliasedFromTmux && resolveCursorRuntimeConfig(session, binding).transport === 'desktop') {
     return { response: await applyProviderCommand({ ...options, args: 'tmux' }) };
   }
   if (confirmation) {
     if (!consumeProviderTransition(confirmation[3]!, binding, session, provider, task)) {
-      return { response: provider === 'tmux' ? '这个重启操作已失效，当前任务未受影响。' : '这个切换操作已失效，当前任务未受影响。' };
+      return { response: provider === 'tmux' || isDoubaoAcp ? '这个重启操作已失效，当前任务未受影响。' : '这个切换操作已失效，当前任务未受影响。' };
     }
-    if (confirmation[2]!.toLowerCase() === 'cancel-restart') return { response: provider === 'tmux' ? '已取消重启，当前对话保持不变。' : '已取消切换，当前对话保持不变。' };
+    if (confirmation[2]!.toLowerCase() === 'cancel-restart') return { response: provider === 'tmux' || isDoubaoAcp ? '已取消重启，当前对话保持不变。' : '已取消切换，当前对话保持不变。' };
     options.deps.cancelRuntimeWaits?.(session.id);
     options.deps.cancelQueuedSessionMessages?.(session.id);
-    if (options.deps.forceStopSession) await options.deps.forceStopSession(session.id, `用户确认 /p ${provider}，结束旧任务并切换。`);
+    if (options.deps.forceStopSession) await options.deps.forceStopSession(session.id, `用户确认 /p ${provider}，结束旧任务并${isDoubaoAcp ? '重启' : '切换'}。`);
     else options.deps.getActiveTask?.(session.id)?.abortController.abort();
     if (options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId)?.bridgeSessionId !== session.id
       || (getSessionActiveRuntime(options.store.getSession(session.id)) || 'codex') !== runtime) {
@@ -376,15 +381,15 @@ export async function handleProviderCommand(options: ProviderCommandOptions): Pr
     const currentCursorProvider = resolveCursorRuntimeConfig(session, binding).provider;
     const changingCursor = isCursorAcp && (currentCursorProvider !== 'acp'
       || getSessionCursorNativeProvider(session, currentCursorProvider) !== 'acp');
-    if ((!isCursorAcp && !shared && (sessionHasActiveRuntimeTurn(options.deps, session) || Boolean(target)))
-      || (changingCursor && sessionHasActiveRuntimeTurn(options.deps, session))) {
+    if ((!isCursorAcp && !isDoubaoAcp && !shared && (sessionHasActiveRuntimeTurn(options.deps, session) || Boolean(target)))
+      || ((changingCursor || isDoubaoAcp) && sessionHasActiveRuntimeTurn(options.deps, session))) {
       return requestProviderTransition(binding, session, provider, task);
     }
   }
   return {
     response: await applyProviderCommand(
-      { ...options, args: cursorAliasedFromTmux ? 'tmux' : provider },
-      Boolean(confirmation) && isCursorAcp,
+      { ...options, args: (cursorAliasedFromTmux || doubaoAliasedFromTmux) ? 'tmux' : provider },
+      Boolean(confirmation) && (isCursorAcp || isDoubaoAcp),
     ),
   };
 }
@@ -700,7 +705,7 @@ async function applyProviderCommand(options: ProviderCommandOptions, confirmedCu
       return buildCommandFields(
         '当前 Doubao Provider',
         [['Runtime', 'doubao'], ['Provider', 'acp']],
-        ['Doubao 当前使用原生 ACP 实时事件路径（不支持 tmux，`/p tmux` 会自动按 `/p acp` 处理）；支持运行期热切换模型、思考级别与权限模式，运行中的新消息会自动中断当前生成后继续。'],
+        ['Doubao 当前使用原生 ACP 实时事件路径（不支持 tmux，`/p tmux` 会自动按 `/p acp` 处理）；发送 `/p acp` 可重启当前会话的 Doubao ACP 子进程并重新拉回原会话（含安全解锁空闲的 history-only 锁定）。'],
         options.markdown,
       );
     }
@@ -717,18 +722,72 @@ async function applyProviderCommand(options: ProviderCommandOptions, confirmedCu
       return buildCommandFields(
         'Doubao Provider 用法',
         [['命令', '`/provider acp|default` 或 `/p acp|default`']],
-        ['Doubao 当前只支持 `acp` Provider（`/p tmux` 会自动解释为 `/p acp`）。'],
+        ['Doubao 当前只支持 `acp` Provider（`/p tmux` 会自动解释为 `/p acp`）；发送 `/p acp` 可重启并拉回当前 Doubao ACP 会话。'],
         options.markdown,
       );
     }
     setSessionDoubaoProviderToml(session.id);
+    const doubaoConfig = resolveDoubaoRuntimeConfig(session, binding);
+    const nativeSessionId = getSessionDoubaoSessionId(session);
+    const cwd = getSessionWorkingDirectory(session);
+    let restartResult;
+    try {
+      restartResult = await restartDoubaoAcpSession({
+        sessionId: session.id,
+        nativeSessionId,
+        cwd,
+        model: doubaoConfig.model,
+        reasoningEffort: doubaoConfig.reasoningEffort,
+        mode: doubaoConfig.mode,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return buildCommandFields(
+        '重启 Doubao ACP 失败',
+        [
+          ['Runtime', 'doubao'],
+          ['Provider', 'acp'],
+          ...(nativeSessionId ? [['原生会话', nativeSessionId] as [string, string]] : []),
+        ],
+        [
+          ...(aliasedFromTmux ? ['Doubao 不支持 tmux，已将 `/p tmux` 解释为 `/p acp`。'] : []),
+          `已关闭旧的 Doubao ACP 连接，但重新拉回会话失败：${detail}`,
+          '请确认本机已完成 `doubao login` 且共享服务正常，稍后可再次发送 `/p acp` 重试，或发送 `/new` 开启新会话。',
+        ],
+        options.markdown,
+      );
+    }
+    if (confirmedCursorSwitch || restartResult.reloaded) {
+      options.store.updateSession(session.id, {
+        runtime_status: 'idle' as const,
+        queued_count: 0,
+        pending_user_input: undefined,
+      });
+    }
+    const notes: string[] = [];
+    if (aliasedFromTmux) notes.push('Doubao 不支持 tmux，已将 `/p tmux` 解释为 `/p acp`。');
+    if (restartResult.reloaded) {
+      const targetId = restartResult.nativeSessionId || nativeSessionId || '-';
+      if (restartResult.clearedFailure) {
+        notes.push(`已重启 Doubao ACP 子进程并重新拉回原会话（\`${targetId}\`），已确认云端空闲并自动解除 \`${restartResult.clearedFailure}\` 只读锁定，可以直接继续对话。`);
+      } else if (restartResult.cloudBusy) {
+        notes.push(`已重启 Doubao ACP 子进程并重新拉回原会话（\`${targetId}\`），但检测到云端上一轮仍在执行中，暂未解除 \`${restartResult.failure || 'history-only'}\` 锁定；请稍候或执行 \`/stop\` 后再试。`);
+      } else if (restartResult.failure) {
+        notes.push(`已重启 Doubao ACP 子进程并重新拉回原会话（\`${targetId}\`），但该会话存在不可自动清除的锁定（\`${restartResult.failure}\`）；如需继续请使用 \`/new\` 开启新会话。`);
+      } else {
+        notes.push(`已重启 Doubao ACP 子进程并重新拉回原会话（\`${targetId}\`），原上下文已保留，可以直接继续对话。`);
+      }
+    } else {
+      notes.push('已重置该会话的 Doubao ACP 进程，下一条消息将重新拉起并加载最新配置。');
+    }
     return buildCommandFields(
-      '已确认 Doubao Provider',
-      [['Runtime', 'doubao'], ['Provider', 'acp']],
+      restartResult.reloaded ? '已重启并拉回 Doubao ACP' : '已重置 Doubao ACP',
       [
-        ...(aliasedFromTmux ? ['Doubao 不支持 tmux，已将 `/p tmux` 解释为 `/p acp`。'] : []),
-        '之后的消息继续使用 Doubao ACP 实时事件；支持运行期热更新配置。',
+        ['Runtime', 'doubao'],
+        ['Provider', 'acp'],
+        ...(restartResult.nativeSessionId ? [['原生会话', restartResult.nativeSessionId] as [string, string]] : []),
       ],
+      notes,
       options.markdown,
     );
   }

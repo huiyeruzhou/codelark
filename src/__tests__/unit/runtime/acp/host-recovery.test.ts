@@ -8,7 +8,7 @@ import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
 import { acpHostEndpoint, type AcpRuntimeKind } from '../../../../runtime/acp/host-protocol.js';
 import { AcpHostTransportError, detachSharedAcpHostClient, tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
 import { CursorAcpProvider, interruptCursorAcpSession } from '../../../../runtime/cursor/acp-provider.js';
-import { DoubaoAcpProvider, interruptDoubaoAcpSession } from '../../../../runtime/doubao/acp-provider.js';
+import { DoubaoAcpProvider, interruptDoubaoAcpSession, syncDoubaoAcpMode } from '../../../../runtime/doubao/acp-provider.js';
 
 async function runningTurn(t: TestContext, runtime: AcpRuntimeKind = 'cursor') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-recovery-'));
@@ -39,6 +39,17 @@ for (const runtime of ['cursor', 'doubao'] as const) it(`propagates ${runtime} h
   const { client } = await runningTurn(t, runtime);
   t.mock.method(client, 'cancelTurn', async () => { throw new AcpHostTransportError('cancel acknowledgement lost'); });
   await assert.rejects(runtime === 'cursor' ? interruptCursorAcpSession('recovery') : interruptDoubaoAcpSession('recovery'), /cancel acknowledgement lost/);
+});
+
+it('changes live Doubao approval policy without busy Native set_mode or another prompt', async t => {
+  const { client, turn, promptCount } = await runningTurn(t, 'doubao');
+  t.mock.method(client, 'sessionRpc', async () => { throw new Error('busy Native must not be reconfigured'); });
+  assert.equal(await syncDoubaoAcpMode('recovery', 'yolo'), 'active');
+  assert.equal((await client.getTurn(turn.turnId))?.meta.doubaoMode, 'bypass_permissions');
+  assert.equal(promptCount(), 1);
+  assert.equal(await syncDoubaoAcpMode('recovery', 'normal'), 'active');
+  assert.equal((await client.getTurn(turn.turnId))?.meta.doubaoMode, 'default');
+  assert.equal((await client.getTurn(turn.turnId))?.status, 'running');
 });
 
 it('does not acknowledge a native turn when only its Bridge delivery failed', async t => {

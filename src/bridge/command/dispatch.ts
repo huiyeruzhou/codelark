@@ -84,6 +84,7 @@ import { resolveEffectiveRuntimeProvider, resolveSessionWorkingDirectoryPath, sc
 import { getSessionActiveRuntime, getSessionCursorNativeProvider, getSessionWorkingDirectory, setSessionCursorProviderUpdate } from '../../domain/session-runtime.js';
 import { listCursorAvailableModels } from '../../runtime/cursor/models.js';
 import { listDoubaoModels } from '../../runtime/doubao/models.js';
+import { syncDoubaoAcpMode } from '../../runtime/doubao/acp-provider.js';
 import {
   attachCursorDesktopModelNotice,
   attachCursorModelPickerControls,
@@ -922,6 +923,20 @@ export async function handleBridgeCommand(
         store,
         markdown: responseParseMode === 'Markdown',
       });
+      const modeToken = args.trim().toLowerCase();
+      const requestedMode = command === '/yolo'
+        ? modeToken === '' || modeToken === 'on' ? 'yolo' : modeToken === 'off' ? 'normal' : undefined
+        : ['normal', 'plan', 'yolo'].includes(modeToken) ? modeToken as 'normal' | 'plan' | 'yolo' : undefined;
+      const binding = currentBinding || router.resolve(msg.address);
+      if (requestedMode && getSessionActiveRuntime(store.getSession(binding.bridgeSessionId)) === 'doubao') {
+        try {
+          const applied = await syncDoubaoAcpMode(binding.bridgeSessionId, requestedMode);
+          if (applied === 'active') response += '\n\n当前轮权限策略已同步，原任务继续执行；已有审批随 yolo 放行，无需重启。';
+          else if (applied === 'idle') response += '\n\n当前原生会话权限已同步。';
+        } catch (error) {
+          response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
+        }
+      }
       break;
     }
 

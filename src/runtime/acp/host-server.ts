@@ -344,7 +344,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         if (
           message.method === 'session/request_permission'
           && session.runtime === 'doubao'
-          && (session.modes?.currentModeId === 'bypass_permissions' || activeTurn.meta.doubaoMode === 'bypass_permissions')
+          && ((activeTurn.meta.doubaoMode ?? session.modes?.currentModeId) === 'bypass_permissions')
         ) {
           const choices = Array.isArray(params.options) ? params.options as Array<Record<string, unknown>> : [];
           const autoAllow = choices.find((choice) => choice.kind === 'allow_always')

@@ -295,6 +295,52 @@ describe('Doubao runtime configuration, commands, operator UI, and setup wizard'
     assert.equal(refreshed.richCard?.selects?.[0]?.selectedCallbackData, refreshed.richCard?.selects?.[0]?.options[2]?.callbackData);
   });
 
+  it('requires confirmation to restart an active Doubao ACP turn via /p acp and restarts cleanly on --confirm', async () => {
+    const store = new JsonFileStore(makeBridgeSettings());
+    const session = store.createSession('Doubao Restart Session', 'default', undefined, '/tmp/doubao-restart');
+    store.updateSession(session.id, { runtime: { activeRuntime: 'doubao', doubao: { provider: 'acp' } } });
+    const binding = store.upsertChannelChat({
+      channelType: 'feishu',
+      chatId: 'doubao-restart-chat',
+      bridgeSessionId: session.id,
+    });
+    const msg = (text: string) => ({
+      address: { channelType: 'feishu' as const, chatId: binding.chatId },
+      messageId: `msg-${text}`,
+      text,
+      timestamp: Date.now(),
+    });
+    const ac = new AbortController();
+    let stopped = false;
+    const deps = {
+      getActiveTask: () => (stopped ? undefined : { abortController: ac }),
+      forceStopSession: async () => { stopped = true; ac.abort(); return true; },
+    };
+
+    const prompt = await handleProviderCommand({
+      msg: msg('/p acp'),
+      args: 'acp',
+      currentBinding: binding,
+      store,
+      deps,
+      markdown: true,
+    });
+    assert.ok(prompt.richCard, 'active Doubao /p acp should ask for confirmation');
+    assert.equal(prompt.richCard?.title, '重启当前对话');
+    assert.match(prompt.richCard?.actions?.[0]?.[0]?.text || '', /结束并重启 ACP/);
+
+    const confirmed = await handleProviderCommand({
+      msg: msg('/p acp --confirm'),
+      args: 'acp --confirm',
+      currentBinding: binding,
+      store,
+      deps,
+      markdown: true,
+    });
+    assert.equal(stopped, true, 'confirmed /p acp must stop the active task');
+    assert.match(confirmed.response, /已重置 Doubao ACP|已重启并拉回 Doubao ACP/);
+  });
+
   it('detects ~/.doubao in setup-wizard and maps doubao runtime choice', () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-doubao-wizard-'));
     try {
