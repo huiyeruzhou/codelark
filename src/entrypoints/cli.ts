@@ -14,11 +14,13 @@ import {
   createRemoteConditionMonitor,
   deliverAgentInputFromSession,
   deliverPlatformMessageToSession,
+  deliverUrgentMessageToSession,
   discoverBridgeSessions,
   listRemoteConditionMonitors,
+  readBridgeUrgentStatus,
 } from '../bridge/control/service-discovery.js';
 import { describeConditionMonitorScript } from '../bridge/automation/condition-monitor-script.js';
-import type { DiscoveredBridgeSession } from '../bridge/control/contracts.js';
+import type { DiscoveredBridgeSession, UrgentMessageResult } from '../bridge/control/contracts.js';
 import type { ManualInputTargetSelector } from '../domain/index.js';
 import { CODELARK_HOME } from '../configuration/paths.js';
 import { parseConfigCliOverrides, type ParsedConfigCliOverrides } from '../configuration/cli-overrides.js';
@@ -69,6 +71,7 @@ type CliCommand =
   | 'status'
   | 'sessions'
   | 'send'
+  | 'urgent'
   | 'monitor'
   | 'autostart'
   | 'codex-desktop'
@@ -253,6 +256,7 @@ export function buildCliHelpText(): string {
     '  status                              查看 UI、Bridge 和开机启动状态',
     '  sessions [筛选条件]                列出或复合筛选活跃群聊',
     '  send <agent|message> ...           向 Agent lane 或群聊发送消息',
+    '  urgent ...                         对指定消息或最新审批消息发送飞书加急（限流 1次/分, 10次/时）',
     '  monitor <create|list|cancel> ...   管理持久条件监控',
     '  url                                 输出当前或上次记录的工作台地址',
     '  stop                                停止工作台 UI server 和 Bridge',
@@ -319,6 +323,7 @@ export function parseCliCommand(argv: string[]): ParsedCliCommand {
     case 'status':
     case 'sessions':
     case 'send':
+    case 'urgent':
     case 'monitor':
     case 'autostart':
     case 'codex-desktop':
@@ -599,7 +604,7 @@ async function currentTmuxSession(): Promise<string | undefined> {
 }
 
 export function formatSendResult(
-  target: Pick<DiscoveredBridgeSession, 'bridgeSessionId' | 'chatName'>,
+  target: Pick<DiscoveredBridgeSession, 'bridgeSessionId' | 'chatName'> & { messageId?: string },
   delivery: ParsedSendCommand['mode'],
 ): string {
   return JSON.stringify({
@@ -607,7 +612,174 @@ export function formatSendResult(
     target: target.bridgeSessionId,
     chat_name: target.chatName,
     delivery,
+    ...(target.messageId ? { message_id: target.messageId } : {}),
   }) + '\n';
+}
+
+export function buildUrgentHelpText(): string {
+  return [
+    `Usage: ${PRIMARY_CLI_NAME} urgent --target <target> [--home <path>] [--message-id <om_...>] [--text <message>] [--user-id <ou_...>] [--reply-to <om_...>] [--idempotency-key <key>]`,
+    `       ${PRIMARY_CLI_NAME} urgent [--chat-name <name>] [--bot-name <name>] [--query <keyword>] [--home <path>] [--message-id <om_...>] [--text <message>] [--user-id <ou_...>]`,
+    `       ${PRIMARY_CLI_NAME} urgent status [--home <path>] [--json]`,
+    '',
+    '对机器人发送的消息执行飞书应用内加急；未传 --message-id 且未传 --text 时，自动加急目标会话最新待确认权限卡或活跃对话消息。',
+    '未传 --user-id 时自动解析目标会话当前用户 open_id（逗号分隔可指定多个）。',
+    '限流策略（持久化）：1 分钟最多加急 1 次，1 小时最多加急 10 次；超限以非零状态退出并返回剩余冷却秒数。',
+  ].join('\n') + '\n';
+}
+
+export type ParsedUrgentCommand =
+  | {
+      action: 'send';
+      target: string | ManualInputTargetSelector;
+      codelarkHome?: string;
+      messageId?: string;
+      text?: string;
+      userIds?: string[];
+      replyToMessageId?: string;
+      idempotencyKey?: string;
+    }
+  | {
+      action: 'status';
+      codelarkHome?: string;
+      json: boolean;
+    };
+
+export function parseUrgentArgs(args: string[]): ParsedUrgentCommand {
+  const parsed = parseNamedArgs(args);
+  const subcommand = parsed.positional[0];
+  if (subcommand === 'status') {
+    if (parsed.positional.length !== 1) throw new Error(buildUrgentHelpText().trim());
+    rejectUnknownNamedArgs(parsed, ['--home'], ['--json']);
+    return {
+      action: 'status',
+      codelarkHome: parsed.values.get('--home')?.trim() || undefined,
+      json: parsed.flags.has('--json'),
+    };
+  }
+  if (parsed.positional.length > 0) throw new Error(buildUrgentHelpText().trim());
+
+  rejectUnknownNamedArgs(parsed, [
+    '--target', '--chat-id', '--chat-name', '--bot-name', '--query', '--runtime', '--status',
+    '--home', '--message-id', '--text', '--user-id', '--reply-to', '--idempotency-key',
+  ]);
+  const codelarkHome = parsed.values.get('--home')?.trim() || undefined;
+  const rawTarget = parsed.values.get('--target')?.trim() || parsed.values.get('--chat-id')?.trim();
+  const selector: ManualInputTargetSelector = {
+    ...(parsed.values.get('--chat-name')?.trim() ? { chatName: parsed.values.get('--chat-name')!.trim() } : {}),
+    ...(parsed.values.get('--bot-name')?.trim() ? { botName: parsed.values.get('--bot-name')!.trim() } : {}),
+    ...(parsed.values.get('--query')?.trim() ? { query: parsed.values.get('--query')!.trim() } : {}),
+    ...(parsed.values.get('--runtime')?.trim() ? { runtime: parsed.values.get('--runtime')!.trim() } : {}),
+    ...(parsed.values.get('--status')?.trim() ? { runtimeStatus: parsed.values.get('--status')!.trim() } : {}),
+    ...(codelarkHome ? { codelarkHome } : {}),
+  };
+
+  let target: string | ManualInputTargetSelector;
+  if (rawTarget) {
+    if (selector.chatName || selector.botName || selector.query || selector.runtime || selector.runtimeStatus) {
+      target = { ...selector, chatId: rawTarget };
+    } else {
+      target = rawTarget;
+    }
+  } else if (selector.chatName || selector.botName || selector.query || selector.runtime || selector.runtimeStatus) {
+    target = selector;
+  } else {
+    throw new Error('--target（或 --chat-name / --bot-name / --query）需要参数。');
+  }
+
+  const messageId = parsed.values.get('--message-id')?.trim() || undefined;
+  const rawText = parsed.values.get('--text');
+  const text = rawText !== undefined ? rawText.trim() : undefined;
+  if (rawText !== undefined && !text) throw new Error('--text 不能为空。');
+  if (messageId && text) {
+    throw new Error('--message-id 与 --text 不能同时指定；对已有消息加急请只传 --message-id，先发提醒再加急请只传 --text。');
+  }
+
+  const replyToMessageId = parsed.values.get('--reply-to')?.trim() || undefined;
+  if (replyToMessageId && !text) {
+    throw new Error('--reply-to 需要配合 --text 使用。');
+  }
+
+  const rawUserId = parsed.values.get('--user-id')?.trim();
+  const userIds = rawUserId
+    ? Array.from(new Set(rawUserId.split(',').map((item) => item.trim()).filter(Boolean)))
+    : undefined;
+  if (rawUserId !== undefined && (!userIds || userIds.length === 0)) {
+    throw new Error('--user-id 不能为空。');
+  }
+
+  const idempotencyKey = parsed.values.get('--idempotency-key')?.trim() || undefined;
+  return {
+    action: 'send',
+    target,
+    codelarkHome,
+    ...(messageId ? { messageId } : {}),
+    ...(text ? { text } : {}),
+    ...(userIds ? { userIds } : {}),
+    ...(replyToMessageId ? { replyToMessageId } : {}),
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+  };
+}
+
+export function formatUrgentResult(
+  target: Pick<DiscoveredBridgeSession, 'bridgeSessionId' | 'chatName'>,
+  result: UrgentMessageResult,
+): string {
+  return JSON.stringify({
+    ok: true,
+    target: target.bridgeSessionId,
+    chat_name: target.chatName,
+    message_id: result.messageId,
+    user_ids: result.userIds,
+    sent_message: result.sentMessage,
+    rate_limit: {
+      minute_used: result.rateLimit.minuteUsed,
+      minute_limit: result.rateLimit.minuteLimit,
+      hour_used: result.rateLimit.hourUsed,
+      hour_limit: result.rateLimit.hourLimit,
+      ...(result.rateLimit.nextAvailableAt ? { next_available_at: result.rateLimit.nextAvailableAt } : {}),
+    },
+  }) + '\n';
+}
+
+async function runUrgentCommand(args: string[]): Promise<void> {
+  if (args.includes('-h') || args.includes('--help')) {
+    process.stdout.write(buildUrgentHelpText());
+    return;
+  }
+  const command = parseUrgentArgs(args);
+  if (command.action === 'status') {
+    const rateLimit = await readBridgeUrgentStatus({ codelarkHome: command.codelarkHome });
+    if (command.json) {
+      process.stdout.write(JSON.stringify({
+        ok: true,
+        rate_limit: {
+          minute_used: rateLimit.minuteUsed,
+          minute_limit: rateLimit.minuteLimit,
+          hour_used: rateLimit.hourUsed,
+          hour_limit: rateLimit.hourLimit,
+          ...(rateLimit.nextAvailableAt ? { next_available_at: rateLimit.nextAvailableAt } : {}),
+        },
+      }, null, 2) + '\n');
+    } else {
+      process.stdout.write([
+        `1 分钟加急使用: ${rateLimit.minuteUsed}/${rateLimit.minuteLimit}`,
+        `1 小时加急使用: ${rateLimit.hourUsed}/${rateLimit.hourLimit}`,
+        ...(rateLimit.nextAvailableAt ? [`下次可用时间: ${rateLimit.nextAvailableAt}`] : []),
+      ].join('\n') + '\n');
+    }
+    return;
+  }
+  const { target, result } = await deliverUrgentMessageToSession({
+    target: command.target,
+    codelarkHome: command.codelarkHome,
+    messageId: command.messageId,
+    userIds: command.userIds,
+    text: command.text,
+    replyToMessageId: command.replyToMessageId,
+    idempotencyKey: command.idempotencyKey,
+  });
+  process.stdout.write(formatUrgentResult(target, result));
 }
 
 export function buildMonitorHelpText(): string {
@@ -833,6 +1005,11 @@ async function main(argv = process.argv.slice(2)): Promise<void> {
 
     case 'send': {
       await runSendCommand(parsed.args);
+      return;
+    }
+
+    case 'urgent': {
+      await runUrgentCommand(parsed.args);
       return;
     }
 

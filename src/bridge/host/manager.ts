@@ -311,7 +311,15 @@ import type {
   CreateConditionMonitorRequest,
   ManualInputRequest,
   PlatformMessageRequest,
+  PlatformMessageResult,
+  UrgentMessageRequest,
+  UrgentMessageResult,
 } from '../control/contracts.js';
+import {
+  UrgentRateLimiter,
+  urgentRateLimitStatePath,
+  type UrgentRateLimitSnapshot,
+} from '../control/urgent-rate-limiter.js';
 import { deliverManualInput } from '../control/service-discovery.js';
 import { claimAgentInputReceipt } from '../control/agent-input-receipts.js';
 import {
@@ -1475,7 +1483,7 @@ export async function receiveAgentInput(request: AgentInputRequest): Promise<voi
   });
 }
 
-export async function sendPlatformMessage(request: PlatformMessageRequest): Promise<void> {
+export async function sendPlatformMessage(request: PlatformMessageRequest): Promise<PlatformMessageResult> {
   const { store } = getBridgeContext();
   const binding = store.listChannelChats().find((candidate) => candidate.id === request.targetInternalChatId);
   if (!binding) throw new Error(`目标群聊不存在：${request.targetInternalChatId}`);
@@ -1499,6 +1507,112 @@ export async function sendPlatformMessage(request: PlatformMessageRequest): Prom
     dedupKey: idempotencyKey ? `platform-message:${idempotencyKey}` : undefined,
   });
   if (!result.ok) throw new Error(result.error || '平台消息发送失败');
+  return result.messageId ? { messageId: result.messageId } : {};
+}
+
+const urgentRateLimiters = new Map<string, UrgentRateLimiter>();
+
+function getUrgentRateLimiter(): UrgentRateLimiter {
+  const home = path.resolve(process.env.CODELARK_HOME || CODELARK_HOME);
+  let limiter = urgentRateLimiters.get(home);
+  if (!limiter) {
+    limiter = new UrgentRateLimiter({ stateFilePath: urgentRateLimitStatePath(home) });
+    urgentRateLimiters.set(home, limiter);
+  }
+  return limiter;
+}
+
+export function getUrgentRateLimitStatus(): UrgentRateLimitSnapshot {
+  return getUrgentRateLimiter().getSnapshot();
+}
+
+export async function sendUrgentMessage(request: UrgentMessageRequest): Promise<UrgentMessageResult> {
+  const { store } = getBridgeContext();
+  const binding = store.listChannelChats().find((candidate) => candidate.id === request.targetInternalChatId);
+  if (!binding) throw new Error(`目标群聊不存在：${request.targetInternalChatId}`);
+  const adapter = getState().adapters.get(binding.channelType);
+  if (!adapter?.isRunning()) throw new Error(`目标群聊通道未运行：${binding.channelType}`);
+  if (!adapter.urgentMessage) {
+    throw new Error(`当前通道不支持消息加急：${binding.channelType}`);
+  }
+  const session = store.getSession(binding.bridgeSessionId);
+  const address = channelAddressFromBinding({
+    ...binding,
+    chatDisplayName: session?.name,
+  });
+
+  const requestedUsers = Array.isArray(request.userIds)
+    ? Array.from(new Set(request.userIds.map((id) => id.trim()).filter(Boolean)))
+    : [];
+  let targetUserIds = requestedUsers;
+  if (targetUserIds.length === 0 && binding.chatUserId?.trim()) {
+    targetUserIds = [binding.chatUserId.trim()];
+  }
+  if (targetUserIds.length === 0 && adapter.resolveUrgentUserIds) {
+    targetUserIds = await adapter.resolveUrgentUserIds(binding.chatId);
+  }
+  if (targetUserIds.length === 0) {
+    throw new Error('无法自动确定加急接收人的飞书 open_id，请通过 --user-id <ou_...> 指定，或先在目标会话发送一条消息。');
+  }
+
+  const limiter = getUrgentRateLimiter();
+  const { value, rateLimit } = await limiter.runWithQuota({
+    idempotencyKey: request.idempotencyKey,
+    execute: async () => {
+      let targetMessageId = request.messageId?.trim() || '';
+      let sentMessage = false;
+
+      if (!targetMessageId && request.text?.trim()) {
+        const alertText = request.text.trim();
+        const delivered = await deliver(adapter, {
+          address,
+          text: alertText,
+          parseMode: 'Markdown',
+          replyToMessageId: request.replyToMessageId,
+          startNewThread: !request.replyToMessageId,
+          richCard: {
+            title: '⚠️ 需要您审批 / 确认',
+            template: 'orange',
+            sections: [{ markdown: alertText }],
+          },
+        }, {
+          sessionId: binding.bridgeSessionId,
+        });
+        if (!delivered.ok || !delivered.messageId) {
+          throw new Error(delivered.error || '发送加急提醒消息失败（未返回 message_id）');
+        }
+        targetMessageId = delivered.messageId;
+        sentMessage = true;
+      }
+
+      if (!targetMessageId) {
+        const pendingLinks = store.listPendingPermissionLinksByChat(binding.chatId);
+        targetMessageId = pendingLinks[pendingLinks.length - 1]?.messageId?.trim()
+          || adapter.getStructuredStreamingUiMessageId?.(binding.chatId)?.trim()
+          || adapter.getLatestOutboundMessageId?.(binding.chatId)?.trim()
+          || '';
+      }
+
+      if (!targetMessageId) {
+        throw new Error('当前会话暂无可加急的机器人消息，请传入 --message-id <om_...> 或 --text <提醒内容>。');
+      }
+
+      const urgentResult = await adapter.urgentMessage!(binding.chatId, targetMessageId, targetUserIds);
+      if (!urgentResult.ok) {
+        throw new Error(urgentResult.error || '飞书消息加急失败');
+      }
+      return {
+        messageId: urgentResult.messageId || targetMessageId,
+        userIds: targetUserIds,
+        sentMessage,
+      };
+    },
+  });
+
+  return {
+    ...value,
+    rateLimit,
+  };
 }
 
 export function createConditionMonitor(request: CreateConditionMonitorRequest): ConditionMonitorTask {

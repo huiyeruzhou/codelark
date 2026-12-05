@@ -16,7 +16,11 @@ import type {
   DiscoveredBridgeSession,
   ManualInputRequest,
   PlatformMessageRequest,
+  PlatformMessageResult,
+  UrgentMessageRequest,
+  UrgentMessageResult,
 } from './contracts.js';
+import { UrgentRateLimitError, type UrgentRateLimitSnapshot } from './urgent-rate-limiter.js';
 
 export interface BridgeServiceDescriptor {
   version: 1;
@@ -39,7 +43,9 @@ export interface BridgeControlHandlers {
   runtimeStatus?(): BridgeRuntimeStatus;
   receiveInput(request: ManualInputRequest): Promise<boolean | void> | boolean | void;
   sendAgentInput?(request: AgentInputRequest): Promise<void> | void;
-  sendPlatformMessage?(request: PlatformMessageRequest): Promise<void> | void;
+  sendPlatformMessage?(request: PlatformMessageRequest): Promise<PlatformMessageResult | void> | PlatformMessageResult | void;
+  urgentMessage?(request: UrgentMessageRequest): Promise<UrgentMessageResult> | UrgentMessageResult;
+  urgentStatus?(): UrgentRateLimitSnapshot;
   conditionMonitors?: ConditionMonitorControlHandlers;
 }
 
@@ -158,6 +164,22 @@ function isPlatformMessageRequest(value: unknown): value is PlatformMessageReque
     && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string');
 }
 
+function isUrgentMessageRequest(value: unknown): value is UrgentMessageRequest {
+  if (!value || typeof value !== 'object') return false;
+  const request = value as Partial<UrgentMessageRequest>;
+  if (typeof request.targetInternalChatId !== 'string' || !request.targetInternalChatId.trim()) {
+    return false;
+  }
+  if (request.messageId !== undefined && typeof request.messageId !== 'string') return false;
+  if (request.text !== undefined && typeof request.text !== 'string') return false;
+  if (request.replyToMessageId !== undefined && typeof request.replyToMessageId !== 'string') return false;
+  if (request.idempotencyKey !== undefined && typeof request.idempotencyKey !== 'string') return false;
+  if (request.userIds !== undefined && (!Array.isArray(request.userIds) || request.userIds.some((id) => typeof id !== 'string'))) {
+    return false;
+  }
+  return true;
+}
+
 function isCreateConditionMonitorRequest(value: unknown): value is CreateConditionMonitorRequest {
   if (!value || typeof value !== 'object') return false;
   const request = value as Partial<CreateConditionMonitorRequest>;
@@ -239,8 +261,50 @@ export async function startBridgeControlService(options: {
           respond(response, 400, { ok: false, error: 'invalid platform message request' });
           return;
         }
-        await options.handlers.sendPlatformMessage(body);
-        respond(response, 200, { ok: true, sent: true });
+        const delivered = await options.handlers.sendPlatformMessage(body);
+        const messageId = delivered && typeof delivered === 'object' ? delivered.messageId : undefined;
+        respond(response, 200, { ok: true, sent: true, ...(messageId ? { messageId } : {}) });
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/urgent') {
+        if (!options.handlers.urgentMessage) {
+          respond(response, 404, { ok: false, error: 'urgent message delivery is unavailable' });
+          return;
+        }
+        const body = await readJsonBody(request);
+        if (!isUrgentMessageRequest(body)) {
+          respond(response, 400, { ok: false, error: 'invalid urgent message request' });
+          return;
+        }
+        try {
+          const result = await options.handlers.urgentMessage(body);
+          respond(response, 200, { ok: true, ...result });
+        } catch (error) {
+          if (error instanceof UrgentRateLimitError) {
+            respond(response, 429, {
+              ok: false,
+              error: error.message,
+              code: error.code,
+              reason: error.reason,
+              retryAfterMs: error.retryAfterMs,
+              retryAfterSeconds: error.retryAfterSeconds,
+              minuteUsed: error.minuteUsed,
+              minuteLimit: error.minuteLimit,
+              hourUsed: error.hourUsed,
+              hourLimit: error.hourLimit,
+            });
+            return;
+          }
+          throw error;
+        }
+        return;
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/urgent/status') {
+        if (!options.handlers.urgentStatus) {
+          respond(response, 404, { ok: false, error: 'urgent status is unavailable' });
+          return;
+        }
+        respond(response, 200, { ok: true, rateLimit: options.handlers.urgentStatus() });
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/condition-monitors') {
@@ -340,8 +404,23 @@ async function requestDescriptor<T>(
     headers: { ...init?.headers, authorization: `Bearer ${descriptor.token}` },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const payload = await response.json() as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error || `bridge control request failed (${response.status})`);
+  const payload = await response.json() as T & {
+    error?: string;
+    code?: string;
+    reason?: string;
+    retryAfterMs?: number;
+    retryAfterSeconds?: number;
+  };
+  if (!response.ok) {
+    const err = new Error(payload.error || `bridge control request failed (${response.status})`);
+    if (payload.code) (err as Error & { code?: string }).code = payload.code;
+    if (payload.reason) (err as Error & { reason?: string }).reason = payload.reason;
+    if (typeof payload.retryAfterMs === 'number') (err as Error & { retryAfterMs?: number }).retryAfterMs = payload.retryAfterMs;
+    if (typeof payload.retryAfterSeconds === 'number') {
+      (err as Error & { retryAfterSeconds?: number }).retryAfterSeconds = payload.retryAfterSeconds;
+    }
+    throw err;
+  }
   return payload;
 }
 
@@ -586,14 +665,14 @@ export async function deliverPlatformMessageToSession(options: {
   callerTmuxSession?: string;
   separateMessage?: boolean;
   replyToMessageId?: string;
-}): Promise<DiscoveredBridgeSession> {
+}): Promise<DiscoveredBridgeSession & { messageId?: string }> {
   const target = await resolveBridgeSessionTarget(options);
   if (!options.separateMessage && ['text', 'post'].includes(options.platformMessage.msgType)
     && options.callerTmuxSession === `clk-cursor-${target.bridgeSessionId}`) {
     throw new Error('当前群的普通回答已由 CodeLark 自动同步到对话卡片，请直接回复正文，不要调用 send message 补发。仅当用户明确要求独立消息时才使用 --separate-message；读取群历史失败不代表卡片发送失败。');
   }
   const descriptor = descriptorForSession(target, options.discoveryDirectory);
-  await requestDescriptor(descriptor, '/v1/platform-message', {
+  const payload = await requestDescriptor<{ ok: boolean; sent: boolean; messageId?: string }>(descriptor, '/v1/platform-message', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -603,7 +682,58 @@ export async function deliverPlatformMessageToSession(options: {
       idempotencyKey: options.idempotencyKey,
     }),
   }, 15_000);
-  return target;
+  return payload.messageId ? { ...target, messageId: payload.messageId } : target;
+}
+
+export async function deliverUrgentMessageToSession(options: {
+  target: string | ManualInputTargetSelector;
+  codelarkHome?: string;
+  messageId?: string;
+  userIds?: string[];
+  text?: string;
+  replyToMessageId?: string;
+  idempotencyKey?: string;
+  discoveryDirectory?: string;
+}): Promise<{ target: DiscoveredBridgeSession; result: UrgentMessageResult }> {
+  const target = await resolveBridgeSessionTarget({
+    target: options.target,
+    codelarkHome: options.codelarkHome,
+    discoveryDirectory: options.discoveryDirectory,
+  });
+  const descriptor = descriptorForSession(target, options.discoveryDirectory);
+  const payload = await requestDescriptor<{ ok: boolean } & UrgentMessageResult>(descriptor, '/v1/urgent', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      targetInternalChatId: target.internalChatId,
+      ...(options.messageId ? { messageId: options.messageId } : {}),
+      ...(options.userIds?.length ? { userIds: options.userIds } : {}),
+      ...(options.text ? { text: options.text } : {}),
+      ...(options.replyToMessageId ? { replyToMessageId: options.replyToMessageId } : {}),
+      ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+    }),
+  }, 15_000);
+  return {
+    target,
+    result: {
+      messageId: payload.messageId,
+      userIds: payload.userIds,
+      sentMessage: payload.sentMessage,
+      rateLimit: payload.rateLimit,
+    },
+  };
+}
+
+export async function readBridgeUrgentStatus(options: {
+  codelarkHome?: string;
+  discoveryDirectory?: string;
+} = {}): Promise<UrgentRateLimitSnapshot> {
+  const descriptor = descriptorForHome(options.codelarkHome, options.discoveryDirectory);
+  const payload = await requestDescriptor<{ ok: boolean; rateLimit: UrgentRateLimitSnapshot }>(
+    descriptor,
+    '/v1/urgent/status',
+  );
+  return payload.rateLimit;
 }
 
 export async function createRemoteConditionMonitor(options: {

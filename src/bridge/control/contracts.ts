@@ -1,5 +1,6 @@
 import type { ManualInputTargetSelector, OutboundPlatformMessage } from '../../domain/index.js';
 import type { ConditionMonitorTask } from '../automation/condition-monitors.js';
+import type { UrgentRateLimitSnapshot } from './urgent-rate-limiter.js';
 
 export interface DiscoveredBridgeSession {
   codelarkHome: string;
@@ -53,6 +54,26 @@ export interface PlatformMessageRequest {
   replyToMessageId?: string;
   platformMessage: OutboundPlatformMessage;
   idempotencyKey?: string;
+}
+
+export interface PlatformMessageResult {
+  messageId?: string;
+}
+
+export interface UrgentMessageRequest {
+  targetInternalChatId: string;
+  messageId?: string;
+  userIds?: string[];
+  text?: string;
+  replyToMessageId?: string;
+  idempotencyKey?: string;
+}
+
+export interface UrgentMessageResult {
+  messageId: string;
+  userIds: string[];
+  sentMessage: boolean;
+  rateLimit: UrgentRateLimitSnapshot;
 }
 
 export interface CreateConditionMonitorRequest {

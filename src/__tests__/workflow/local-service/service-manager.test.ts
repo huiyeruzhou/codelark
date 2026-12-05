@@ -551,7 +551,7 @@ describe('service-manager Codex skill integration', () => {
     startupProjection.config.channels = [];
     try {
       await assert.rejects(startBridge({ startupProjection }), /未配置任何通道/u);
-      for (const name of ['codelark', 'condition-monitor']) {
+      for (const name of ['codelark', 'codelark-urgent', 'condition-monitor']) {
         assert.equal(fs.readFileSync(path.join(skillsDir, name, 'SKILL.md'), 'utf8'),
           fs.readFileSync(path.join(process.cwd(), 'skills', name, 'SKILL.md'), 'utf8'));
       }
@@ -588,6 +588,7 @@ describe('service-manager Codex skill integration', () => {
       const names = result.skills.map((skill) => skill.name).sort();
       assert.deepEqual(names, [
         'codelark',
+        'codelark-urgent',
         'condition-monitor',
       ]);
       assert.deepEqual(result.externalSkills.map((skill) => skill.name), ['lark-doc']);
@@ -614,12 +615,13 @@ describe('service-manager Codex skill integration', () => {
 
     try {
       const result = await installCodexIntegration({
-        skillNames: ['codelark', 'condition-monitor', 'lark-doc'],
+        skillNames: ['codelark', 'codelark-urgent', 'condition-monitor', 'lark-doc'],
         externalSkillRunner: fakeExternalSkillRunner,
       });
-      assert.deepEqual(result.skills.map((skill) => skill.name), ['codelark', 'condition-monitor']);
+      assert.deepEqual(result.skills.map((skill) => skill.name), ['codelark', 'codelark-urgent', 'condition-monitor']);
       assert.deepEqual(result.externalSkills.map((skill) => skill.name), ['lark-doc']);
       assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'codelark', 'SKILL.md')), true);
+      assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'codelark-urgent', 'SKILL.md')), true);
       assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'condition-monitor', 'SKILL.md')), true);
       assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'codelark-question', 'SKILL.md')), false);
       assert.equal(isCodexIntegrationInstalled(), true);

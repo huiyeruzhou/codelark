@@ -2479,6 +2479,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private botIds = new Set<string>();
   /** Track last incoming message ID per chat for replying with streaming cards. */
   private lastIncomingMessageId = new Map<string, string>();
+  /** Track last bot outbound message ID per chat for urgent notifications. */
+  private lastOutboundMessageIdByChat = new Map<string, string>();
   /** Background Typing reaction additions, awaited only by the outbound cleanup worker. */
   private cloudDocumentTypingReactionAdds = new Map<string, Promise<boolean>>();
   /** Active streaming card state per stream key. */
@@ -3004,6 +3006,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     // Clear state
     this.seenMessageIds.clear();
     this.lastIncomingMessageId.clear();
+    this.lastOutboundMessageIdByChat.clear();
 
     console.log('[feishu-adapter] Stopped');
   }
@@ -6634,6 +6637,128 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
   }
 
+  override getLatestOutboundMessageId(chatId: string): string | null {
+    const tracked = this.lastOutboundMessageIdByChat.get(chatId);
+    if (tracked) return tracked;
+    let fallback: string | null = null;
+    for (const card of this.activeCards.values()) {
+      if (card.chatId === chatId && card.messageId) {
+        fallback = card.messageId;
+      }
+    }
+    return fallback;
+  }
+
+  override async resolveUrgentUserIds(chatId: string): Promise<string[]> {
+    const config = this.customerServiceConfig();
+    const configuredUsers = (config.allowedUsers || []).map((id) => id.trim()).filter(Boolean);
+    if (configuredUsers.length > 0) return Array.from(new Set(configuredUsers));
+
+    const controlUsers = (config.customerServiceControlUsers || []).map((id) => id.trim()).filter(Boolean);
+    if (controlUsers.length > 0) return Array.from(new Set(controlUsers));
+
+    if (!this.botCreatorOpenId && this.restClient?.application?.application?.get && Date.now() >= this.botCreatorRetryAt) {
+      this.botCreatorRetryAt = Date.now() + 60_000;
+      try {
+        const payload = await this.withFeishuRequestTimeout(this.channelType, 'application.get:creator-for-urgent', async () => {
+          const result = await this.restClient!.application.application.get({
+            path: { app_id: 'me' },
+            params: { lang: 'zh_cn', user_id_type: 'open_id' },
+          });
+          return { code: result.code, data: { app: { app_id: result.data?.app?.app_id, creator_id: result.data?.app?.creator_id } } };
+        }, 10_000);
+        this.botCreatorOpenId = readFeishuAppCreator(payload, this.appId);
+      } catch { /* best effort */ }
+    }
+    if (this.botCreatorOpenId) return [this.botCreatorOpenId];
+
+    const physicalChatId = parseTopicConversationId(chatId)?.chatId || chatId;
+    if (this.restClient?.im?.chat?.get && physicalChatId.startsWith('oc_')) {
+      try {
+        const res = await this.withFeishuRequestTimeout<{ code?: number; data?: { owner_id?: string } }>(
+          chatId,
+          'im.chat.get:urgent-owner',
+          () => this.restClient!.im.chat.get({
+            path: { chat_id: physicalChatId },
+            params: { user_id_type: 'open_id' },
+          }),
+          10_000,
+        );
+        const ownerId = typeof res?.data?.owner_id === 'string' ? res.data.owner_id.trim() : '';
+        if (ownerId) return [ownerId];
+      } catch { /* best effort */ }
+    }
+    return [];
+  }
+
+  private urgentPermissionAuthUrl(): string {
+    const appId = this.appId || this.botOpenId || '';
+    const host = this.site === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+    return appId
+      ? `${host}/app/${encodeURIComponent(appId)}/auth?q=im%3Amessage.urgent&op_from=openapi&token_type=tenant`
+      : `${host}/app/`;
+  }
+
+  override async urgentMessage(chatId: string, messageId: string, userIds: string[]): Promise<SendResult> {
+    const urgentApi = (this.restClient as any)?.im?.message?.urgentApp;
+    if (!urgentApi) {
+      return { ok: false, messageId, error: 'Feishu urgentApp API is not available' };
+    }
+    const cleanUserIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+    if (!messageId.trim()) {
+      return { ok: false, error: '加急失败：缺少目标消息 ID (message_id)。' };
+    }
+    if (cleanUserIds.length === 0) {
+      return { ok: false, messageId, error: '加急失败：缺少接收人 open_id。' };
+    }
+    try {
+      const res = await this.withFeishuRequestTimeout<{
+        code?: number;
+        msg?: string;
+        data?: { invalid_user_id_list?: string[] };
+      }>(chatId, 'im.message.urgentApp', () => urgentApi({
+        path: { message_id: messageId },
+        params: { user_id_type: 'open_id' },
+        data: { user_id_list: cleanUserIds },
+      }));
+      const apiError = feishuApiErrorFromResponse(res, 'im.message.urgentApp');
+      if (apiError) {
+        const code = feishuErrorCode(res);
+        const summary = feishuErrorSummary(res, apiError.message);
+        if (code === 99991672) {
+          return {
+            ok: false,
+            messageId,
+            error: `飞书应用缺少加急权限 im:message.urgent（code=99991672）。请开通并发布版本：${this.urgentPermissionAuthUrl()}；原始错误：${summary}`,
+          };
+        }
+        return { ok: false, messageId, error: summary };
+      }
+      const invalidUsers = Array.isArray(res?.data?.invalid_user_id_list)
+        ? res.data.invalid_user_id_list.filter(Boolean)
+        : [];
+      if (invalidUsers.length >= cleanUserIds.length) {
+        return {
+          ok: false,
+          messageId,
+          error: `飞书加急未送达：接收人不在当前会话或 ID 无效（invalid_user_id_list: ${invalidUsers.join(', ')}）`,
+        };
+      }
+      return { ok: true, messageId };
+    } catch (err) {
+      const code = feishuErrorCode(err);
+      const summary = feishuErrorSummary(err, 'Urgent message failed');
+      if (code === 99991672) {
+        return {
+          ok: false,
+          messageId,
+          error: `飞书应用缺少加急权限 im:message.urgent（code=99991672）。请开通并发布版本：${this.urgentPermissionAuthUrl()}；原始错误：${summary}`,
+        };
+      }
+      return { ok: false, messageId, error: summary };
+    }
+  }
+
   private getOpenApiBaseUrl(): string {
     return feishuSiteToApiBaseUrl(this.site);
   }
@@ -7076,16 +7201,20 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const topic = parseTopicConversationId(chatId);
     const targetMessageId = topic?.rootMessageId || replyToMessageId;
     const data = { msg_type: msgType, content, ...(uuid ? { uuid } : {}) };
-    if (targetMessageId) {
-      return this.withFeishuRequestTimeout(chatId, `im.message.reply:${msgType}`, () => this.restClient!.im.message.reply({
-        path: { message_id: targetMessageId },
-        data: { ...data, ...(topic || (replyInThread ?? this.isThreadReplyChat(chatId)) ? { reply_in_thread: true } : {}) },
-      }));
+    const res = targetMessageId
+      ? await this.withFeishuRequestTimeout(chatId, `im.message.reply:${msgType}`, () => this.restClient!.im.message.reply({
+          path: { message_id: targetMessageId },
+          data: { ...data, ...(topic || (replyInThread ?? this.isThreadReplyChat(chatId)) ? { reply_in_thread: true } : {}) },
+        }))
+      : await this.withFeishuRequestTimeout(chatId, `im.message.create:${msgType}`, () => this.restClient!.im.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: { ...data, receive_id: chatId },
+        }));
+    const sentMessageId = (res as { data?: { message_id?: unknown } } | undefined)?.data?.message_id;
+    if (typeof sentMessageId === 'string' && sentMessageId.trim()) {
+      this.lastOutboundMessageIdByChat.set(chatId, sentMessageId.trim());
     }
-    return this.withFeishuRequestTimeout(chatId, `im.message.create:${msgType}`, () => this.restClient!.im.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: { ...data, receive_id: chatId },
-    }));
+    return res;
   }
 
   private async sendStructuredMessage(

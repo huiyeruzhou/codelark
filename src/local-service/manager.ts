@@ -1200,6 +1200,12 @@ export const BUNDLED_CODEX_SKILLS: BundledCodexSkill[] = [
     sourceDir: path.join(packageRoot, 'skills', PRIMARY_CODEX_SKILL_NAME),
   },
   {
+    name: 'codelark-urgent',
+    label: 'CodeLark 权限审批加急',
+    description: '发现需要用户审批权限或阻塞确认时，通过带限流的 codelark urgent 命令行发飞书加急提醒。',
+    sourceDir: path.join(packageRoot, 'skills', 'codelark-urgent'),
+  },
+  {
     name: 'condition-monitor',
     label: 'Condition Monitor',
     description: '外部条件满足时向指定 CodeLark 群聊或 Agent 只发送一次消息。',
@@ -1236,6 +1242,7 @@ export const INSTALLABLE_SKILLS = [
 
 const REQUIRED_CODEX_SKILL_NAMES = [
   PRIMARY_CODEX_SKILL_NAME,
+  'codelark-urgent',
   'condition-monitor',
 ] as const;
 

@@ -12,11 +12,14 @@ import {
   deliverAgentInputFromSession,
   deliverManualInput,
   deliverPlatformMessageToSession,
+  deliverUrgentMessageToSession,
   discoverBridgeSessions,
   listRemoteConditionMonitors,
+  readBridgeUrgentStatus,
   startBridgeControlService,
   type BridgeControlService,
 } from '../../../bridge/control/service-discovery.js';
+import { UrgentRateLimitError } from '../../../bridge/control/urgent-rate-limiter.js';
 import { formatAgentSourceXml, listDiscoveredBridgeSessions } from '../../../bridge/control/session-catalog.js';
 import type { BridgeStore, BridgeSession } from '../../../domain/index.js';
 
@@ -454,6 +457,99 @@ describe('bridge control service', () => {
         discoveryDirectory: directory,
       }),
       /目标 Bridge 暂时无法访问/u,
+    );
+  });
+
+  it('delivers urgent messages, returns messageId for platform messages, and surfaces 429 rate-limit metadata', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-urgent-control-test-'));
+    roots.push(root);
+    const directory = path.join(root, 'discovery');
+    const home = path.join(root, 'home');
+    let urgentCount = 0;
+
+    services.push(await startBridgeControlService({
+      codelarkHome: home,
+      runId: 'run-urgent',
+      discoveryDirectory: directory,
+      handlers: {
+        listSessions: () => [{
+          codelarkHome: home,
+          internalChatId: 'internal-1',
+          platformChatId: 'oc_1',
+          bridgeSessionId: 'bridge-1',
+          chatName: '审批群',
+          agentName: 'kasumi',
+          channelType: 'feishu',
+          runtime: 'codex',
+          runtimeStatus: 'idle',
+        }],
+        receiveInput: () => {},
+        sendPlatformMessage: () => ({ messageId: 'om_platform_1' }),
+        urgentMessage: (request) => {
+          urgentCount += 1;
+          if (urgentCount > 1) {
+            throw new UrgentRateLimitError({
+              reason: 'minute_limit',
+              retryAfterMs: 42_000,
+              minuteUsed: 1,
+              minuteLimit: 1,
+              hourUsed: 1,
+              hourLimit: 10,
+            });
+          }
+          return {
+            messageId: request.messageId || 'om_auto_1',
+            userIds: request.userIds || ['ou_user_1'],
+            sentMessage: Boolean(request.text),
+            rateLimit: {
+              minuteUsed: 1,
+              minuteLimit: 1,
+              hourUsed: 1,
+              hourLimit: 10,
+            },
+          };
+        },
+        urgentStatus: () => ({
+          minuteUsed: urgentCount,
+          minuteLimit: 1,
+          hourUsed: urgentCount,
+          hourLimit: 10,
+        }),
+      },
+    }));
+
+    const sentPlatform = await deliverPlatformMessageToSession({
+      target: 'bridge-1',
+      platformMessage: { msgType: 'interactive', content: { header: { template: 'blue' } } },
+      discoveryDirectory: directory,
+    });
+    assert.equal(sentPlatform.messageId, 'om_platform_1');
+
+    const urgentOk = await deliverUrgentMessageToSession({
+      target: 'bridge-1',
+      messageId: 'om_platform_1',
+      discoveryDirectory: directory,
+    });
+    assert.equal(urgentOk.result.messageId, 'om_platform_1');
+    assert.deepEqual(urgentOk.result.userIds, ['ou_user_1']);
+    assert.equal(urgentOk.result.rateLimit.minuteUsed, 1);
+
+    const status = await readBridgeUrgentStatus({ codelarkHome: home, discoveryDirectory: directory });
+    assert.equal(status.hourUsed, 1);
+    assert.equal(status.hourLimit, 10);
+
+    await assert.rejects(
+      deliverUrgentMessageToSession({
+        target: 'bridge-1',
+        discoveryDirectory: directory,
+      }),
+      (err: Error & { code?: string; reason?: string; retryAfterSeconds?: number }) => {
+        assert.equal(err.code, 'URGENT_RATE_LIMITED');
+        assert.equal(err.reason, 'minute_limit');
+        assert.equal(err.retryAfterSeconds, 42);
+        assert.match(err.message, /1 分钟内最多加急 1 次/u);
+        return true;
+      },
     );
   });
 });

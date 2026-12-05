@@ -203,6 +203,8 @@ async function main(): Promise<void> {
       receiveInput: bridgeManager.receiveManualInput,
       sendAgentInput: bridgeManager.receiveAgentInput,
       sendPlatformMessage: bridgeManager.sendPlatformMessage,
+      urgentMessage: bridgeManager.sendUrgentMessage,
+      urgentStatus: bridgeManager.getUrgentRateLimitStatus,
       conditionMonitors: {
         create: bridgeManager.createConditionMonitor,
         list: bridgeManager.listConditionMonitors,

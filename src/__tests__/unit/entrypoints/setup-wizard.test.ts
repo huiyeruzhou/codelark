@@ -432,6 +432,7 @@ test('documents Feishu setup permissions required by bridge and doc-to-chat', ()
 
   for (const scope of [
     'im:message:send_as_bot',
+    'im:message.urgent',
     'im:message:update',
     'im:message.reactions:write_only',
     'im:message.pins:write_only',

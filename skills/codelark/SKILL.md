@@ -1,6 +1,6 @@
 ---
 name: codelark
-description: Use when an agent runs through CodeLark and needs to send Feishu/Lark messages or local files, ask the user with a card, create /every or /then automation cards, inspect available CodeLark chats, or send ordinary input to another CodeLark-managed agent.
+description: Use when an agent runs through CodeLark and needs to send Feishu/Lark messages or local files, ask the user with a card, create /every or /then automation cards, inspect available CodeLark chats, send ordinary input to another CodeLark-managed agent, or trigger rate-limited Feishu urgent buzz notifications when permission approval is required.
 ---
 
 # CodeLark
@@ -77,6 +77,18 @@ Use `<clk-ask>` when the user must choose, confirm, approve, or provide one shor
 ```
 
 Keep options short, mutually exclusive, and at most eight. Do not use a card when an ordinary text question is enough.
+
+## Urgent notifications for permission approvals
+
+When a task requires the user to approve permissions, confirm a sensitive operation, or authorize a blocked step, use the public `codelark urgent` CLI (see also `$codelark-urgent`). Do not use urgent buzzes for ordinary progress updates or completed answers.
+
+```bash
+codelark urgent --target "<target>" --home "<codelark_home>"
+codelark urgent --target "<target>" --home "<codelark_home>" --text "需要您审批权限：<原因>"
+```
+
+- Without `--message-id` or `--text`, `codelark urgent` automatically buzzes the latest pending permission card or active conversation card in that chat for the current user (`--user-id` optional).
+- Strict persistent rate limit enforced by CodeLark Bridge: **at most 1 urgent per minute and 10 per hour**. On rate-limit errors, do not retry in a loop or spam separate messages; wait or continue normal reporting.
 
 ## Create automation cards
 

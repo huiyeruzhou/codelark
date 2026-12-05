@@ -1,0 +1,4 @@
+interface:
+  display_name: "CodeLark Urgent"
+  short_description: "Send rate-limited Feishu urgent buzz alerts for permission approvals"
+  default_prompt: "Use $codelark-urgent to buzz the user when permission approval is required."

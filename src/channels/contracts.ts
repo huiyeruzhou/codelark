@@ -103,6 +103,9 @@ export abstract class BaseChannelAdapter {
   getGroupChatInfo?(_chatId: string): Promise<GroupChatInfo | null>;
   pinMessage?(_chatId: string, _messageId: string): Promise<SendResult>;
   unpinMessage?(_chatId: string, _messageId: string): Promise<SendResult>;
+  urgentMessage?(_chatId: string, _messageId: string, _userIds: string[]): Promise<SendResult>;
+  getLatestOutboundMessageId?(_chatId: string): string | null;
+  resolveUrgentUserIds?(_chatId: string): Promise<string[]>;
   addMessageReaction?(_messageId: string, _emojiType: string): Promise<string | null>;
   removeMessageReaction?(_messageId: string, _reactionId: string, _emojiType?: string): Promise<void>;
   startLargeFileUpload?(

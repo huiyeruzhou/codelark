@@ -12,12 +12,14 @@ import {
   buildMonitorHelpText,
   buildSendHelpText,
   buildSessionsHelpText,
+  buildUrgentHelpText,
   formatInstallSkillsRestartGuidance,
   formatRunSuccessMessage,
   formatRunningBridgePrompt,
   formatSendResult,
   formatSessionsJson,
   formatSessionsTable,
+  formatUrgentResult,
   isDirectCliRun,
   launchUiServerForRun,
   parseCliCommand,
@@ -25,6 +27,7 @@ import {
   parseMonitorArgs,
   parseSendArgs,
   parseSessionSelectorArgs,
+  parseUrgentArgs,
   resolveRunningBridgeStartAction,
 } from '../../../entrypoints/cli.js';
 
@@ -359,5 +362,70 @@ describe('cli entrypoint', () => {
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('parses urgent delivery and status commands with rate-limit guidance', () => {
+    assert.deepEqual(parseCliCommand(['urgent', '--target', 's1']), {
+      command: 'urgent',
+      args: ['--target', 's1'],
+    });
+    assert.deepEqual(parseUrgentArgs([
+      '--target', 'bridge-1', '--home', '/srv/home',
+      '--text', '需要您审批权限', '--user-id', 'ou_1, ou_2, ou_1',
+      '--reply-to', 'om_parent', '--idempotency-key', 'u-1',
+    ]), {
+      action: 'send',
+      target: 'bridge-1',
+      codelarkHome: '/srv/home',
+      text: '需要您审批权限',
+      userIds: ['ou_1', 'ou_2'],
+      replyToMessageId: 'om_parent',
+      idempotencyKey: 'u-1',
+    });
+    assert.deepEqual(parseUrgentArgs([
+      '--chat-name', '审批群', '--bot-name', 'kasumi', '--message-id', 'om_card_1',
+    ]), {
+      action: 'send',
+      target: { chatName: '审批群', botName: 'kasumi' },
+      codelarkHome: undefined,
+      messageId: 'om_card_1',
+    });
+    assert.deepEqual(parseUrgentArgs(['status', '--home', '/srv/home', '--json']), {
+      action: 'status',
+      codelarkHome: '/srv/home',
+      json: true,
+    });
+    assert.throws(() => parseUrgentArgs([]), /--target.*需要参数/u);
+    assert.throws(() => parseUrgentArgs(['--target', 'b1', '--message-id', 'om_1', '--text', 'hi']), /不能同时指定/u);
+    assert.throws(() => parseUrgentArgs(['--target', 'b1', '--reply-to', 'om_1']), /需要配合 --text/u);
+    assert.match(buildUrgentHelpText(), /1 分钟最多加急 1 次.*1 小时最多加急 10 次/u);
+    assert.match(buildCliHelpText(), /urgent/u);
+    assert.deepEqual(JSON.parse(formatUrgentResult({
+      bridgeSessionId: 'bridge-1',
+      chatName: '审批群',
+    }, {
+      messageId: 'om_card_1',
+      userIds: ['ou_1'],
+      sentMessage: false,
+      rateLimit: {
+        minuteUsed: 1,
+        minuteLimit: 1,
+        hourUsed: 2,
+        hourLimit: 10,
+      },
+    })), {
+      ok: true,
+      target: 'bridge-1',
+      chat_name: '审批群',
+      message_id: 'om_card_1',
+      user_ids: ['ou_1'],
+      sent_message: false,
+      rate_limit: {
+        minute_used: 1,
+        minute_limit: 1,
+        hour_used: 2,
+        hour_limit: 10,
+      },
+    });
   });
 });

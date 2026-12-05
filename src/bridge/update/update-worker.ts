@@ -124,7 +124,7 @@ export async function runGlobalUpdateWorker(options: {
   if (!fs.existsSync(cliPath)) throw new Error(`updated CodeLark CLI was not found at ${cliPath}`);
 
   console.log('[version-update] updating bundled CodeLark skills');
-  await run(process.execPath, [cliPath, 'install-skills', 'codelark', 'condition-monitor']);
+  await run(process.execPath, [cliPath, 'install-skills', 'codelark', 'codelark-urgent', 'condition-monitor']);
 
   console.log('[version-update] restarting CodeLark');
   await run(process.execPath, [cliPath, 'stop'], { allowFailure: true });

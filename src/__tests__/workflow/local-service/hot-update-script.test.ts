@@ -45,7 +45,7 @@ test('hot-update script dry-run validates cwd, node runtime, env paths, and safe
   assert.match(output, /\[hot-update\] npm test: planned/);
   assert.match(output, new RegExp(`\\[hot-update\\] global CLI sync: npm install --global --no-audit --no-fund ${projectRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(output, /\[hot-update\] restart: planned/);
-  assert.match(output, /bundled skills sync: .*install-skills codelark condition-monitor/);
+  assert.match(output, /bundled skills sync: .*install-skills codelark codelark-urgent condition-monitor/);
   assert.ok(output.indexOf('bundled skills sync:') < output.indexOf('[hot-update] restart: planned'));
   assert.doesNotMatch(output, /Dispatched CodeLark hot update/);
   assert.doesNotMatch(output, /\[hot-update\] started /);
@@ -158,7 +158,7 @@ test('hot-update stops before restart if bundled skill synchronization fails', a
       timeout: 30_000,
     }));
     assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)), [
-      ['install-skills', 'codelark', 'condition-monitor'],
+      ['install-skills', 'codelark', 'codelark-urgent', 'condition-monitor'],
     ]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
