@@ -218,26 +218,64 @@ export async function steerCursorAcpSession(sessionId: string, text: string, mes
     throw new Error(`Cursor 追加消息的投递状态尚未确认，未中断原轮或自动重发：${errorMessage(error)}`);
   }
   if (response.status === 'unavailable') return false;
-  if (['submitted', 'queued', 'delivered'].includes(response.status)) return true;
+  if (['submitted', 'queued', 'delivered', 'queuedForNextTurn'].includes(response.status)) return true;
   throw new Error(`Cursor 未确认接收追加消息（${response.status || 'unknown'}），未自动重发。`);
 }
 
-function cursorSteerUpdates(emit: (type: string, data: unknown) => void): (update: Record<string, any>) => boolean {
+function createCursorSteerTracker(emit: (type: string, data: unknown) => void) {
   const shown = new Set<string>();
-  return update => {
-    if (update.sessionUpdate !== 'codelark_steer_update') return false;
-    if (typeof update.id !== 'string' || typeof update.text !== 'string') return true;
-    if (['queued', 'delivered'].includes(update.state)) {
-      if (!shown.has(update.id)) {
-        shown.add(update.id);
-        emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+  const unsent = new Map<string, string>();
+  const deferredCancelled = new Map<string, string>();
+  return {
+    handle(update: Record<string, any>): boolean {
+      if (update.sessionUpdate !== 'codelark_steer_update') return false;
+      if (typeof update.id !== 'string' || typeof update.text !== 'string') return true;
+      if (['queued', 'delivered'].includes(update.state)) {
+        unsent.delete(update.id);
+        deferredCancelled.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        emit('status', { reasoning: update.state === 'delivered' ? 'Cursor 已接收追加指令，继续当前任务。' : '追加指令已进入当前轮次，等待 Cursor 接收。' });
+      } else if (update.state === 'queuedForNextTurn') {
+        deferredCancelled.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        unsent.set(update.id, update.text);
+        emit('status', { reasoning: 'Cursor 当前轮次已接近结束，追加指令将在本轮结束后自动接续执行。' });
+      } else if (update.state === 'cancelled') {
+        unsent.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        deferredCancelled.set(update.id, update.text);
+      } else if (['rejected', 'unconfirmed'].includes(update.state)) {
+        unsent.delete(update.id);
+        deferredCancelled.delete(update.id);
+        emit('history_item', { type: 'markdown', role: 'system',
+          content: `追加指令${update.state === 'rejected' ? '被 Cursor 拒绝' : '尚未确认送达'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
       }
-      emit('status', { reasoning: update.state === 'delivered' ? 'Cursor 已接收追加指令，继续当前任务。' : '追加指令已进入当前轮次，等待 Cursor 接收。' });
-    } else if (['rejected', 'cancelled', 'queuedForNextTurn', 'unconfirmed'].includes(update.state)) {
-      emit('history_item', { type: 'markdown', role: 'system',
-        content: `追加指令${update.state === 'rejected' ? '被 Cursor 拒绝' : update.state === 'cancelled' ? '已取消' : update.state === 'queuedForNextTurn' ? '未进入当前轮次，需作为下一条消息发送' : '尚未确认送达'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
-    }
-    return true;
+      return true;
+    },
+    consumeForContinuation(): string | undefined {
+      const items = [...unsent.values(), ...deferredCancelled.values()];
+      if (!items.length) return undefined;
+      unsent.clear();
+      deferredCancelled.clear();
+      return items.join('\n\n');
+    },
+    flushUnstarted(reason: string): void {
+      for (const text of [...deferredCancelled.values(), ...unsent.values()]) {
+        emit('history_item', { type: 'markdown', role: 'system',
+          content: `追加指令${reason}，未自动重发：\n\n${formatUserPromptForDisplay(text)}` });
+      }
+      unsent.clear();
+      deferredCancelled.clear();
+    },
   };
 }
 
@@ -597,7 +635,7 @@ export class CursorAcpProvider implements LLMProvider {
     return new ReadableStream<string>({
       async start(controller) {
         const emit = (type: string, data: unknown) => { if (!readerCanceled) controller.enqueue(sseEvent(type, data)); };
-        const steerUpdate = cursorSteerUpdates(emit);
+        const steerTracker = createCursorSteerTracker(emit);
         if (turns.has(params.sessionId)) {
           emit('error', 'Cursor ACP 上一轮尚未确认结束，请等待中断确认后再提交。'); emit('done', ''); controller.close(); return;
         }
@@ -764,7 +802,7 @@ export class CursorAcpProvider implements LLMProvider {
             const payload = record(message.params);
             if (!acceptingUpdates || message.method !== 'session/update' || payload.sessionId !== session!.nativeId) return;
             const update = record(payload.update);
-            if (steerUpdate(update)) { needsTextBoundary = true; return; }
+            if (steerTracker.handle(update)) { needsTextBoundary = true; return; }
             if (update.sessionUpdate === 'codelark_goal_update') {
               needsTextBoundary = true;
               emit('status', { reasoning: update.continuing ? '目标尚未完成，Cursor 正在自动继续。' : ({ 2: 'Cursor 目标已暂停。', 3: 'Cursor 目标已完成。', 4: 'Cursor 目标已清除。' } as Record<number, string>)[Number(record(update.goal).status)] || 'Cursor 目标已停止。' });
@@ -854,7 +892,10 @@ export class CursorAcpProvider implements LLMProvider {
               // disconnected executor, or the user's cancellation.
               const retryKind = retryableError(failure);
               if (!retryKind || retries >= RETRY_LIMIT || !client.connected
-                || [...tools.values()].some(tool => !tool.complete) || waitingPermissions.size) throw new Error(failure);
+                || [...tools.values()].some(tool => !tool.complete) || waitingPermissions.size) {
+                steerTracker.flushUnstarted('因上一轮执行失败未能接续');
+                throw new Error(failure);
+              }
               retries++;
               // ACP only exposes the native diagnostic string, without Retry-After.
               // Capacity/quota failures need slower, bounded attempts, not a tight loop.
@@ -868,19 +909,36 @@ export class CursorAcpProvider implements LLMProvider {
               });
               retryWake = undefined;
               if (interrupted) break;
-              prompt = RETRY_PROMPT;
+              const unsent = steerTracker.consumeForContinuation();
+              prompt = unsent
+                ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                : RETRY_PROMPT;
               continue;
             }
             stopReason = typeof result?.stopReason === 'string' ? result.stopReason : 'unknown';
             if (continuationText && !interrupted) {
-              prompt = continuationText; continuationText = undefined; tools.clear();
+              const unsent = steerTracker.consumeForContinuation();
+              prompt = unsent ? `${continuationText}\n\n${unsent}` : continuationText;
+              continuationText = undefined; tools.clear();
               emittedTextInTurn = false; needsTextBoundary = false; turnTextSample = '';
               emit('status', { reasoning: '自由文本回答已保留，正在作为新消息继续原任务。' });
               continue;
             }
+            const unsent = stopReason === 'end_turn' ? steerTracker.consumeForContinuation() : undefined;
+            if (unsent && !interrupted) {
+              prompt = unsent; tools.clear();
+              emittedTextInTurn = false; needsTextBoundary = false; turnTextSample = '';
+              emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+              continue;
+            }
             break;
           }
-          if (interrupted) stopReason = 'cancelled';
+          if (interrupted) {
+            stopReason = 'cancelled';
+            steerTracker.flushUnstarted('已取消');
+          } else if (stopReason !== 'end_turn') {
+            steerTracker.flushUnstarted('因上一轮未正常结束未能接续');
+          }
           if (stopReason !== 'cancelled') markAccepted();
           if (!['end_turn', 'cancelled'].includes(stopReason)) emit('error', `Cursor ACP 本轮未正常完成：${stopReason}`);
           emit('result', { session_id: session.nativeId, outcome: stopReason === 'cancelled' ? 'aborted' : stopReason === 'end_turn' ? 'completed' : 'failed', stop_reason: stopReason });
@@ -1087,6 +1145,7 @@ export class CursorAcpProvider implements LLMProvider {
 
           let retries = 0;
           let continuationText: string | undefined;
+          const steerTracker = createCursorSteerTracker(emit);
 
           for (;;) {
             activeTurnId = currentTurn.turnId;
@@ -1095,7 +1154,6 @@ export class CursorAcpProvider implements LLMProvider {
             const tools = new Map<string, { name: string; kind?: string; complete: boolean }>();
             let emittedTextInTurn = false;
             let needsTextBoundary = false;
-            const steerUpdate = cursorSteerUpdates(emit);
             let nativeFailure: string | undefined;
             let turnTextSample = '';
 
@@ -1131,7 +1189,7 @@ export class CursorAcpProvider implements LLMProvider {
               cancelTimeoutMs: options.cancelTimeoutMs,
               onSessionUpdate: (payload) => {
                 const update = record(payload.update);
-                if (steerUpdate(update)) { needsTextBoundary = true; return; }
+                if (steerTracker.handle(update)) { needsTextBoundary = true; return; }
                 if (update.sessionUpdate === 'codelark_goal_update') {
                   needsTextBoundary = true;
                   emit('status', { reasoning: update.continuing ? '目标尚未完成，Cursor 正在自动继续。' : ({ 2: 'Cursor 目标已暂停。', 3: 'Cursor 目标已完成。', 4: 'Cursor 目标已清除。' } as Record<number, string>)[Number(record(update.goal).status)] || 'Cursor 目标已停止。' });
@@ -1281,14 +1339,15 @@ export class CursorAcpProvider implements LLMProvider {
             }
 
             if (continuationText && !params.abortController?.signal.aborted) {
-              const nextPrompt = continuationText;
+              const unsent = steerTracker.consumeForContinuation();
+              const nextPrompt = unsent ? `${continuationText}\n\n${unsent}` : continuationText;
               continuationText = undefined;
               await host.ackTurn(currentTurn.turnId).catch(() => {});
               emit('status', { reasoning: '自由文本回答已保留，正在作为新消息继续原任务。' });
               const started = await host.startTurn({
                 sessionKey,
                 prompt: [{ type: 'text', text: nextPrompt }],
-                meta: currentTurn.meta,
+                meta: unsent ? { ...currentTurn.meta, userText: nextPrompt } : currentTurn.meta,
               });
               currentTurn = started.turn;
               continue;
@@ -1326,17 +1385,23 @@ export class CursorAcpProvider implements LLMProvider {
                   params.abortController?.signal.addEventListener('abort', wake, { once: true });
                 });
                 if (params.abortController?.signal.aborted) {
+                  steerTracker.flushUnstarted('已取消');
                   emit('result', { ...(nativeSessionId ? { session_id: nativeSessionId } : {}), outcome: 'aborted', stop_reason: 'cancelled' });
                   return;
                 }
+                const unsent = steerTracker.consumeForContinuation();
+                const retryPrompt = unsent
+                  ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                  : RETRY_PROMPT;
                 const started = await host.startTurn({
                   sessionKey,
-                  prompt: [{ type: 'text', text: RETRY_PROMPT }],
-                  meta: currentTurn.meta,
+                  prompt: [{ type: 'text', text: retryPrompt }],
+                  meta: unsent ? { ...currentTurn.meta, userText: unsent } : currentTurn.meta,
                 });
                 currentTurn = started.turn;
                 continue;
               }
+              steerTracker.flushUnstarted('因上一轮执行失败未能接续');
               if (isCursorAuthOrPlanError(failure)) {
                 hostedCursorAppliedEffort.delete(params.sessionId);
                 hostedCursorForce.delete(params.sessionId);
@@ -1350,6 +1415,23 @@ export class CursorAcpProvider implements LLMProvider {
                 hosted_turn_id: currentTurn.turnId,
               });
               return;
+            }
+
+            if (outcome.status === 'completed' && !params.abortController?.signal.aborted) {
+              const unsent = steerTracker.consumeForContinuation();
+              if (unsent) {
+                await host.ackTurn(currentTurn.turnId).catch(() => {});
+                emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+                const started = await host.startTurn({
+                  sessionKey,
+                  prompt: [{ type: 'text', text: unsent }],
+                  meta: { ...currentTurn.meta, userText: unsent },
+                });
+                currentTurn = started.turn;
+                continue;
+              }
+            } else {
+              steerTracker.flushUnstarted(outcome.status === 'aborted' || params.abortController?.signal.aborted ? '已取消' : '因上一轮未正常结束未能接续');
             }
 
             if (outcome.status !== 'aborted') markAccepted();

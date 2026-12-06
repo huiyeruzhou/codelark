@@ -127,3 +127,95 @@ for (const hosted of [false, true]) for (const steerEnabled of [false, true]) it
   assert(tools.some(tool => getToolPresentation(tool).primary.includes('核对配置与停止链路')));
   assert.equal(store.getSession(session.id)?.runtime?.doubao?.sessionId, nativeId);
 });
+
+for (const hosted of [false, true]) it(`Doubao ${hosted ? 'hosted' : 'direct'} ACP auto-continues unsent steers when turn ends before a tool boundary without duplicating user items`, { timeout: 20_000 }, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-doubao-unsent-'));
+  const nativeId = randomUUID();
+  const listeners = new Set<(m: AcpMessage) => void>();
+  const jobs: Promise<void>[] = [];
+  let prompts = 0;
+  let finish: ((value: object) => void) | undefined;
+  const promptTexts: string[] = [];
+  const pendingSteers: Array<{ id: string; text: string }> = [];
+  const update = (u: object) => { for (const fn of listeners) fn({ method: 'session/update', params: { sessionId: nativeId, update: u } }); };
+  const connection = {
+    connected: true,
+    async request<T>(method: string, params: any): Promise<T> {
+      if (method === 'initialize') return { agentCapabilities: { loadSession: true, _meta: { codelarkSteer: true } } } as T;
+      if (method === 'session/new') return { sessionId: nativeId, configOptions: [] } as T;
+      if (method === '_codelark/steer') {
+        if (!finish) return { status: 'unavailable' } as T;
+        if (!pendingSteers.some(item => item.id === params.id)) {
+          pendingSteers.push({ id: params.id, text: params.text });
+          update({ sessionUpdate: 'codelark_steer_update', id: params.id, text: params.text, state: 'queued' });
+        }
+        return { status: 'queued' } as T;
+      }
+      if (method === 'session/prompt') {
+        prompts++;
+        promptTexts.push(params.prompt[0].text);
+        const turnPrompt = params.prompt[0].text;
+        return new Promise<T>(resolve => {
+          finish = value => { finish = undefined; resolve(value as T); };
+          queueMicrotask(() => update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: turnPrompt } }));
+        });
+      }
+      return {} as T;
+    },
+    notify(method: string) { if (method === 'session/cancel') finish?.({ stopReason: 'cancelled' }); },
+    respond() {}, reject() {},
+    onMessage(fn: (m: AcpMessage) => void) { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    onDisconnect() { return () => {}; }, close() {},
+  };
+  const server = hosted ? await startAcpHostServer({ socketPath: acpHostEndpoint(home), clientFactory: async () => connection }) : undefined;
+  const host = hosted ? await tryConnectExistingAcpHost(home) : undefined;
+  const provider = new DoubaoAcpProvider(undefined, hosted ? { hostClient: host!, executable: 'fixture' } : { clientFactory: async () => connection });
+  const store = initBridgeTestContext({ llm: provider });
+  manager.resetStateForTests();
+  const session = store.createSession('Doubao unsent', '', undefined, home);
+  store.updateSession(session.id, { runtime: { activeRuntime: 'doubao', doubao: { provider: 'acp' } } });
+  createConfigService({ migrate: false }).set({ kind: 'session', sessionId: session.id }, { runtime: { doubao: { provider: 'acp' } } });
+  const address = { channelType: 'feishu', chatId: `doubao-unsent-${session.id}`, chatKind: 'p2p' as const };
+  store.upsertChannelChat({ ...address, bridgeSessionId: session.id });
+  class Adapter extends RecordingAdapter {
+    history: StreamingHistoryItem[] = [];
+    supportsStructuredStreamingUi() { return true; }
+    hasActiveStreamingUi() { return true; }
+    onStreamText() {}
+    onStreamHistory(_chat: string, items: StreamingHistoryItem[]) { this.history = structuredClone(items); }
+    async onStreamEnd() { return true; }
+  }
+  const adapter = new Adapter();
+  const msg = (text: string, messageId: string) => ({ address, text, messageId, timestamp: Date.now() });
+  t.after(async () => {
+    finish?.({ stopReason: 'end_turn' });
+    await closeAllDoubaoAcpSessions();
+    await Promise.allSettled(jobs);
+    detachSharedAcpHostClient(); await server?.close(true);
+    manager.resetStateForTests(); fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const first = manager.handleMessageWithoutDeliveryWait(adapter, msg('初始任务', 'first'));
+  jobs.push(first);
+  await until(() => prompts === 1);
+  await manager.handleMessageWithoutDeliveryWait(adapter, msg('你来负责', 's1'));
+  await manager.handleMessageWithoutDeliveryWait(adapter, { ...msg('你来全权负责，以端到端结果为目标', 's2'), contextText: '<codelark_source>来源测试</codelark_source>' });
+
+  for (const item of pendingSteers.splice(0)) {
+    update({ sessionUpdate: 'codelark_steer_update', id: item.id, text: item.text, state: 'unsent' });
+  }
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '第一轮自然收尾' } });
+  finish?.({ stopReason: 'end_turn' });
+
+  await until(() => prompts === 2);
+  assert.match(promptTexts[1]!, /你来负责[\s\S]*来源测试[\s\S]*你来全权负责，以端到端结果为目标/);
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已接续完成全部目标' } });
+  finish?.({ stopReason: 'end_turn' });
+  await first;
+
+  const serialized = JSON.stringify(adapter.history);
+  assert(!/未自动重发/.test(serialized), 'unsent steer auto-continuation must not emit 未自动重发');
+  assert.match(serialized, /已接续完成全部目标/);
+  const userItems = adapter.history.filter(item => item.type === 'markdown' && item.role === 'user');
+  assert.equal(JSON.stringify(userItems).split('你来全权负责').length, 2, 'continuation user_message_chunk must not duplicate user bubble');
+});

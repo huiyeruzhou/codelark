@@ -50,4 +50,18 @@ it('injects current-turn user instructions at a real tool response without corru
   await api.AGWUploadToolCallResultV1({ sandbox_id: 'owner', tool_result: tool });
   assert.equal(sent[3].data.tool_result, tool);
   assert.equal(acks.filter(ack => ack.type === 'cancelled').length, 1);
+
+  await listeners.get('codelark-doubao-steer-v1')!({ type: 'enqueue', data: { ...input, id: 'never-taken', text: 'run after turn end' } });
+  await listeners.get('codelark-doubao-steer-v1')!({ type: 'drain_unsent', data: { sandbox: 'owner', sessionId: 'native' } });
+  assert.equal(acks.filter(ack => ack.type === 'unsent' && ack.data.id === 'never-taken').length, 1);
+  assert.equal(acks.filter(ack => ack.type === 'drain_unsent_done').length, 1);
+  await api.AGWUploadToolCallResultV1({ sandbox_id: 'owner', tool_result: tool });
+  assert.equal(sent[4].data.tool_result, tool, 'drained unsent steer must not inject into later tool results');
+
+  await listeners.get('codelark-doubao-steer-v1')!({ type: 'enqueue', data: { ...input, id: 'taken-but-failed', text: 'ambiguous upload' } });
+  api.request = async (request: any) => { sent.push(request); return { code: 500, error: 'upstream error' }; };
+  await api.AGWUploadToolCallResultV1({ sandbox_id: 'owner', tool_result: tool });
+  await listeners.get('codelark-doubao-steer-v1')!({ type: 'drain_unsent', data: { sandbox: 'owner', sessionId: 'native' } });
+  assert.equal(acks.filter(ack => ack.type === 'unsent' && ack.data.id === 'taken-but-failed').length, 0, 'taken-but-unacked steer must never become unsent');
+  assert.equal(acks.filter(ack => ack.type === 'drain_unsent_done').length, 2);
 });

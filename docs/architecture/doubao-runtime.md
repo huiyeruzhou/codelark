@@ -8,7 +8,7 @@ Doubao 在 CodeLark 中是独立 runtime，当前唯一 provider 是 `doubao:acp
 - `/mode normal|plan|yolo`（或 `/yolo on|off`）映射为 ACP `default` / `plan` / `bypass_permissions`。当前轮立即同步 Host 审批策略，并在切 yolo 时处理遗留审批；空闲原生会话立即 `session/set_mode`，忙碌原生会话下一轮同步，无需重启子进程。
 - `/model <id|名称|default>` 与 `/reasoning none|minimal|low|medium|high|xhigh|max|default` 在下一轮通过 `session/set_config_option`（`model` / `effort`）热更新，若当前账号或模型不支持则会明确拒绝而不提交输入。
 - `/provider` / `/p` 固定展示 `acp`；切换为不支持的 provider 会明确拒绝。发送 `/p acp`（或别名 `/p tmux`）会重启当前会话的 Doubao ACP 子进程、通过 `session/load` 重新拉回原原生会话（不重发业务 prompt），并在确认本地与云端均空闲时经 `_codelark/revive` 自动解除 `stop_unconfirmed`（`history-only`）只读锁定；若当前有运行中轮次则先弹出确认卡片。
-- `/stop` 通过 `session/cancel` 显式中断当前生成并等待 drain 确认，取消失败明确透出。普通运行中追问优先走 `_codelark/steer` 兼容扩展，不 interrupt、不重发 prompt：追加指令在原轮次下一次本地工具结果上传时进入模型上下文。`queued` 表示本轮暂存、`delivered` 表示结果上传成功；纯文本阶段或原轮结束前未出现工具边界时会明确标记未确认送达。兼容扩展不可用时才等待自然结束，不将下一轮排队冒充当前轮次 steer。
+- `/stop` 通过 `session/cancel` 显式中断当前生成并等待 drain 确认，取消失败明确透出。普通运行中追问优先走 `_codelark/steer` 兼容扩展，不 interrupt、不重发 prompt：追加指令在原轮次下一次本地工具结果上传时进入模型上下文。`queued` 表示本轮暂存、`delivered` 表示结果上传成功；若纯文本收尾或原轮正常结束前未出现工具边界，补丁会先从本地未取走队列中回收明确未发出条目（`unsent`）并在本轮收尾后自动作为下一轮接续发出；仅当指令已随工具结果发出但未获确认（`unconfirmed`）或 `/stop` 显式取消（`cancelled`）时才严格不自动重发。兼容扩展不可用时才等待自然结束，不将下一轮排队冒充当前轮次 steer。
 - `/t doubao` 通过 ACP `session/list`（带短期内存缓存与刷新）列出云端 Doubao 会话，按 `doubaoSessionId + cwd` 接管与恢复；`/t archive` 调用 `doubao delete <sessionId>` 删除。
 
 ## 协议与生命周期

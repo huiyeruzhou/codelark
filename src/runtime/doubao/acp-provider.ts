@@ -285,25 +285,49 @@ export async function steerDoubaoAcpSession(sessionId: string, text: string, mes
     throw new Error(`豆包追加消息的投递状态尚未确认，未中断原轮或自动重发：${errorMessage(error)}`);
   }
   if (response.status === 'unavailable') return false;
-  if (['submitted', 'queued', 'delivered'].includes(response.status)) return true;
+  if (['submitted', 'queued', 'delivered', 'unsent'].includes(response.status)) return true;
   throw new Error(`豆包未确认接收追加消息（${response.status || 'unknown'}），未自动重发。`);
 }
 
-function doubaoSteerUpdates(emit: (type: string, data: unknown) => void): (update: Record<string, any>) => boolean {
+function createDoubaoSteerTracker(emit: (type: string, data: unknown) => void) {
   const shown = new Set<string>();
-  return update => {
-    if (update.sessionUpdate !== 'codelark_steer_update') return false;
-    if (typeof update.id !== 'string' || typeof update.text !== 'string') return true;
-    if (['queued', 'delivered'].includes(update.state)) {
-      if (!shown.has(update.id)) {
-        shown.add(update.id);
-        emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+  const unsent = new Map<string, string>();
+  return {
+    handle(update: Record<string, any>): boolean {
+      if (update.sessionUpdate !== 'codelark_steer_update') return false;
+      if (typeof update.id !== 'string' || typeof update.text !== 'string') return true;
+      if (['queued', 'delivered'].includes(update.state)) {
+        unsent.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        emit('status', { reasoning: update.state === 'delivered' ? '豆包已收到追加指令，继续当前任务。' : '追加指令已进入当前轮次，等待工具边界送达。' });
+      } else if (update.state === 'unsent') {
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        unsent.set(update.id, update.text);
+        emit('status', { reasoning: '原轮次已进入收尾阶段，追加指令将在本轮结束后自动接续执行。' });
+      } else if (['cancelled', 'unconfirmed'].includes(update.state)) {
+        unsent.delete(update.id);
+        emit('history_item', { type: 'markdown', role: 'system', content: `追加指令${update.state === 'cancelled' ? '已取消' : '投递状态未确认（可能已随工具结果发出）'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
       }
-      emit('status', { reasoning: update.state === 'delivered' ? '豆包已收到追加指令，继续当前任务。' : '追加指令已进入当前轮次，等待工具边界送达。' });
-    } else if (['cancelled', 'unconfirmed'].includes(update.state)) {
-      emit('history_item', { type: 'markdown', role: 'system', content: `追加指令${update.state === 'cancelled' ? '已取消' : '未确认进入当前轮次'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
-    }
-    return true;
+      return true;
+    },
+    consumeUnsent(): string | undefined {
+      if (!unsent.size) return undefined;
+      const combined = [...unsent.values()].join('\n\n');
+      unsent.clear();
+      return combined;
+    },
+    flushUnstarted(reason: string): void {
+      for (const text of unsent.values()) {
+        emit('history_item', { type: 'markdown', role: 'system', content: `追加指令${reason}，未自动重发：\n\n${formatUserPromptForDisplay(text)}` });
+      }
+      unsent.clear();
+    },
   };
 }
 
@@ -818,7 +842,8 @@ export class DoubaoAcpProvider implements LLMProvider {
             ...(displayedModel ? { model: displayedModel } : {}),
           });
 
-          const steerUpdate = doubaoSteerUpdates(emit);
+          const steerTracker = createDoubaoSteerTracker(emit);
+          const sentTurnPrompts = new Set<string>([prepareTextAttachmentPrompt(params)]);
           const tools = new Map<string, { name: string; kind?: string; complete: boolean; input?: unknown }>();
           const handleRequest = async (message: AcpMessage) => {
             if (message.id === undefined) return;
@@ -878,12 +903,12 @@ export class DoubaoAcpProvider implements LLMProvider {
             }
             if (update.sessionUpdate === 'user_message_chunk') {
               const text = record(update.content).text;
-              if (typeof text === 'string' && text !== prepareTextAttachmentPrompt(params)) {
+              if (typeof text === 'string' && !sentTurnPrompts.has(text)) {
                 emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(text) });
               }
               return;
             }
-            if (steerUpdate(update)) return;
+            if (steerTracker.handle(update)) return;
             if (update.sessionUpdate === 'current_mode_update') {
               const modeId = update.currentModeId;
               if (modeId === 'default' || modeId === 'plan' || modeId === 'bypass_permissions') {
@@ -941,6 +966,7 @@ export class DoubaoAcpProvider implements LLMProvider {
 
           let prompt = prepareTextAttachmentPrompt(params);
           if (!params.doubaoSessionId && params.systemPrompt) prompt = `${params.systemPrompt}\n\n${prompt}`;
+          sentTurnPrompts.add(prompt);
           let stopReason = 'cancelled';
           let retries = 0;
           while (!interrupted) {
@@ -963,6 +989,7 @@ export class DoubaoAcpProvider implements LLMProvider {
               const retryKind = retryableError(failure);
               if (!retryKind || retries >= RETRY_LIMIT || !client.connected
                 || [...tools.values()].some(tool => !tool.complete) || waitingPermissions.size) {
+                steerTracker.flushUnstarted('因上一轮执行失败未能接续');
                 throw new Error(failure);
               }
               retries++;
@@ -976,13 +1003,30 @@ export class DoubaoAcpProvider implements LLMProvider {
               });
               retryWake = undefined;
               if (interrupted) break;
-              prompt = RETRY_PROMPT;
+              const unsent = steerTracker.consumeUnsent();
+              prompt = unsent
+                ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                : RETRY_PROMPT;
+              sentTurnPrompts.add(prompt);
               continue;
             }
             stopReason = typeof result?.stopReason === 'string' ? result.stopReason : 'unknown';
+            const unsent = stopReason === 'end_turn' ? steerTracker.consumeUnsent() : undefined;
+            if (unsent && !interrupted) {
+              prompt = unsent;
+              sentTurnPrompts.add(prompt);
+              tools.clear();
+              emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+              continue;
+            }
             break;
           }
-          if (interrupted) stopReason = 'cancelled';
+          if (interrupted) {
+            stopReason = 'cancelled';
+            steerTracker.flushUnstarted('已取消');
+          } else if (stopReason !== 'end_turn') {
+            steerTracker.flushUnstarted('因上一轮未正常结束未能接续');
+          }
           if (stopReason !== 'cancelled') markAccepted();
           if (!['end_turn', 'cancelled'].includes(stopReason)) emit('error', `豆包 ACP 本轮未正常完成：${stopReason}`);
           const finalModel = displayedModelFromConfigOptions(session.configOptions);
@@ -1078,6 +1122,8 @@ export class DoubaoAcpProvider implements LLMProvider {
           let effectiveCwd = cwd;
           let currentModeId: DoubaoAcpModeId = desiredModeId;
           let configOptions: Array<Record<string, any>> = [];
+          const sentTurnPrompts = new Set<string>([prepareTextAttachmentPrompt(params)]);
+          const steerTracker = createDoubaoSteerTracker(emit);
 
           if (params.reattachAcpTurnId) {
             const fetched = await host.getTurn(params.reattachAcpTurnId);
@@ -1085,6 +1131,9 @@ export class DoubaoAcpProvider implements LLMProvider {
               throw new Error(`找不到待续接的豆包 ACP 轮次：${params.reattachAcpTurnId}`);
             }
             currentTurn = fetched;
+            if (fetched.meta.requestMessageId?.startsWith('steer:') && fetched.meta.userText) {
+              sentTurnPrompts.add(fetched.meta.userText);
+            }
             nativeSessionId = fetched.nativeSessionId || params.doubaoSessionId;
             effectiveCwd = fetched.meta.cwd || cwd;
             const sessionStatus = await host.getSessionStatus(sessionKey).catch(() => null);
@@ -1189,6 +1238,7 @@ export class DoubaoAcpProvider implements LLMProvider {
 
             let prompt = prepareTextAttachmentPrompt(params);
             if (!params.doubaoSessionId && params.systemPrompt) prompt = `${params.systemPrompt}\n\n${prompt}`;
+            sentTurnPrompts.add(prompt);
             const started = await host.startTurn({
               sessionKey,
               prompt: [{ type: 'text', text: prompt }],
@@ -1212,7 +1262,6 @@ export class DoubaoAcpProvider implements LLMProvider {
           for (;;) {
             activeTurnId = currentTurn.turnId;
             params.onHostedAcpTurn?.(currentTurn.turnId);
-            const steerUpdate = doubaoSteerUpdates(emit);
             const tools = new Map<string, { name: string; kind?: string; complete: boolean; input?: unknown }>();
             const priorDelivered = params.doubaoDeliveredCloudMessages && params.doubaoDeliveredCloudMessages.nativeSessionId === nativeSessionId
               ? params.doubaoDeliveredCloudMessages.messages : {};
@@ -1294,12 +1343,12 @@ export class DoubaoAcpProvider implements LLMProvider {
                 }
                 if (update.sessionUpdate === 'user_message_chunk') {
                   const text = record(update.content).text;
-                  if (typeof text === 'string' && text !== prepareTextAttachmentPrompt(params)) {
+                  if (typeof text === 'string' && !sentTurnPrompts.has(text)) {
                     emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(text) });
                   }
                   return;
                 }
-                if (steerUpdate(update)) return;
+                if (steerTracker.handle(update)) return;
                 if (update.sessionUpdate === 'current_mode_update') {
                   const modeId = update.currentModeId;
                   if (modeId === 'default' || modeId === 'plan' || modeId === 'bypass_permissions') {
@@ -1438,17 +1487,24 @@ export class DoubaoAcpProvider implements LLMProvider {
                   params.abortController?.signal.addEventListener('abort', wake, { once: true });
                 });
                 if (params.abortController?.signal.aborted) {
+                  steerTracker.flushUnstarted('已取消');
                   emit('result', { ...(nativeSessionId ? { session_id: nativeSessionId } : {}), outcome: 'aborted', stop_reason: 'cancelled' });
                   return;
                 }
+                const unsent = steerTracker.consumeUnsent();
+                const retryPrompt = unsent
+                  ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                  : RETRY_PROMPT;
+                sentTurnPrompts.add(retryPrompt);
                 const started = await host.startTurn({
                   sessionKey,
-                  prompt: [{ type: 'text', text: RETRY_PROMPT }],
-                  meta: currentTurn.meta,
+                  prompt: [{ type: 'text', text: retryPrompt }],
+                  meta: unsent ? { ...currentTurn.meta, userText: unsent } : currentTurn.meta,
                 });
                 currentTurn = started.turn;
                 continue;
               }
+              steerTracker.flushUnstarted('因上一轮执行失败未能接续');
               emit('error', outcome.error);
               emit('result', {
                 ...(outcome.nativeSessionId || nativeSessionId ? { session_id: outcome.nativeSessionId || nativeSessionId } : {}),
@@ -1457,6 +1513,28 @@ export class DoubaoAcpProvider implements LLMProvider {
                 hosted_turn_id: currentTurn.turnId,
               });
               return;
+            }
+
+            if (outcome.status === 'completed' && !params.abortController?.signal.aborted) {
+              const unsent = steerTracker.consumeUnsent();
+              if (unsent) {
+                await host.ackTurn(currentTurn.turnId).catch(() => {});
+                emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+                sentTurnPrompts.add(unsent);
+                const started = await host.startTurn({
+                  sessionKey,
+                  prompt: [{ type: 'text', text: unsent }],
+                  meta: {
+                    ...currentTurn.meta,
+                    requestMessageId: currentTurn.meta.requestMessageId || `steer:${params.sessionId}:${Date.now()}`,
+                    userText: unsent,
+                  },
+                });
+                currentTurn = started.turn;
+                continue;
+              }
+            } else {
+              steerTracker.flushUnstarted(outcome.status === 'aborted' || params.abortController?.signal.aborted ? '已取消' : '因上一轮未正常结束未能接续');
             }
 
             const emptyCloudReplay = Boolean(params.reattachAcpTurnId && !currentTurn.meta.requestMessageId && visibleCloudUpdates === 0);

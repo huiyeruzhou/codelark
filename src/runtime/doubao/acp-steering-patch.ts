@@ -16,20 +16,20 @@ const STEER_HANDLER = String.raw`
   const prior=session.clSteers.get(input.id);
   if(prior){if(prior.text!==input.text)throw l.GI.invalidParams();return{status:prior.state,id:input.id};}
   if(!session.cancel||!turn||turn.done||turn.stopping||!turn.sandboxId)return{status:"unavailable"};
-  if(session.clSteers.size>=256){const oldest=[...session.clSteers].find(([,e])=>["delivered","cancelled","unconfirmed"].includes(e.state));if(oldest)session.clSteers.delete(oldest[0]);else throw Error("Too many unconfirmed steer messages in this session");}
+  if(session.clSteers.size>=256){const oldest=[...session.clSteers].find(([,e])=>["delivered","cancelled","unsent","unconfirmed"].includes(e.state));if(oldest)session.clSteers.delete(oldest[0]);else throw Error("Too many unconfirmed steer messages in this session");}
   const entry={id:input.id,text:input.text,state:"submitted",sandbox:turn.sandboxId};session.clSteers.set(input.id,entry);
   const client=y.wrap(rawClient),channel=globalThis.neotixChannel;
   let resolveAck;const acknowledged=new Promise(r=>resolveAck=r);
   const update=()=>S(client,session.record.id,{sessionUpdate:"codelark_steer_update",id:entry.id,text:entry.text,state:entry.state});
   const listener=event=>{const data=event.data;if(data?.id!==entry.id||data?.sandbox!==entry.sandbox||data?.sessionId!==session.record.id)return;
-    if(event.type==="queued"||event.type==="delivered"||event.type==="cancelled"){
-      if(entry.state==="delivered"||entry.state==="cancelled")return;
-      entry.state=event.type;update().catch(()=>{});resolveAck();
+    if(event.type==="queued"||event.type==="delivered"||event.type==="cancelled"||event.type==="unsent"){
+      if(entry.state==="delivered"||entry.state==="cancelled"||entry.state==="unsent")return;
+      entry.state=event.type;const ackUpdate=update().catch(()=>{});if(event.type==="unsent")entry.clUpdatePromise=ackUpdate;resolveAck();
       if(event.type!=="queued")channel.off("codelark-doubao-steer-v1",listener);
     }};
   channel.on("codelark-doubao-steer-v1",listener);
   session.clSteerCleanup??=[];
-  session.clSteerCleanup.push(async()=>{channel.off("codelark-doubao-steer-v1",listener);if(!["delivered","cancelled"].includes(entry.state)){entry.state="unconfirmed";await update().catch(()=>{});}});
+  session.clSteerCleanup.push(async()=>{channel.off("codelark-doubao-steer-v1",listener);await entry.clUpdatePromise?.catch(()=>{});if(!["delivered","cancelled","unsent"].includes(entry.state)){entry.state="unconfirmed";await update().catch(()=>{});}});
   await channel.broadcast("codelark-doubao-steer-v1","enqueue",{...entry,sessionId:session.record.id});
   let timer;try{await Promise.race([acknowledged,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Steer acknowledgement not received; do not resend")),5000)})]);}finally{clearTimeout(timer);}
   return{status:entry.state,id:entry.id};
@@ -41,7 +41,7 @@ const MOA_PRELUDE = String.raw`
   const delivered=globalThis.clDoubaoSteerDelivered=new Set();
   const channel=globalThis.neotixChannel;
 if(!channel)throw Error("CodeLark steer requires Native channel");
-channel.on("codelark-doubao-steer-v1",event=>{
+channel.on("codelark-doubao-steer-v1",async event=>{
  const d=event.data;if(!d||typeof d.sandbox!=="string"||typeof d.sessionId!=="string")return;
  if(event.type==="enqueue"){
   const key=d.sessionId+":"+d.id;if(delivered.has(key)){channel.broadcast("codelark-doubao-steer-v1","delivered",d);return;}
@@ -49,8 +49,18 @@ channel.on("codelark-doubao-steer-v1",event=>{
   if(!items.some(x=>x.id===d.id)){if(items.length>=256)return;items.push(d);queues.set(d.sandbox,items);}
   channel.broadcast("codelark-doubao-steer-v1","queued",d);
  }else if(event.type==="cancel"){
-  for(const item of queues.get(d.sandbox)||[])channel.broadcast("codelark-doubao-steer-v1","cancelled",item);
-  queues.delete(d.sandbox);
+  const list=queues.get(d.sandbox)||[];
+  const remaining=list.filter(x=>x.sessionId===d.sessionId);
+  const keep=list.filter(x=>x.sessionId!==d.sessionId);
+  if(keep.length)queues.set(d.sandbox,keep);else queues.delete(d.sandbox);
+  for(const item of remaining)channel.broadcast("codelark-doubao-steer-v1","cancelled",item);
+ }else if(event.type==="drain_unsent"){
+  const list=queues.get(d.sandbox)||[];
+  const remaining=list.filter(x=>x.sessionId===d.sessionId);
+  const keep=list.filter(x=>x.sessionId!==d.sessionId);
+  if(keep.length)queues.set(d.sandbox,keep);else queues.delete(d.sandbox);
+  await Promise.all(remaining.map(item=>channel.broadcast("codelark-doubao-steer-v1","unsent",item)));
+  await channel.broadcast("codelark-doubao-steer-v1","drain_unsent_done",{sandbox:d.sandbox,sessionId:d.sessionId});
  }
 });
 globalThis.clDoubaoSteerTake=request=>{
@@ -67,7 +77,7 @@ globalThis.clDoubaoSteerAck=async items=>{for(const item of items){delivered.add
 export const doubaoRouterReplacements: ReadonlyArray<readonly [string, string]> = [
   ['"_ext/session/executing_session":{v:1}', 'codelarkSteer:true,"_ext/session/executing_session":{v:1}'],
   ['.onNotification("session/cancel",async({params:e})=>', `${STEER_HANDLER}.onNotification("session/cancel",async({params:e})=>`],
-  ['t?.mcp.cancel(),t?.cancel?.abort(),await t?.turn?.cancel()', `(()=>{if(t)for(const entry of t.clSteers?.values()||[])if(!["delivered","cancelled"].includes(entry.state))globalThis.neotixChannel.broadcast(${JSON.stringify(CHANNEL)},"cancel",{sandbox:entry.sandbox,sessionId:t.record.id});})(),t?.mcp.cancel(),t?.cancel?.abort(),await t?.turn?.cancel()`],
+  ['t?.mcp.cancel(),t?.cancel?.abort(),await t?.turn?.cancel()', `(()=>{if(t){t.clSteerCancelled=true;for(const entry of t.clSteers?.values()||[])if(!["delivered","cancelled","unsent"].includes(entry.state))globalThis.neotixChannel.broadcast(${JSON.stringify(CHANNEL)},"cancel",{sandbox:entry.sandbox,sessionId:t.record.id});}})(),t?.mcp.cancel(),t?.cancel?.abort(),await t?.turn?.cancel()`],
 ];
 
 export function patchDoubaoAcpSteering(router: string, moa: string): { router: string; moa: string } | undefined {
@@ -75,7 +85,7 @@ export function patchDoubaoAcpSteering(router: string, moa: string): { router: s
   const finish = 'e.turn=void 0,e.prompt=void 0,e.cancel=void 0,a()';
   if (replacements.some(([before]) => router.split(before).length !== 2) || router.split(finish).length !== 2) return undefined;
   for (const [before, after] of replacements) router = router.replace(before, after);
-  router = router.replace(finish, `e.turn=void 0,e.prompt=void 0,e.cancel=void 0;await Promise.all((e.clSteerCleanup||[]).map(cleanup=>cleanup()));e.clSteerCleanup=[];await e.clCloudSave?.();for(const entry of e.clSteers?.values()||[])if(entry.state==="unconfirmed")globalThis.neotixChannel.broadcast(${JSON.stringify(CHANNEL)},"cancel",{sandbox:entry.sandbox,sessionId:e.record.id});a()`);
+  router = router.replace(finish, `e.turn=void 0,e.prompt=void 0,e.cancel=void 0;const clCancelled=Boolean(e.clSteerCancelled);e.clSteerCancelled=false;if(!clCancelled){const clSandboxes=[...new Set([...(e.clSteers?.values()||[])].filter(entry=>!["delivered","cancelled","unsent","unconfirmed"].includes(entry.state)).map(entry=>entry.sandbox))];if(clSandboxes.length){const channel=globalThis.neotixChannel;await Promise.all(clSandboxes.map(sandbox=>new Promise(resolve=>{let timer;const onDone=event=>{if(event.type==="drain_unsent_done"&&event.data?.sandbox===sandbox&&event.data?.sessionId===e.record.id){clearTimeout(timer);channel.off(${JSON.stringify(CHANNEL)},onDone);resolve();}};channel.on(${JSON.stringify(CHANNEL)},onDone);timer=setTimeout(()=>{channel.off(${JSON.stringify(CHANNEL)},onDone);resolve();},2000);Promise.resolve(channel.broadcast(${JSON.stringify(CHANNEL)},"drain_unsent",{sandbox,sessionId:e.record.id})).catch(()=>{clearTimeout(timer);channel.off(${JSON.stringify(CHANNEL)},onDone);resolve();});})));}}await Promise.all((e.clSteerCleanup||[]).map(cleanup=>cleanup()));e.clSteerCleanup=[];await e.clCloudSave?.();for(const entry of e.clSteers?.values()||[])if(entry.state==="unconfirmed")globalThis.neotixChannel.broadcast(${JSON.stringify(CHANNEL)},"cancel",{sandbox:entry.sandbox,sessionId:e.record.id});a()`);
   const anchor = 'AGWUploadToolCallResultV1(e,t){let r=e||{},';
   const next = 'return this.request({url:i,method:"POST",data:n},t)}AGWUploadToolCallResult(e,t)';
   if (moa.split(anchor).length !== 2 || moa.split(next).length !== 2) return undefined;

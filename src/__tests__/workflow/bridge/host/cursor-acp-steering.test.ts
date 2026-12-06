@@ -141,3 +141,80 @@ for (const hosted of [false, true]) it(`Cursor ${hosted ? 'hosted' : 'direct'} A
   assert.equal(prompts, 5, 'Stop clears queued follow-ups instead of resurrecting work');
   assert.equal(cancels, 3);
 });
+
+for (const hosted of [false, true]) it(`Cursor ${hosted ? 'hosted' : 'direct'} ACP auto-continues queuedForNextTurn steers on natural completion without emitting 未自动重发`, { timeout: 20_000 }, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-cursor-next-turn-'));
+  const nativeId = randomUUID(), messages = new Set<(m: AcpMessage) => void>();
+  let prompts = 0;
+  let finish!: (result: object) => void;
+  const promptTexts: string[] = [];
+  const pending = new Map<string, string>();
+  const jobs: Promise<void>[] = [];
+  const update = (u: object) => { for (const fn of messages) fn({ method: 'session/update', params: { sessionId: nativeId, update: u } }); };
+  const connection = {
+    connected: true,
+    async request<T>(method: string, params: any): Promise<T> {
+      if (method === 'initialize') return { agentCapabilities: { loadSession: true, _meta: { codelarkSteer: true } } } as T;
+      if (method === 'session/new') return { sessionId: nativeId } as T;
+      if (method === 'session/prompt') {
+        prompts++; promptTexts.push(params.prompt[0].text);
+        return await new Promise<T>(resolve => { finish = result => resolve(result as T); });
+      }
+      if (method === '_codelark/steer') {
+        if (!pending.has(params.id)) {
+          pending.set(params.id, params.text);
+          update({ sessionUpdate: 'codelark_steer_update', id: params.id, text: params.text, state: 'queued' });
+          update({ sessionUpdate: 'codelark_steer_update', id: params.id, text: params.text, state: 'queuedForNextTurn' });
+        }
+        return { status: 'queuedForNextTurn' } as T;
+      }
+      return {} as T;
+    },
+    notify(method: string) { if (method === 'session/cancel') finish({ stopReason: 'cancelled' }); },
+    respond() {}, reject() {},
+    onMessage(fn: (m: AcpMessage) => void) { messages.add(fn); return () => { messages.delete(fn); }; },
+    onDisconnect() { return () => {}; }, close() {},
+  };
+  const server = hosted ? await startAcpHostServer({ socketPath: acpHostEndpoint(home), clientFactory: async () => connection }) : undefined;
+  const host = hosted ? await tryConnectExistingAcpHost(home) : undefined;
+  const provider = new CursorAcpProvider(undefined, hosted ? { hostClient: host!, useHost: true } : { clientFactory: async () => connection });
+  const store = initBridgeTestContext({ llm: provider });
+  manager.resetStateForTests();
+  const session = store.createSession('Cursor next-turn', 'model', undefined, home);
+  store.updateSession(session.id, { runtime: { activeRuntime: 'cursor', cursor: { provider: 'acp', sessionProvider: 'acp' } } });
+  createConfigService({ migrate: false }).set({ kind: 'session', sessionId: session.id }, { runtime: { cursor: { provider: 'acp', force: true } } });
+  const address = { channelType: 'feishu', chatId: `steer-next-${session.id}` };
+  store.upsertChannelChat({ ...address, bridgeSessionId: session.id });
+  class Adapter extends RecordingAdapter {
+    history: StreamingHistoryItem[] = [];
+    supportsStructuredStreamingUi() { return true; }
+    hasActiveStreamingUi() { return true; }
+    onStreamText() {}
+    onStreamHistory(_chat: string, items: StreamingHistoryItem[]) { this.history = structuredClone(items); }
+    async onStreamEnd() { return true; }
+  }
+  const adapter = new Adapter();
+  const msg = (text: string, messageId: string) => ({ text, messageId, address, timestamp: Date.now() });
+  t.after(async () => {
+    finish?.({ stopReason: 'end_turn' }); await Promise.allSettled(jobs);
+    await closeAllCursorAcpSessions(); detachSharedAcpHostClient(); await server?.close(true);
+    manager.resetStateForTests(); fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const running = manager.handleMessageWithoutDeliveryWait(adapter, msg('original task', 'c1'));
+  jobs.push(running);
+  await until(() => prompts === 1);
+  await manager.handleMessageWithoutDeliveryWait(adapter, msg('以端到端结果为目标继续', 'c2'));
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first turn done' } });
+  finish({ stopReason: 'end_turn' });
+
+  await until(() => prompts === 2);
+  assert.match(promptTexts[1]!, /以端到端结果为目标继续/);
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'continued work done' } });
+  finish({ stopReason: 'end_turn' });
+  await running;
+
+  const serialized = JSON.stringify(adapter.history);
+  assert(!/未自动重发/.test(serialized));
+  assert.match(serialized, /continued work done/);
+});
