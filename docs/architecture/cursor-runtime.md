@@ -45,7 +45,7 @@ Cursor CLI 2026.11.22 的 TUI 已有上述通道，但 ACP 未暴露。CodeLark 
 
 取消请求不等于旧输出已结束：在 `session/prompt` 终态之前收到的正文和工具结果仍同步到原卡，并保留到本地历史；真正被替换的任务不能再写入。旧卡以“已停止”收尾。模型尚未生成的后半句话不会由桥接层补造；网络与卡片分页收尾可能晚于新卡出现，但不得把两轮内容混在一起。
 
-`session/request_permission` 使用现有审批卡。`cursor/ask_question` 逐题显示选项，支持单选、多选和自由文本。当前 Cursor ACP adapter 会丢弃 `freeformText`，因此只要回答包含自由文本，CodeLark 就取消问卷所在轮、等待确认，再把完整问答作为新用户消息继续同一会话；不会把文字伪装成选项 ID。问题过期、连接结束或会话改绑后，旧问题卡不再接受回答。
+`session/request_permission` 使用现有审批卡；若在运行中通过 `/yolo` 或 `/mode yolo` 开启 yolo，`syncCursorAcpForce` 会立即同步当前 ACP 轮次的 `cursorForce` 策略，自动放行已挂起及本轮后续的 `session/request_permission`（不影响 `cursor/ask_question`），并在下一轮新消息时以 `--force` 重建进程。`cursor/ask_question` 逐题显示选项，支持单选、多选和自由文本。当前 Cursor ACP adapter 会丢弃 `freeformText`，因此只要回答包含自由文本，CodeLark 就取消问卷所在轮、等待确认，再把完整问答作为新用户消息继续同一会话；不会把文字伪装成选项 ID。问题过期、连接结束或会话改绑后，旧问题卡不再接受回答。
 
 切换按钮只适用于发卡时的绑定和活动任务；新任务开始、绑定改变或重复点击时不执行旧操作。清理原终端失败时不提交 ACP 配置和身份。只有配置改成 ACP、原生身份仍属于 tmux 的不完整切换，也通过同一确认流程修复；普通输入仍禁止将 TUI ID 交给 ACP。
 

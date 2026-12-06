@@ -194,6 +194,35 @@ export async function interruptCursorAcpSession(sessionId: string): Promise<bool
   return res.cancelled;
 }
 
+export async function syncCursorAcpForce(sessionId: string, force: boolean): Promise<'active' | 'idle' | 'offline'> {
+  const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+  if (!host) return 'offline';
+  const sessionKey = makeAcpSessionKey('cursor', sessionId);
+  const state = await host.getSessionStatus(sessionKey);
+  if (!state?.connected || !state.nativeSessionId) return 'offline';
+  if (state.activeTurnId) {
+    if (!force) return 'offline';
+    await host.updateTurnMeta(state.activeTurnId, { metaPatch: { cursorForce: true } });
+    const turn = await host.getTurn(state.activeTurnId);
+    for (const req of turn?.pendingRequests || []) {
+      if (req.method !== 'session/request_permission') continue;
+      const choices = Array.isArray(req.params.options) ? req.params.options : [];
+      const allow = choices.find((choice: any) => choice.kind === 'allow_always')
+        || choices.find((choice: any) => choice.kind === 'allow_once')
+        || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));
+      await host.respondTurnRequest({
+        turnId: state.activeTurnId,
+        requestId: req.requestId,
+        result: allow
+          ? { outcome: { outcome: 'selected', optionId: (allow as any).optionId } }
+          : { outcome: { outcome: 'cancelled' } },
+      });
+    }
+    return 'active';
+  }
+  return 'idle';
+}
+
 /** False means nothing was submitted. An uncertain RPC must never be retried as a new prompt. */
 export async function steerCursorAcpSession(sessionId: string, text: string, messageId: string): Promise<boolean> {
   const hash = createHash('sha256').update(sessionId).update('\0').update(messageId).digest('hex');
@@ -751,8 +780,17 @@ export class CursorAcpProvider implements LLMProvider {
             }
             if (message.method === 'session/request_permission') {
               markAccepted();
-              const resolution = await waitPermission(message, false);
               const choices = Array.isArray(payload.options) ? payload.options : [];
+              if (params.cursorForce === true) {
+                const autoAllow = choices.find((choice: any) => choice.kind === 'allow_always')
+                  || choices.find((choice: any) => choice.kind === 'allow_once')
+                  || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));
+                client.respond(message.id, interrupted || !autoAllow
+                  ? { outcome: { outcome: 'cancelled' } }
+                  : { outcome: { outcome: 'selected', optionId: autoAllow.optionId } });
+                return;
+              }
+              const resolution = await waitPermission(message, false);
               const option = choices.find((choice: any) => choice.kind === (resolution.behavior === 'allow' ? 'allow_once' : 'reject_once'));
               client.respond(message.id, interrupted || !option ? { outcome: { outcome: 'cancelled' } }
                 : { outcome: { outcome: 'selected', optionId: option.optionId } });
@@ -1259,9 +1297,23 @@ export class CursorAcpProvider implements LLMProvider {
                 const payload = record(req.params);
                 if (req.method === 'session/request_permission') {
                   markAccepted();
+                  const choices = Array.isArray(payload.options) ? payload.options : [];
+                  const liveTurn = await host.getTurn(currentTurn.turnId).catch(() => null);
+                  if (liveTurn?.meta.cursorForce === true || params.cursorForce === true) {
+                    const autoAllow = choices.find((choice: any) => choice.kind === 'allow_always')
+                      || choices.find((choice: any) => choice.kind === 'allow_once')
+                      || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));
+                    await host.respondTurnRequest({
+                      turnId: currentTurn.turnId,
+                      requestId: req.requestId,
+                      result: autoAllow
+                        ? { outcome: { outcome: 'selected', optionId: autoAllow.optionId } }
+                        : { outcome: { outcome: 'cancelled' } },
+                    });
+                    return;
+                  }
                   const resolution = await waitPermission(req, false);
                   if (params.abortController?.signal.reason === BRIDGE_SHUTDOWN_REASON) return;
-                  const choices = Array.isArray(payload.options) ? payload.options : [];
                   const option = choices.find((choice: any) => choice.kind === (resolution.behavior === 'allow' ? 'allow_once' : 'reject_once'));
                   await host.respondTurnRequest({
                     turnId: currentTurn.turnId,

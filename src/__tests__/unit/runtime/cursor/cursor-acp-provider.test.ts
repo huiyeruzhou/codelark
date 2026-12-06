@@ -858,3 +858,80 @@ for (const reattach of [false, true]) it(`hosted ACP resumes after login, includ
   assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
   assert.equal((await host.listUnackedTurns()).length, 1, 'settled authentication failure must be acknowledged before continuing');
 });
+
+it('hosted Cursor ACP defense-in-depth auto-approves session/request_permission when cursorForce is true while preserving ask_question', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-force-defense-'));
+  const client = new FakeAcp();
+  // Bypass host-server's own auto-approve by setting meta.cursorForce=false on an already-started turn
+  // while the provider stream has cursorForce=true (simulates older acp-host forwarding the request).
+  const server = await startAcpHostServer({ socketPath: acpHostEndpoint(home), clientFactory: async () => client });
+  const host = await tryConnectExistingAcpHost(home);
+  assert(host);
+  t.after(async () => { host.detach(); await server.close(true); fs.rmSync(home, { recursive: true, force: true }); });
+
+  const sessionId = randomUUID();
+  const sessionKey = `cursor:${sessionId}`;
+  await host.ensureSession({
+    sessionKey,
+    runtime: 'cursor',
+    bridgeSessionId: sessionId,
+    executable: 'fixture',
+    args: [],
+    cwd: home,
+    label: 'Cursor ACP',
+    fingerprint: 'old-host-test',
+    initializeParams: { protocolVersion: 1 },
+  });
+  const { turn } = await host.startTurn({
+    sessionKey,
+    prompt: [{ type: 'text', text: 'work' }],
+    meta: { runtime: 'cursor', bridgeSessionId: sessionId, cursorForce: false },
+  });
+
+  const perms = new PendingPermissions();
+  const seenPermPrompts: string[] = [];
+  const provider = new CursorAcpProvider(perms, { hostClient: host, executable: 'fixture' });
+  const eventsPromise = collect(
+    provider.streamChat({ sessionId, prompt: 'work', workingDirectory: home, reattachAcpTurnId: turn.turnId, cursorForce: true }),
+    (event) => {
+      if (event.type === 'permission_request') {
+        seenPermPrompts.push(event.data.toolName);
+        perms.resolve(event.data.permissionRequestId, {
+          behavior: 'allow',
+          message: JSON.stringify({ answers: [{ questionId: 'q', selectedOptionIds: ['a'] }] }),
+        });
+      }
+    },
+  );
+
+  await until(() => client.count === 1);
+  client.send({
+    id: 201,
+    method: 'session/request_permission',
+    params: {
+      sessionId: client.nativeId,
+      toolCall: { title: 'ps' },
+      options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'allow-always', kind: 'allow_always' }],
+    },
+  });
+  await until(() => client.responses.some(r => r.id === 201));
+  assert.deepEqual(client.responses.find(r => r.id === 201)?.result, { outcome: { outcome: 'selected', optionId: 'allow-always' } });
+  assert.equal(seenPermPrompts.length, 0, 'session/request_permission must not trigger a Feishu permission prompt');
+
+  client.send({
+    id: 202,
+    method: 'cursor/ask_question',
+    params: {
+      toolCallId: 'ask-1',
+      title: 'Question',
+      questions: [{ id: 'q', prompt: 'Pick', options: [{ id: 'a', label: 'A' }], allowMultiple: false }],
+    },
+  });
+  await until(() => client.responses.some(r => r.id === 202));
+  assert.deepEqual(client.responses.find(r => r.id === 202)?.result, { outcome: { outcome: 'answered', answers: [{ questionId: 'q', selectedOptionIds: ['a'] }] } });
+  assert.deepEqual(seenPermPrompts, ['Cursor AskQuestion']);
+
+  client.end();
+  const events = await eventsPromise;
+  assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
+});

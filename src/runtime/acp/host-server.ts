@@ -343,8 +343,10 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         }
         if (
           message.method === 'session/request_permission'
-          && session.runtime === 'doubao'
-          && ((activeTurn.meta.doubaoMode ?? session.modes?.currentModeId) === 'bypass_permissions')
+          && (
+            (session.runtime === 'doubao' && ((activeTurn.meta.doubaoMode ?? session.modes?.currentModeId) === 'bypass_permissions'))
+            || (session.runtime === 'cursor' && activeTurn.meta.cursorForce === true)
+          )
         ) {
           const choices = Array.isArray(params.options) ? params.options as Array<Record<string, unknown>> : [];
           const autoAllow = choices.find((choice) => choice.kind === 'allow_always')

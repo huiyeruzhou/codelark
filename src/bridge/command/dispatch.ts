@@ -80,9 +80,10 @@ import { createConfigService } from '../../configuration/service.js';
 import { mergePatch } from '../../configuration/merge.js';
 import type { ConfigPatch } from '../../configuration/schema.js';
 import type { ConfigPath } from '../../configuration/fields.js';
-import { resolveEffectiveRuntimeProvider, resolveSessionWorkingDirectoryPath, scopedConfigForRuntime } from '../session/support.js';
+import { resolveCursorRuntimeConfig, resolveEffectiveRuntimeProvider, resolveSessionWorkingDirectoryPath, scopedConfigForRuntime } from '../session/support.js';
 import { getSessionActiveRuntime, getSessionCursorNativeProvider, getSessionWorkingDirectory, setSessionCursorProviderUpdate } from '../../domain/session-runtime.js';
 import { listCursorAvailableModels } from '../../runtime/cursor/models.js';
+import { syncCursorAcpForce } from '../../runtime/cursor/acp-provider.js';
 import { listDoubaoModels } from '../../runtime/doubao/models.js';
 import { syncDoubaoAcpMode } from '../../runtime/doubao/acp-provider.js';
 import {
@@ -928,11 +929,22 @@ export async function handleBridgeCommand(
         ? modeToken === '' || modeToken === 'on' ? 'yolo' : modeToken === 'off' ? 'normal' : undefined
         : ['normal', 'plan', 'yolo'].includes(modeToken) ? modeToken as 'normal' | 'plan' | 'yolo' : undefined;
       const binding = currentBinding || router.resolve(msg.address);
-      if (requestedMode && getSessionActiveRuntime(store.getSession(binding.bridgeSessionId)) === 'doubao') {
+      const liveSession = store.getSession(binding.bridgeSessionId);
+      const activeRuntime = getSessionActiveRuntime(liveSession);
+      if (requestedMode && activeRuntime === 'doubao') {
         try {
           const applied = await syncDoubaoAcpMode(binding.bridgeSessionId, requestedMode);
           if (applied === 'active') response += '\n\n当前轮权限策略已同步，原任务继续执行；已有审批随 yolo 放行，无需重启。';
           else if (applied === 'idle') response += '\n\n当前原生会话权限已同步。';
+        } catch (error) {
+          response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
+        }
+      } else if (requestedMode === 'yolo' && activeRuntime === 'cursor' && resolveCursorRuntimeConfig(liveSession, binding).provider === 'acp') {
+        try {
+          const applied = await syncCursorAcpForce(binding.bridgeSessionId, true);
+          if (applied === 'active') {
+            response += '\n\n当前轮已同步为 yolo：已自动放行当前挂起的权限请求，本轮后续权限请求也将自动放行；下一轮新消息会自动以 `--force` 重建进程。';
+          }
         } catch (error) {
           response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
         }
