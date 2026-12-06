@@ -74,8 +74,9 @@ export const cursorAcpSteeringReplacements: ReadonlyArray<readonly [string, stri
   ['x={sendUpdate:async(e,t)=>{this.claimTaskToolCall(t,s)',
     'x={sendUpdate:async(e,t)=>{await this.codelarkSteerUpdate(t);this.claimTaskToolCall(t,s)'],
   ['const I=await this.mcpLease.getTools(t);O=e=>',
-    'const I=await this.mcpLease.getTools(t);O=e=>(v.generationUUID=crypto.randomUUID(),this.clSteer={manager:c,runId:v.generationUUID},'],
-  ['this.agentStore,I,v),await O(f)', 'this.agentStore,I,v)),await O(f)'],
+    'const I=await this.mcpLease.getTools(t);O=e=>{c.reopen?.();const clRunId=v.generationUUID=crypto.randomUUID();this.clSteer={manager:c,runId:clRunId};return '],
+  ['this.agentStore,I,v),await O(f)',
+    'this.agentStore,I,v).finally(()=>{if(this.clSteer?.runId===clRunId)this.clSteer=undefined;c.close?.();});},await O(f)'],
 ];
 
 export function patchCursorAcpSteering(source: string): string | undefined {

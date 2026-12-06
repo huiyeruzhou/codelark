@@ -58,3 +58,83 @@ it('patches only a verified child bundle and removes the preload from tool envir
   fs.writeFileSync(bundle, '// CLI updated after the compatibility check');
   assert.throws(() => execFileSync(process.execPath, ['-e', `require(${JSON.stringify(bundle)})`], { env: options.env, stdio: 'pipe' }), /changed after steer compatibility check/);
 });
+
+it('reopens the action manager and refreshes runId across background followup runs', async () => {
+  class Proto { constructor(value: object) { Object.assign(this, value); } }
+  const anchorHeader = cursorAcpSteeringReplacements
+    .filter(([before]) => ![
+      'async handlePrompt(e){this.pendingPromptCancel?.();',
+      'this.pendingPromptCancel===l&&(this.pendingPromptCancel=null)',
+      'const I=await this.mcpLease.getTools(t);O=e=>',
+      'this.agentStore,I,v),await O(f)',
+    ].includes(before))
+    .map(([before]) => `/*${before}*/`)
+    .join('\n');
+  const fixture = `
+${anchorHeader}
+class FollowupSession {
+  async handlePrompt(e){this.pendingPromptCancel?.();
+    const l = () => {};
+    this.pendingPromptCancel = l;
+    const c = e.manager;
+    const f = e.initialAction;
+    const v = {};
+    const t = {}, g = {}, x = {};
+    let O;
+    const I=await this.mcpLease.getTools(t);O=e=>this.sharedServices.agentClient.run(t,this.agentStore.getConversationStateStructure(),e,g.modelDetails,x,this.resources,this.agentStore.getBlobStore(),c,this.agentStore,I,v),await O(f);
+    await e.runAfterFirst(O);
+    this.pendingPromptCancel===l&&(this.pendingPromptCancel=null);
+  }
+}`;
+  const patched = patchCursorAcpSteering(fixture);
+  assert.ok(patched, 'expected anchor fixture to patch');
+  const FollowupSession = new Function('u', 'R', `${patched}; return FollowupSession;`)(
+    { UserMessage: Proto, ConversationAction: Proto, hGJ: Proto, oW$: Proto }, { cT: () => 'agent' },
+  );
+  const actions: any[] = [];
+  let reopenCount = 0;
+  let closeCount = 0;
+  const manager = {
+    acceptsActions: true,
+    abortRequested: false,
+    reopen() { reopenCount += 1; this.acceptsActions = true; },
+    close() { closeCount += 1; this.acceptsActions = false; },
+    async submitConversationAction(action: object) { actions.push(action); },
+  };
+  let runIndex = 0;
+  let idleSteerStatus: string | undefined;
+  let followupSteerStatus: string | undefined;
+  const session = new FollowupSession();
+  session.mcpLease = { getTools: async () => ({}) };
+  session.agentStore = { getMetadata: () => 'default', getConversationStateStructure: () => ({}), getBlobStore: () => ({}) };
+  session.sendSessionUpdate = async () => {};
+  session.sharedServices = {
+    agentClient: {
+      run: async () => {
+        runIndex += 1;
+        if (runIndex === 1) {
+          assert.equal((await session.codelarkSteer({ id: 's1', text: 'first run' })).status, 'submitted');
+          manager.close();
+          return;
+        }
+        assert.equal(manager.acceptsActions, true);
+        followupSteerStatus = (await session.codelarkSteer({ id: 's3', text: 'followup run' })).status;
+        manager.close();
+      },
+    },
+  };
+  await session.handlePrompt({
+    manager,
+    initialAction: { kind: 'initial' },
+    runAfterFirst: async (runFollowup: (action: object) => Promise<void>) => {
+      idleSteerStatus = (await session.codelarkSteer({ id: 's2', text: 'between runs' })).status;
+      await runFollowup({ kind: 'followup' });
+    },
+  });
+  assert.equal(idleSteerStatus, 'unavailable');
+  assert.equal(followupSteerStatus, 'submitted');
+  assert.equal(reopenCount, 2);
+  assert.ok(closeCount >= 2);
+  assert.equal(actions.length, 2);
+  assert.notEqual(actions[0].action.value.expectedRunId, actions[1].action.value.expectedRunId);
+});
