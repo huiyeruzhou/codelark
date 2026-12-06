@@ -24,7 +24,7 @@ Doubao 在 CodeLark 中是独立 runtime，当前唯一 provider 是 `doubao:acp
 - **实时流式事件**：`agent_message_chunk` 映射为正文流、`agent_thought_chunk` 映射为思考状态、`tool_call` / `tool_call_update`（含 diff patch 渲染）映射为工具块、`plan` 映射为任务列表更新。工具折叠标题优先显示输入的 `description`，保留原技术 kind、输入与结果；缺少描述时再使用动作/文件等兜底标题。
 - **权限审批**：`normal` / `plan` 模式下 `session/request_permission` 经由 `PendingPermissions` 路由到 IM 审批卡片；`yolo`（`bypass_permissions`）模式下直接自动选择 `allow_always` / `allow_once` 放行。
 - **steer 兼容层（Linux x64）**：`acp-steering-patch.ts` 校验已安装 Native JS 精确锚点，把完整运行时复制到 CodeLark 私有目录，以独立 socket 名称启动共享 JS service，绝不覆写已安装 CLI。通过 Native 内部消息通道路由 session/sandbox 与稳定消息 ID，在工具结果边界注入用户指令并返回回执；保留真实工具内容和错误状态，移除仅会覆盖文本的结构化渲染字段。取消/终态清理未送达项，不自动重投不确定请求。锚点不匹配或不支持平台时回退无中断排队。
-- **瞬态错误自动续接**：遇到 `429` / `resource_exhausted` / `unavailable` / `http/2 stream closed` 等瞬态错误且无未完成工具或挂起审批时，自动在同原生会话发起最多 2 次续接，明确提示不要重复已完成操作。
+- **瞬态错误自动续接**：遇到 `429` / `resource_exhausted` / `710022004` / `710012007`（容量/限流）或 `unavailable` / `http/2 stream closed` / `error code 710020702`（Doubao `SSE_GATEWAY_ERROR`）等瞬态错误且无未完成工具或挂起审批时，自动在同原生会话发起最多 2 次续接，明确提示不要重复已完成操作；若存在未完成工具或挂起审批则严格 fail-closed 不自动重试。
 - **镜像边界**：与 `cursor:acp` 一致，Doubao ACP 实时事件直连流式卡片，不注册后台本地文件 mirror；Bridge 停止时仅 detach 独立 Host，保留原生观察/执行连接；`/clear` 才主动关闭绑定的受管 ACP 子进程。
 
 ## 配置与存储契约

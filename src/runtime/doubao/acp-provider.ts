@@ -181,8 +181,8 @@ async function ensureDoubaoHostSessionWithRetry(
 }
 
 function retryableError(message: string): 'resource_exhausted' | 'transport' | undefined {
-  if (/\b(?:resource_exhausted|rate[_\s-]?limit|429|quota)\b/iu.test(message)) return 'resource_exhausted';
-  if (/\b(?:unavailable|service_unavailable|deadline_exceeded|econnreset|etimedout|502|503|504)\b|http\/2 stream closed|error code cancel|与共享服务断开/iu.test(message)) return 'transport';
+  if (/\b(?:resource_exhausted|rate[_\s-]?limit|429|quota)\b|too many requests|service is busy|\(error code (?:710022004|710012007)\)/iu.test(message)) return 'resource_exhausted';
+  if (/\b(?:unavailable|service_unavailable|deadline_exceeded|econnreset|etimedout|502|503|504)\b|http\/2 stream closed|error code cancel|与共享服务断开|error code 710020702/iu.test(message)) return 'transport';
   return undefined;
 }
 
@@ -1318,7 +1318,7 @@ export class DoubaoAcpProvider implements LLMProvider {
                 const update = record(payload.update);
                 const cloudId = typeof update.toolCallId === 'string' ? update.toolCallId : typeof update.messageId === 'string' ? update.messageId : undefined;
                 const previous = cloudId ? delivered.get(cloudId) : undefined;
-                if (!currentTurn.meta.requestMessageId && update.sessionUpdate === 'agent_message_chunk' && cloudId && !previous && oldAnswers.has(record(update.content).text)) {
+                if (!currentTurn.meta?.requestMessageId && update.sessionUpdate === 'agent_message_chunk' && cloudId && !previous && oldAnswers.has(record(update.content).text)) {
                   remember(cloudId, { turnId: 'stored-history', text: record(update.content).text });
                   return;
                 }
@@ -1499,7 +1499,7 @@ export class DoubaoAcpProvider implements LLMProvider {
                 const started = await host.startTurn({
                   sessionKey,
                   prompt: [{ type: 'text', text: retryPrompt }],
-                  meta: unsent ? { ...currentTurn.meta, userText: unsent } : currentTurn.meta,
+                  meta: unsent ? { ...(currentTurn.meta || {}), userText: unsent } : (currentTurn.meta || {}),
                 });
                 currentTurn = started.turn;
                 continue;
@@ -1525,8 +1525,8 @@ export class DoubaoAcpProvider implements LLMProvider {
                   sessionKey,
                   prompt: [{ type: 'text', text: unsent }],
                   meta: {
-                    ...currentTurn.meta,
-                    requestMessageId: currentTurn.meta.requestMessageId || `steer:${params.sessionId}:${Date.now()}`,
+                    ...(currentTurn.meta || {}),
+                    requestMessageId: currentTurn.meta?.requestMessageId || `steer:${params.sessionId}:${Date.now()}`,
                     userText: unsent,
                   },
                 });
@@ -1537,7 +1537,7 @@ export class DoubaoAcpProvider implements LLMProvider {
               steerTracker.flushUnstarted(outcome.status === 'aborted' || params.abortController?.signal.aborted ? '已取消' : '因上一轮未正常结束未能接续');
             }
 
-            const emptyCloudReplay = Boolean(params.reattachAcpTurnId && !currentTurn.meta.requestMessageId && visibleCloudUpdates === 0);
+            const emptyCloudReplay = Boolean(params.reattachAcpTurnId && !currentTurn.meta?.requestMessageId && visibleCloudUpdates === 0);
             if (outcome.status !== 'aborted' && !emptyCloudReplay) markAccepted();
             const finalModel = displayedModelFromConfigOptions(configOptions);
             emit('result', {

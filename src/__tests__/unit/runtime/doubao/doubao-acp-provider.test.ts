@@ -489,6 +489,204 @@ describe('Doubao ACP provider', () => {
     assert.equal(events.find((e) => e.type === 'result')?.data.outcome, 'completed');
   });
 
+  it('retries Doubao SSE_GATEWAY_ERROR (710020702) in direct mode unless a tool call is still incomplete', async () => {
+    const { client, provider, sessionId } = setup();
+    client.onPrompt = (_params, index) => {
+      if (index === 1) {
+        client.update({ sessionUpdate: 'tool_call', toolCallId: 'done-1', kind: 'execute', rawInput: { command: 'ls' } });
+        client.update({ sessionUpdate: 'tool_call_update', toolCallId: 'done-1', status: 'completed', rawOutput: 'ok' });
+        client.pending?.reject(new Error('Doubao ACP (-32603): system error (error code 710020702)'));
+        client.pending = undefined;
+      } else {
+        client.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '710020702 已自动续接完成' } });
+        client.end('end_turn');
+      }
+    };
+
+    const recovered = await collect(provider.streamChat({
+      sessionId,
+      runtime: 'doubao',
+      workingDirectory: '/tmp/doubao-retry-710020702',
+      prompt: '检查状态',
+    }));
+    const prompts = client.calls.filter((c) => c.method === 'session/prompt');
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1]?.params.prompt[0].text, /不要重复已完成/);
+    assert.equal(recovered.filter((e) => e.type === 'text').map((e) => e.data).join(''), '710020702 已自动续接完成');
+    assert.equal(recovered.find((e) => e.type === 'result')?.data.outcome, 'completed');
+
+    // Fail closed when an in-flight tool call has not finished before 710020702.
+    const unsafe = setup();
+    unsafe.client.onPrompt = () => {
+      unsafe.client.update({ sessionUpdate: 'tool_call', toolCallId: 'open-1', kind: 'execute', rawInput: { command: 'rm -rf ...' } });
+      unsafe.client.pending?.reject(new Error('Doubao ACP (-32603): system error (error code 710020702)'));
+      unsafe.client.pending = undefined;
+    };
+    const failed = await collect(unsafe.provider.streamChat({
+      sessionId: unsafe.sessionId,
+      runtime: 'doubao',
+      workingDirectory: '/tmp/doubao-retry-710020702-unsafe',
+      prompt: '执行危险工具',
+    }));
+    assert.equal(unsafe.client.calls.filter((c) => c.method === 'session/prompt').length, 1);
+    assert.match(failed.find((e) => e.type === 'error')?.data || '', /710020702/);
+    assert.equal(failed.some((e) => e.type === 'result'), false);
+  });
+
+  it('retries Doubao SSE_GATEWAY_ERROR (710020702) in hosted mode without repeating completed work', async () => {
+    let turnSeq = 0;
+    const startedPrompts: string[] = [];
+    const acked: string[] = [];
+    const sessionKey = 'doubao:bridge-hosted-710020702';
+    const turnListeners = new Map<string, Set<(evt: any) => void>>();
+    const emitTurnEvent = (turnId: string, evt: any) => {
+      for (const fn of turnListeners.get(turnId) || []) fn(evt);
+    };
+    const hostClient = {
+      connected: true,
+      async ensureSession() {
+        return {
+          session: {
+            sessionKey,
+            runtime: 'doubao',
+            bridgeSessionId: 'bridge-hosted-710020702',
+            nativeSessionId: 'native-hosted-710020702',
+            cwd: '/tmp/doubao-hosted-710020702',
+            state: 'ready',
+            connected: true,
+            configOptions: [],
+            modes: { currentModeId: 'default', availableModes: [] },
+            supportsSteer: true,
+          },
+          reused: false,
+        };
+      },
+      async getSessionStatus() {
+        return {
+          sessionKey,
+          runtime: 'doubao',
+          bridgeSessionId: 'bridge-hosted-710020702',
+          nativeSessionId: 'native-hosted-710020702',
+          cwd: '/tmp/doubao-hosted-710020702',
+          state: 'ready',
+          connected: true,
+          configOptions: [],
+          modes: { currentModeId: 'default', availableModes: [] },
+          supportsSteer: true,
+        };
+      },
+      async setSessionMode() {},
+      async setSessionConfigOption() { return { configOptions: [] }; },
+      async startTurn(params: { prompt: Array<{ text?: string }>; meta?: Record<string, any> }) {
+        turnSeq += 1;
+        startedPrompts.push(params.prompt[0]?.text || '');
+        const turnId = `turn-${turnSeq}`;
+        return {
+          turn: {
+            turnId,
+            sessionKey,
+            runtime: 'doubao',
+            bridgeSessionId: 'bridge-hosted-710020702',
+            nativeSessionId: 'native-hosted-710020702',
+            status: 'running',
+            startedAt: Date.now(),
+            lastSeq: 0,
+            lastEventAt: Date.now(),
+            pendingRequests: [],
+            meta: params.meta || {},
+          },
+        };
+      },
+      async subscribeTurn(params: { turnId: string }) {
+        if (params.turnId === 'turn-1') {
+          queueMicrotask(() => {
+            emitTurnEvent('turn-1', {
+              seq: 1,
+              timestamp: Date.now(),
+              kind: 'turn_end',
+              status: 'failed',
+              error: 'Doubao ACP (-32603): system error (error code 710020702)',
+              nativeSessionId: 'native-hosted-710020702',
+            });
+          });
+          return {
+            turn: {
+              turnId: 'turn-1',
+              sessionKey,
+              runtime: 'doubao',
+              bridgeSessionId: 'bridge-hosted-710020702',
+              nativeSessionId: 'native-hosted-710020702',
+              status: 'failed',
+              error: 'Doubao ACP (-32603): system error (error code 710020702)',
+              startedAt: Date.now(),
+              endedAt: Date.now(),
+              lastSeq: 1,
+              lastEventAt: Date.now(),
+              pendingRequests: [],
+            },
+          };
+        }
+        queueMicrotask(() => {
+          emitTurnEvent('turn-2', {
+            seq: 1,
+            timestamp: Date.now(),
+            kind: 'session_update',
+            params: { sessionId: 'native-hosted-710020702', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hosted 710020702 续接完成' } } },
+          });
+          emitTurnEvent('turn-2', {
+            seq: 2,
+            timestamp: Date.now(),
+            kind: 'turn_end',
+            status: 'completed',
+            stopReason: 'end_turn',
+            nativeSessionId: 'native-hosted-710020702',
+          });
+        });
+        return {
+          turn: {
+            turnId: 'turn-2',
+            sessionKey,
+            runtime: 'doubao',
+            bridgeSessionId: 'bridge-hosted-710020702',
+            nativeSessionId: 'native-hosted-710020702',
+            status: 'completed',
+            stopReason: 'end_turn',
+            startedAt: Date.now(),
+            endedAt: Date.now(),
+            lastSeq: 2,
+            lastEventAt: Date.now(),
+            pendingRequests: [],
+          },
+        };
+      },
+      onTurnEvent(turnId: string, listener: (evt: any) => void) {
+        const set = turnListeners.get(turnId) || new Set();
+        set.add(listener);
+        turnListeners.set(turnId, set);
+        return () => { set.delete(listener); };
+      },
+      onDisconnect() { return () => {}; },
+      async unsubscribeTurn() {},
+      async ackTurn(turnId: string) { acked.push(turnId); },
+    } as any;
+
+    const provider = new DoubaoAcpProvider(undefined, { hostClient, useHost: true, retryDelayMs: 0 });
+    const events = await collect(provider.streamChat({
+      sessionId: 'bridge-hosted-710020702',
+      runtime: 'doubao',
+      workingDirectory: '/tmp/doubao-hosted-710020702',
+      prompt: 'hosted 原始请求',
+    }));
+
+    assert.equal(startedPrompts.length, 2);
+    assert.equal(startedPrompts[0], 'hosted 原始请求');
+    assert.match(startedPrompts[1] || '', /不要重复已完成/);
+    assert.deepEqual(acked, ['turn-1']);
+    assert.equal(events.filter((e) => e.type === 'text').map((e) => e.data).join(''), 'hosted 710020702 续接完成');
+    assert.equal(events.find((e) => e.type === 'result')?.data.outcome, 'completed');
+    assert.equal(events.find((e) => e.type === 'result')?.data.hosted_turn_id, 'turn-2');
+  });
+
   it('reloads the ACP session when clearing an explicit model or effort override back to default', async () => {
     const clients: FakeDoubaoAcp[] = [];
     const launches: Array<string[] | undefined> = [];
