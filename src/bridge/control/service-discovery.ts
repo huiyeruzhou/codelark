@@ -60,8 +60,17 @@ function canonicalHome(codelarkHome: string): string {
   return process.platform === 'win32' ? resolved.toLocaleLowerCase() : resolved;
 }
 
-export function getBridgeDiscoveryDirectory(tempDirectory = os.tmpdir()): string {
+export function getLegacyTmpBridgeDiscoveryDirectory(tempDirectory = os.tmpdir()): string {
   return path.join(tempDirectory, `codelark-bridge-discovery-${userKey()}`, 'v1');
+}
+
+export function getBridgeDiscoveryDirectory(tempDirectory?: string): string {
+  if (tempDirectory !== undefined) {
+    return path.join(tempDirectory, `codelark-bridge-discovery-${userKey()}`, 'v1');
+  }
+  const envDir = process.env.CODELARK_BRIDGE_DISCOVERY_DIR?.trim();
+  if (envDir) return path.resolve(envDir);
+  return path.join(os.homedir(), '.codelark-bridge-discovery', 'v1');
 }
 
 function descriptorPath(codelarkHome: string, directory: string): string {
@@ -202,6 +211,7 @@ export async function startBridgeControlService(options: {
   runId: string;
   handlers: BridgeControlHandlers;
   discoveryDirectory?: string;
+  descriptorMaintenanceIntervalMs?: number;
 }): Promise<BridgeControlService> {
   const token = crypto.randomBytes(32).toString('base64url');
   const server = http.createServer(async (request, response) => {
@@ -368,10 +378,35 @@ export async function startBridgeControlService(options: {
   const discoveryDirectory = options.discoveryDirectory || getBridgeDiscoveryDirectory();
   const filePath = descriptorPath(descriptor.codelarkHome, discoveryDirectory);
   writeDescriptor(filePath, descriptor);
+
+  // Periodically ensure our descriptor still exists on disk (e.g. if an external
+  // cleanup job removed it while the daemon stayed alive).
+  let closed = false;
+  const maintenanceMs = options.descriptorMaintenanceIntervalMs ?? 5 * 60_000;
+  const maintenanceTimer = maintenanceMs > 0
+    ? setInterval(() => {
+      if (closed) return;
+      try {
+        if (!fs.existsSync(filePath)) {
+          writeDescriptor(filePath, descriptor);
+          return;
+        }
+        const current = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<BridgeServiceDescriptor>;
+        if (current.runId === descriptor.runId) return;
+        // Another live instance replaced our file; leave it untouched.
+      } catch {
+        try { writeDescriptor(filePath, descriptor); } catch { /* ignore transient fs errors */ }
+      }
+    }, maintenanceMs)
+    : undefined;
+  maintenanceTimer?.unref();
+
   return {
     descriptor,
     discoveryDirectory,
     close: async () => {
+      closed = true;
+      if (maintenanceTimer) clearInterval(maintenanceTimer);
       await new Promise<void>((resolve) => server.close(() => resolve()));
       try {
         const current = JSON.parse(fs.readFileSync(filePath, 'utf8')) as BridgeServiceDescriptor;
@@ -381,7 +416,7 @@ export async function startBridgeControlService(options: {
   };
 }
 
-export function readBridgeServiceDescriptors(directory = getBridgeDiscoveryDirectory()): BridgeServiceDescriptor[] {
+function readDescriptorsFromDirectory(directory: string): BridgeServiceDescriptor[] {
   let names: string[];
   try { names = fs.readdirSync(directory).filter((name) => name.endsWith('.json')); }
   catch { return []; }
@@ -391,6 +426,23 @@ export function readBridgeServiceDescriptors(directory = getBridgeDiscoveryDirec
       return descriptor.version === 1 && descriptor.endpoint.startsWith('http://127.0.0.1:') ? [descriptor] : [];
     } catch { return []; }
   });
+}
+
+export function readBridgeServiceDescriptors(directory?: string): BridgeServiceDescriptor[] {
+  if (directory !== undefined) {
+    return readDescriptorsFromDirectory(directory);
+  }
+  const primaryDir = getBridgeDiscoveryDirectory();
+  const legacyDir = getLegacyTmpBridgeDiscoveryDirectory();
+  const dirs = primaryDir === legacyDir ? [primaryDir] : [primaryDir, legacyDir];
+  const byHome = new Map<string, BridgeServiceDescriptor>();
+  for (const dir of dirs) {
+    for (const descriptor of readDescriptorsFromDirectory(dir)) {
+      const key = canonicalHome(descriptor.codelarkHome);
+      if (!byHome.has(key)) byHome.set(key, descriptor);
+    }
+  }
+  return Array.from(byHome.values());
 }
 
 async function requestDescriptor<T>(

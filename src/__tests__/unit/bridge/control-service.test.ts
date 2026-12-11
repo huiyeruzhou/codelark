@@ -14,7 +14,9 @@ import {
   deliverPlatformMessageToSession,
   deliverUrgentMessageToSession,
   discoverBridgeSessions,
+  getBridgeDiscoveryDirectory,
   listRemoteConditionMonitors,
+  readBridgeServiceDescriptors,
   readBridgeUrgentStatus,
   startBridgeControlService,
   type BridgeControlService,
@@ -551,5 +553,36 @@ describe('bridge control service', () => {
         return true;
       },
     );
+  });
+
+  it('defaults bridge discovery to a persistent home directory and heals deleted descriptors', async () => {
+    const defaultDir = getBridgeDiscoveryDirectory();
+    assert.equal(defaultDir, path.join(os.homedir(), '.codelark-bridge-discovery', 'v1'));
+    assert.notEqual(path.dirname(defaultDir), os.tmpdir());
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-discovery-heal-'));
+    roots.push(root);
+    const directory = path.join(root, 'discovery');
+    const home = path.join(root, 'home');
+    services.push(await startBridgeControlService({
+      codelarkHome: home,
+      runId: 'run-heal',
+      discoveryDirectory: directory,
+      descriptorMaintenanceIntervalMs: 30,
+      handlers: {
+        listSessions: () => [],
+        receiveInput: () => {},
+      },
+    }));
+    assert.equal(readBridgeServiceDescriptors(directory).length, 1);
+
+    // Simulate external /tmp cleanup deleting the discovery directory while daemon is running.
+    fs.rmSync(directory, { recursive: true, force: true });
+    assert.equal(readBridgeServiceDescriptors(directory).length, 0);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const healed = readBridgeServiceDescriptors(directory);
+    assert.equal(healed.length, 1);
+    assert.equal(healed[0]?.runId, 'run-heal');
   });
 });
