@@ -987,9 +987,10 @@ async function waitForKimiInputReadyWithRelaunch(
 
 export function isKimiWorkspaceTrustPrompt(screenText: string): boolean {
   const normalized = normalizeKimiScreenText(screenText);
-  if (!/Trust this folder/i.test(normalized)) return false;
-  // Kimi 2.4.0 simplified the trust dialog ("Trust and continue / Exit");
-  // older versions listed MCP opt-in ("Enable project MCP servers / Don't trust").
+  if (!/Trust this (?:folder|project)/i.test(normalized)) return false;
+  // Kimi 2.4.0 simplified the trust dialog ("Trust this folder" -> "Trust and
+  // continue / Exit"), and 2.10.0 reworded the title to "Trust this project?".
+  // Older versions listed MCP opt-in ("Enable project MCP servers / Don't trust").
   // Accept any trust screen whose default action can be confirmed with Enter.
   return /Trust and continue/i.test(normalized)
     || /Enable project MCP servers/i.test(normalized);

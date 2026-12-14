@@ -10,6 +10,7 @@ import { getRuntimeTmuxInputState } from '../../../../runtime/tmux/input-state-m
 import { computeKimiWorkspaceDirName } from '../../../../runtime/kimi/session-index.js';
 import {
   buildKimiTmuxLaunchCommand,
+  isKimiWorkspaceTrustPrompt,
   restartKimiTmuxInputSession,
   streamKimiTmuxTui,
 } from '../../../../runtime/kimi/tmux-provider.js';
@@ -766,5 +767,26 @@ describe('kimi-tmux-provider workflow', () => {
       fs.rmSync(kimiHome, { recursive: true, force: true });
       fs.rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  it('detects both folder-based and project-based Kimi workspace trust prompts', () => {
+    assert.equal(
+      isKimiWorkspaceTrustPrompt([
+        'Trust this project?',
+        '↑↓ navigate · Enter select · Esc exit',
+        '/tmp/workspace',
+        '❯ Trust and continue',
+        '  Exit',
+      ].join('\n')),
+      true,
+    );
+    assert.equal(
+      isKimiWorkspaceTrustPrompt([
+        'MCP servers only run in trusted folders.',
+        '❯ Trust this folder',
+        '  Enable project MCP servers.',
+      ].join('\n')),
+      true,
+    );
   });
 });
