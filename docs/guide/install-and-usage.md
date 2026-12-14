@@ -17,6 +17,9 @@ Bridge 每个本地自然日最多检查一次 npm 最新版本。检查由当�
 - “立即更新并重启”会在后台执行全局 npm 安装，然后停止并重新启动 CodeLark；它不执行 git pull、项目构建或测试。
 - “忽略此版本”会停止提示这个版本，直到 npm 发布更高版本。
 - 卡片保留可复制的手动命令：`npm install -g --yes codelark && codelark stop && codelark start`。
+- 升级提示卡和一键升级后的完成卡会显示「本次更新」。提示卡读取 npm 最新版本的摘要，完成卡读取实际安装版本的摘要。旧版 Bridge 的提示卡可能没有摘要，升级重启后仍可在完成卡看到。
+
+发版时，在 `package.json` 的 `codelarkHighlights` 数组里填写本版 2–3 条中文纯文本。卡片最多显示 3 条，每条最多 60 个字符；缺少有效摘要时保留原有卡片，不额外请求发布说明。
 
 检查状态保存在 `~/.codelark/version-check.json`，Bridge 启动时读取一次，之后在进程内缓存；不会因为每条消息反复读取文件。自动更新日志写在 `~/.codelark/logs/version-update-*.log`。
 

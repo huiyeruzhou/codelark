@@ -7,16 +7,19 @@ import { describe, it } from 'node:test';
 
 import type { BaseChannelAdapter } from '../../../../channels/contracts.js';
 import { _testOnlyWaitForDeliveryQueuesForTests } from '../../../../channels/delivery/deliver.js';
+import { buildRichCardContent } from '../../../../channels/feishu/markdown.js';
 import type { InboundMessage, OutboundMessage, SendResult } from '../../../../domain/index.js';
 import { initBridgeContext } from '../../../../bridge/host/context.js';
 import { JsonFileStore } from '../../../../storage/json-store.js';
 import {
   buildVersionUpdateCard,
+  buildVersionUpdateCompletedCard,
   createDailyVersionUpdateRuntime,
   MANUAL_VERSION_UPDATE_COMMAND,
   parseVersionUpdateCallbackData,
 } from '../../../../bridge/update/runtime.js';
-import type { DailyVersionChecker, VersionCheckState } from '../../../../bridge/update/version-check.js';
+import type { DailyVersionChecker, VersionCheckState, VersionUpdateNotice } from '../../../../bridge/update/version-check.js';
+import { resolveInstalledCodelarkRelease } from '../../../../bridge/update/installed-version.js';
 import { consumeStartupNoticeTarget } from '../../../../bridge/startup-notice-target.js';
 
 initBridgeContext({
@@ -30,7 +33,7 @@ initBridgeContext({
   lifecycle: {},
 });
 
-function fakeChecker(notice: { currentVersion: string; latestVersion: string } | null) {
+function fakeChecker(notice: VersionUpdateNotice | null) {
   let state: VersionCheckState = {
     latestVersion: notice?.latestVersion || null,
     ignoredUntilVersion: null,
@@ -111,6 +114,32 @@ describe('daily version update user stories', () => {
       '立即更新并重启',
       '忽略此版本',
     ]);
+  });
+
+  it('renders the highlights above the manual command and uses local metadata after a restart', async (t) => {
+    const highlights = ['支持 agy', '接入通用 ACP'];
+    const { checker } = fakeChecker({ currentVersion: '1.2.3', latestVersion: '1.3.0', highlights });
+    const { adapter, sent } = fakeAdapter();
+    createDailyVersionUpdateRuntime({ checker, currentVersion: '1.2.3' }).onFirstUserMessage(adapter, inbound());
+    await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+    const card = sent[0]!.richCard!;
+    assert.deepEqual(card.sections[1], { title: '本次更新', text: '• 支持 agy\n• 接入通用 ACP' });
+    assert.equal(card.sections[2]?.code?.text, MANUAL_VERSION_UPDATE_COMMAND);
+    assert.match(buildRichCardContent(card, 'chat-1'), /本次更新.*支持 agy.*接入通用 ACP/);
+
+    // An old receipt has no highlights, and npm latest may change before installation.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-release-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      name: 'codelark', version: '1.3.1', codelarkHighlights: ['修复了会话恢复问题'],
+    }));
+    const installed = resolveInstalledCodelarkRelease({ entrypoint: path.join(dir, 'dist', 'daemon.mjs') });
+    const done = buildVersionUpdateCompletedCard('chat-1', '1.3.0', card.updateKey, installed);
+    assert.equal(done.updateKey, card.updateKey);
+    assert.equal(done.title, 'CodeLark v1.3.1 更新完成');
+    assert.match(buildRichCardContent(done), /本次更新.*修复了会话恢复问题/);
+    assert.equal(buildVersionUpdateCompletedCard('chat-1', '1.4.0', undefined, installed).sections.length, 2);
+    assert.equal(buildVersionUpdateCompletedCard('chat-1', '1.3.0', undefined, null).sections.length, 2);
   });
 
   it('does not claim the daily check for a non-Feishu adapter', async () => {

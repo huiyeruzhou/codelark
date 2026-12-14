@@ -3903,7 +3903,7 @@ async function deliverStartupNotifications(channelChatCheck: StartupChannelChatC
       await deliverBridgeNotice(
         adapter,
         target.address,
-        `CodeLark v${operation.version} 更新完成，Bridge 已重启并恢复在线。`,
+        `${richCard.title}，Bridge 已重启并恢复在线。`,
         {
           sessionId: target.binding?.bridgeSessionId || target.sessionId,
           audit: false,

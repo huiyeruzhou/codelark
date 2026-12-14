@@ -12,7 +12,7 @@ import {
   type VersionCheckState,
   type VersionCheckStateStore,
 } from '../../../../bridge/update/version-check.js';
-import { resolveInstalledCodelarkVersion } from '../../../../bridge/update/installed-version.js';
+import { readCodelarkRelease, resolveInstalledCodelarkVersion, type CodelarkRelease } from '../../../../bridge/update/installed-version.js';
 
 class MemoryStateStore implements VersionCheckStateStore {
   reads = 0;
@@ -38,15 +38,34 @@ const emptyState = (): VersionCheckState => ({
 });
 
 describe('daily CodeLark version check', () => {
+  it('reads up to three compact highlights in the same npm request and keeps the old cache format', async (t) => {
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
+      version: '1.3.0',
+      codelarkHighlights: [null, '  ', '支持\n agy ', '🚀'.repeat(61), '接入 ACP', '多余项'],
+    }));
+    const store = new MemoryStateStore(emptyState());
+    const checker = createDailyVersionChecker({ currentVersion: '1.2.3', stateStore: store, disabled: () => false });
+    assert.deepEqual(await checker.checkOnFirstMessage(), {
+      currentVersion: '1.2.3',
+      latestVersion: '1.3.0',
+      highlights: ['支持 agy', `${'🚀'.repeat(59)}…`, '接入 ACP'],
+    });
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal('highlights' in store.state, false);
+    for (const codelarkHighlights of [undefined, 'wrong shape', [null, {}, ' ']]) {
+      assert.deepEqual(readCodelarkRelease({ version: '1.3.0', codelarkHighlights }), { version: '1.3.0' });
+    }
+  });
+
   it('reads state at startup, then checks once on the first message of a local calendar day', async () => {
     const store = new MemoryStateStore(emptyState());
     let fetches = 0;
     const checker = createDailyVersionChecker({
       currentVersion: '1.2.3',
       stateStore: store,
-      fetchLatestVersion: async () => {
+      fetchLatestRelease: async () => {
         fetches += 1;
-        return '1.3.0';
+        return { version: '1.3.0' };
       },
       now: () => new Date(2026, 6, 25, 9, 0, 0),
       disabled: () => false,
@@ -77,9 +96,9 @@ describe('daily CodeLark version check', () => {
     const checker = createDailyVersionChecker({
       currentVersion: '1.2.3',
       stateStore: store,
-      fetchLatestVersion: async () => {
+      fetchLatestRelease: async () => {
         fetches += 1;
-        return '1.3.0';
+        return { version: '1.3.0' };
       },
       now: () => new Date(2026, 6, 25, 18, 0, 0),
       disabled: () => false,
@@ -102,7 +121,7 @@ describe('daily CodeLark version check', () => {
     const checker = createDailyVersionChecker({
       currentVersion: '1.2.3',
       stateStore: store,
-      fetchLatestVersion: async () => latest,
+      fetchLatestRelease: async () => ({ version: latest }),
       now: () => new Date(2026, 6, day, 9, 0, 0),
       disabled: () => false,
     });
@@ -118,14 +137,14 @@ describe('daily CodeLark version check', () => {
 
   it('claims concurrent first messages before awaiting the registry', async () => {
     const store = new MemoryStateStore(emptyState());
-    let release: ((version: string) => void) | undefined;
+    let release: ((value: CodelarkRelease) => void) | undefined;
     let fetches = 0;
     const checker = createDailyVersionChecker({
       currentVersion: '1.0.0',
       stateStore: store,
-      fetchLatestVersion: () => {
+      fetchLatestRelease: () => {
         fetches += 1;
-        return new Promise<string>((resolve) => { release = resolve; });
+        return new Promise<CodelarkRelease>((resolve) => { release = resolve; });
       },
       now: () => new Date(2026, 6, 25, 9, 0, 0),
       disabled: () => false,
@@ -135,7 +154,7 @@ describe('daily CodeLark version check', () => {
     const second = checker.checkOnFirstMessage();
     assert.equal(await second, null);
     assert.equal(fetches, 1);
-    release?.('1.1.0');
+    release?.({ version: '1.1.0' });
     assert.equal((await first)?.latestVersion, '1.1.0');
   });
 
@@ -145,7 +164,7 @@ describe('daily CodeLark version check', () => {
     const checker = createDailyVersionChecker({
       currentVersion: '1.0.0',
       stateStore: store,
-      fetchLatestVersion: async () => {
+      fetchLatestRelease: async () => {
         fetches += 1;
         throw new Error('offline');
       },
@@ -164,9 +183,9 @@ describe('daily CodeLark version check', () => {
     const checker = createDailyVersionChecker({
       currentVersion: null,
       stateStore: new MemoryStateStore(emptyState()),
-      fetchLatestVersion: async () => {
+      fetchLatestRelease: async () => {
         fetches += 1;
-        return '1.0.0';
+        return { version: '1.0.0' };
       },
       disabled: () => false,
     });

@@ -3,6 +3,7 @@ import { enqueueBridgeNotice } from '../../channels/delivery/feedback.js';
 import type { InboundMessage, OutboundRichCard } from '../../domain/index.js';
 import { sanitizeInput } from '../../shared/security/validators.js';
 import { startDetachedLogMonitor } from '../background/detached-log-monitor.js';
+import { resolveInstalledCodelarkRelease } from './installed-version.js';
 import {
   clearStartupNoticeTarget,
   saveStartupNoticeTarget,
@@ -65,6 +66,13 @@ export function parseVersionUpdateCallbackData(
   return { action, version };
 }
 
+function highlightSections(highlights?: string[]): OutboundRichCard['sections'] {
+  if (!highlights?.length) return [];
+  // CardKit treats section text as Markdown. Keep release copy as plain text.
+  const lines = highlights.map(line => `• ${line.replace(/[\\`*_[\]~]/gu, '\\$&').replaceAll('<', '＜').replaceAll('>', '＞')}`);
+  return [{ title: '本次更新', text: lines.join('\n') }];
+}
+
 export function buildVersionUpdateCard(
   notice: VersionUpdateNotice,
   chatId = 'global',
@@ -76,6 +84,7 @@ export function buildVersionUpdateCard(
     updateTtlMs: null,
     sections: [
       { fields: [['当前版本', `v${notice.currentVersion}`], ['最新版本', `v${notice.latestVersion}`]] },
+      ...highlightSections(notice.highlights),
       {
         text: '也可以复制命令手动更新：',
         code: { text: MANUAL_VERSION_UPDATE_COMMAND, language: 'bash' },
@@ -135,9 +144,14 @@ function buildUpdatingCard(chatId: string, version: string, logPath: string): Ou
 
 export function buildVersionUpdateCompletedCard(
   chatId: string,
-  version: string,
-  updateKey = versionUpdateCardKey(chatId, version),
+  targetVersion: string,
+  updateKey = versionUpdateCardKey(chatId, targetVersion),
+  installed = resolveInstalledCodelarkRelease(),
 ): OutboundRichCard {
+  // The worker rechecks npm before installing. Its version can be newer than
+  // the original card, and older bridges have no highlights in their receipt.
+  const actual = normalizeVersion(installed?.version);
+  const version = actual && compareVersions(actual, targetVersion) >= 0 ? actual : targetVersion;
   return {
     title: `CodeLark v${version} 更新完成`,
     template: 'green',
@@ -146,6 +160,7 @@ export function buildVersionUpdateCompletedCard(
     sections: [
       { text: '安装完成，Bridge 已重启并恢复在线。' },
       { fields: [['当前版本', `v${version}`]] },
+      ...highlightSections(actual === version ? installed?.highlights : undefined),
     ],
   };
 }

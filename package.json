@@ -1,6 +1,11 @@
 {
   "name": "codelark",
   "version": "0.6.0",
+  "codelarkHighlights": [
+    "发送 /runtime agy 即可切换到 Google Antigravity。",
+    "通过 /acp 或 Web 工作台接入其他 ACP 工具。",
+    "Bridge 重启后，常驻 ACP 会话的待审批请求不再丢失。"
+  ],
   "description": "Installable CodeLark bridge with local setup UI and background service",
   "license": "MIT",
   "homepage": "https://github.com/huiyeruzhou/codelark#readme",

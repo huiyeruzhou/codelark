@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { CODELARK_HOME } from '../../configuration/paths.js';
+import { readCodelarkRelease, type CodelarkRelease } from './installed-version.js';
 
 export const VERSION_CHECK_STATE_PATH = path.join(CODELARK_HOME, 'version-check.json');
 export const VERSION_CHECK_DISABLED_ENV = 'CODELARK_DISABLE_DAILY_VERSION_CHECK';
@@ -17,6 +18,7 @@ export interface VersionCheckState {
 export interface VersionUpdateNotice {
   currentVersion: string;
   latestVersion: string;
+  highlights?: string[];
 }
 
 export interface VersionCheckStateStore {
@@ -33,7 +35,7 @@ export interface DailyVersionChecker {
 export interface DailyVersionCheckerDeps {
   currentVersion: string | null;
   stateStore?: VersionCheckStateStore;
-  fetchLatestVersion?: () => Promise<string>;
+  fetchLatestRelease?: () => Promise<CodelarkRelease>;
   now?: () => Date;
   disabled?: () => boolean;
 }
@@ -136,21 +138,20 @@ export function createFileVersionCheckStateStore(
   };
 }
 
-export async function fetchLatestCodelarkVersion(): Promise<string> {
+export async function fetchLatestCodelarkRelease(): Promise<CodelarkRelease> {
   const response = await fetch(NPM_LATEST_URL, {
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(VERSION_CHECK_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`npm registry returned HTTP ${response.status}`);
-  const payload = await response.json() as { version?: unknown };
-  const version = normalizeVersion(payload.version);
-  if (!version) throw new Error('npm registry returned an invalid codelark version');
-  return version;
+  const release = readCodelarkRelease(await response.json());
+  if (!release) throw new Error('npm registry returned an invalid codelark version');
+  return release;
 }
 
 export function createDailyVersionChecker(deps: DailyVersionCheckerDeps): DailyVersionChecker {
   const stateStore = deps.stateStore || createFileVersionCheckStateStore();
-  const fetchLatestVersion = deps.fetchLatestVersion || fetchLatestCodelarkVersion;
+  const fetchLatestRelease = deps.fetchLatestRelease || fetchLatestCodelarkRelease;
   const now = deps.now || (() => new Date());
   const disabled = deps.disabled || (() => process.env[VERSION_CHECK_DISABLED_ENV] === '1');
   const currentVersion = normalizeVersion(deps.currentVersion);
@@ -172,8 +173,10 @@ export function createDailyVersionChecker(deps: DailyVersionCheckerDeps): DailyV
       if (state.lastCheckedDate === today) return null;
 
       let latestVersion: string;
+      let release: CodelarkRelease;
       try {
-        latestVersion = normalizeVersion(await fetchLatestVersion()) || '';
+        release = await fetchLatestRelease();
+        latestVersion = normalizeVersion(release.version) || '';
         if (!latestVersion) throw new Error('latest version is invalid');
       } catch (error) {
         persist({ ...state, lastCheckedDate: today });
@@ -189,7 +192,7 @@ export function createDailyVersionChecker(deps: DailyVersionCheckerDeps): DailyV
       ) {
         return null;
       }
-      return { currentVersion, latestVersion };
+      return { currentVersion, latestVersion, ...(release.highlights ? { highlights: release.highlights } : {}) };
     },
 
     ignoreVersion(version) {
