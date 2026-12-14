@@ -8,13 +8,14 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CursorAcpProvider, closeAllCursorAcpSessions, closeCursorAcpSession, interruptCursorAcpSession, getCursorAcpSessionActivity } from '../../../../runtime/cursor/acp-provider.js';
 import type { CursorAcpMessage } from '../../../../runtime/cursor/acp-client.js';
+import { AcpRpcError } from '../../../../runtime/acp/client.js';
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
 import { buildToolProgressBlocks } from '../../../../shared/progress/tool-rendering.js';
 import { buildTaskProgressMarkdown } from '../../../../channels/feishu/markdown.js';
 import { cursorLoginManager } from '../../../../runtime/cursor/login.js';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
 import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
-import { tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
+import { tryConnectExistingAcpHost, type AcpHostClient } from '../../../../runtime/acp/host-client.js';
 
 class FakeAcp {
   connected = true;
@@ -934,4 +935,108 @@ it('hosted Cursor ACP defense-in-depth auto-approves session/request_permission 
   client.end();
   const events = await eventsPromise;
   assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
+});
+
+for (const useHost of [false, true]) it(`creates a new native session when session/load reports missing session and local store is absent (host=${useHost})`, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codelark-acp-missing-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codelark-acp-missing-home-'));
+  const missingId = randomUUID();
+  const freshId = `fresh-${randomUUID()}`;
+  const loadAttempts: string[] = [];
+  let newCalls = 0;
+
+  const makeClient = () => {
+    const client = new FakeAcp();
+    client.nativeId = freshId;
+    const origRequest = client.request.bind(client);
+    client.request = async <T = unknown>(method: string, params: unknown = {}): Promise<T> => {
+      if (method === 'session/load') {
+        loadAttempts.push((params as any).sessionId);
+        throw new AcpRpcError(-32602, 'Invalid params', { message: `Session "${(params as any).sessionId}" not found` }, 'Cursor ACP');
+      }
+      if (method === 'session/new') {
+        newCalls += 1;
+      }
+      return origRequest<T>(method, params);
+    };
+    client.onPrompt = () => {
+      client.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已用新会话恢复' } });
+      client.end();
+    };
+    return client;
+  };
+
+  let server: Awaited<ReturnType<typeof startAcpHostServer>> | undefined;
+  let hostClient: AcpHostClient | undefined;
+  if (useHost) {
+    server = await startAcpHostServer({ socketPath: acpHostEndpoint(home), clientFactory: async () => makeClient() });
+    hostClient = (await tryConnectExistingAcpHost(home)) ?? undefined;
+    assert.ok(hostClient);
+  }
+  t.after(async () => {
+    if (hostClient) hostClient.detach();
+    if (server) await server.close(true);
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const provider = new CursorAcpProvider(undefined, {
+    useHost,
+    hostClient,
+    env: { CURSOR_CONFIG_DIR: root },
+    ...(useHost ? {} : { clientFactory: async () => makeClient() }),
+  });
+  const events = await collect(provider.streamChat({
+    sessionId: `bridge-${randomUUID()}`,
+    cursorSessionId: missingId,
+    cursorForce: true,
+    workingDirectory: root,
+    prompt: 'hello after cleanup',
+  }));
+
+  assert.deepEqual(loadAttempts, [missingId]);
+  assert.equal(newCalls, 1);
+  assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
+  assert.equal(events.find(e => e.type === 'result')?.data.session_id, freshId);
+  assert.ok(events.some(e => e.type === 'history_item' && /已自动新建 Cursor 会话/.test(e.data.content)));
+});
+
+it('does not silently create a new session on -32602 when local store.db still exists', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codelark-acp-existing-store-'));
+  const nativeId = randomUUID();
+  const dbPath = path.join(root, 'acp-sessions', nativeId, 'store.db');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)');
+  db.prepare('INSERT INTO meta VALUES (?, ?)').run('0', Buffer.from(JSON.stringify({ agentId: nativeId, isRunEverything: true })).toString('hex'));
+  db.close();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  let newCalls = 0;
+  const provider = new CursorAcpProvider(undefined, {
+    env: { CURSOR_CONFIG_DIR: root },
+    clientFactory: async () => {
+      const client = new FakeAcp();
+      client.request = async <T = unknown>(method: string): Promise<T> => {
+        if (method === 'initialize') return { agentCapabilities: { loadSession: true } } as T;
+        if (method === 'session/load') {
+          throw new AcpRpcError(-32602, 'Invalid params', { message: `Session "${nativeId}" not found` }, 'Cursor ACP');
+        }
+        if (method === 'session/new') newCalls += 1;
+        return {} as T;
+      };
+      return client;
+    },
+  });
+
+  const events = await collect(provider.streamChat({
+    sessionId: `bridge-${randomUUID()}`,
+    cursorSessionId: nativeId,
+    cursorForce: true,
+    workingDirectory: root,
+    prompt: 'should fail',
+  }));
+  assert.equal(newCalls, 0);
+  assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'failed');
+  assert.match(events.find(e => e.type === 'error')?.data || '', new RegExp(`Session "${nativeId}" not found`));
 });

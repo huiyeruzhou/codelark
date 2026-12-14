@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
-import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
+import { acpHostEndpoint, legacyTmpAcpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
+import { AcpRpcError } from '../../../../runtime/acp/client.js';
 import { tryConnectExistingAcpHost, getSharedAcpHostClient, detachSharedAcpHostClient, type AcpHostClient } from '../../../../runtime/acp/host-client.js';
 
 async function shutdownTestHost(client: AcpHostClient | null): Promise<void> {
@@ -118,4 +119,90 @@ it('rejects new work after accepting shutdown while the old CLI is still closing
   assert.equal(starts, 1);
   release();
   await current.waitForShutdown();
+});
+
+it('places acpHostEndpoint in persistent runtime dir when short enough and migrates idle legacy /tmp hosts', { timeout: 20000 }, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-persist-'));
+  const persistent = acpHostEndpoint(home, 'linux');
+  const legacy = legacyTmpAcpHostEndpoint(home, 'linux');
+  assert.equal(persistent, path.join(fs.realpathSync(home), 'runtime', 'acp-host.sock'));
+  assert.notEqual(persistent, legacy);
+  const deepHome = path.join(home, 'a'.repeat(90));
+  assert.equal(acpHostEndpoint(deepHome, 'linux'), legacyTmpAcpHostEndpoint(deepHome, 'linux'));
+
+  const legacyServer = await startAcpHostServer({
+    socketPath: legacy,
+    codeHash: 'legacy-tmp-build',
+    clientFactory: async () => ({
+      connected: true,
+      async request<T>(method: string): Promise<T> {
+        return (method === 'session/new' ? { sessionId: 'native' } : {}) as T;
+      },
+      notify() {}, respond() {}, reject() {}, onMessage() { return () => {}; }, onDisconnect() { return () => {}; }, close() {},
+    }),
+  });
+  let current: AcpHostClient | null = null;
+  t.after(async () => {
+    await shutdownTestHost(current);
+    await legacyServer.close(true);
+    detachSharedAcpHostClient();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const foundLegacy = await tryConnectExistingAcpHost(home);
+  assert.ok(foundLegacy);
+  assert.equal(foundLegacy.socketPath, legacy);
+  detachSharedAcpHostClient();
+
+  current = await getSharedAcpHostClient(home);
+  assert.equal(current.socketPath, persistent);
+  assert.equal(fs.existsSync(persistent), true);
+  assert.notEqual((await current.hello()).codeHash, 'legacy-tmp-build');
+});
+
+it('preserves AcpRpcError data.message across host-server without duplication', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-rpc-err-'));
+  const server = await startAcpHostServer({
+    socketPath: acpHostEndpoint(home),
+    clientFactory: async () => ({
+      connected: true,
+      async request<T>(method: string): Promise<T> {
+        if (method === 'session/load') {
+          throw new AcpRpcError(-32602, 'Invalid params', { message: 'Session "missing-123" not found' }, 'Cursor ACP');
+        }
+        return {} as T;
+      },
+      notify() {}, respond() {}, reject() {}, onMessage() { return () => {}; }, onDisconnect() { return () => {}; }, close() {},
+    }),
+  });
+  const client = await tryConnectExistingAcpHost(home);
+  assert.ok(client);
+  t.after(async () => {
+    detachSharedAcpHostClient();
+    await server.close(true);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    client.ensureSession({
+      sessionKey: 'cursor:test',
+      runtime: 'cursor',
+      bridgeSessionId: 'test',
+      executable: 'fixture',
+      args: [],
+      cwd: home,
+      label: 'Cursor ACP',
+      fingerprint: 'fp',
+      initializeParams: { protocolVersion: 1 },
+      nativeSessionId: 'missing-123',
+      requireLoadCapability: false,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof AcpRpcError);
+      assert.equal(error.code, -32602);
+      assert.match(error.message, /Session "missing-123" not found/);
+      assert.equal(error.message.match(/Session "missing-123" not found/g)?.length, 1);
+      return true;
+    },
+  );
 });

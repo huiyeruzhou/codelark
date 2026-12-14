@@ -10,7 +10,12 @@ import type { PendingPermissions } from '../permission-gateway.js';
 import { sseEvent } from '../sse.js';
 import { consumeSseEvents } from '../sse-stream-decoder.js';
 import { CURSOR_ACP_AUTH_FAILURE, cursorLoginManager } from './login.js';
-import { assertCursorAcpRestrictiveResume, cursorAcpSessionStorePath } from './acp-session-policy.js';
+import {
+  assertCursorAcpRestrictiveResume,
+  cursorAcpSessionStorePath,
+  hasCursorAcpSessionStore,
+  migrateLegacyCursorCliSessionToAcp,
+} from './acp-session-policy.js';
 import { readCursorNativeTodos } from './cli-store.js';
 import { CursorAcpClient, resolveCursorAcpExecutable, type CursorAcpClientOptions, type CursorAcpMessage } from './acp-client.js';
 import {
@@ -141,6 +146,22 @@ function record(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 }
 function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+
+function isCursorAcpSessionNotFoundError(
+  error: unknown,
+  sessionId: string,
+  env?: NodeJS.ProcessEnv,
+): boolean {
+  if (!sessionId || hasCursorAcpSessionStore(sessionId, env)) return false;
+  const code = record(error).code;
+  if (code !== -32602) return false;
+  const dataMessage = typeof record(record(error).data).message === 'string'
+    ? String(record(record(error).data).message)
+    : '';
+  const text = `${errorMessage(error)}\n${dataMessage}`;
+  return text.includes(`Session "${sessionId}" not found`)
+    || /Session "[^"]+" not found/i.test(text);
+}
 
 function todoStatus(value: unknown): TaskProgressInfo['status'] | 'cancelled' {
   if (value === 'completed' || value === 3) return 'completed';
@@ -735,7 +756,25 @@ export class CursorAcpProvider implements LLMProvider {
         try {
           if (params.abortController?.signal.aborted) interrupted = true;
           if (interrupted) return;
-          session = await prepareSession(params, options);
+          try {
+            session = await prepareSession(params, options);
+          } catch (error) {
+            if (!params.cursorSessionId || params.cursorForce === false || !isCursorAcpSessionNotFoundError(error, params.cursorSessionId, options.env)) {
+              throw error;
+            }
+            const cwd = path.resolve(params.workingDirectory || process.cwd());
+            const migrated = migrateLegacyCursorCliSessionToAcp(params.cursorSessionId, cwd, options.env);
+            if (migrated.migrated) {
+              session = await prepareSession(params, options);
+            } else {
+              emit('history_item', {
+                type: 'markdown',
+                role: 'system',
+                content: `原 Cursor ACP 会话（${params.cursorSessionId}）的本地会话库已不存在，已自动新建 Cursor 会话继续执行。`,
+              });
+              session = await prepareSession({ ...params, cursorSessionId: undefined }, options);
+            }
+          }
           const client = session.client!;
           emit('status', { session_id: session.nativeId, cwd: session.cwd });
           if (params.cursorReasoningEffort) {
@@ -1025,6 +1064,7 @@ export class CursorAcpProvider implements LLMProvider {
         };
 
         let accepted = false;
+        let nativeSessionId: string | undefined = params.cursorSessionId;
         const markAccepted = () => {
           if (accepted) return;
           accepted = true;
@@ -1060,7 +1100,6 @@ export class CursorAcpProvider implements LLMProvider {
           const todoHolder = { todos } as unknown as Session;
 
           let currentTurn: AcpTurnSnapshot;
-          let nativeSessionId: string | undefined = params.cursorSessionId;
           let effectiveCwd = cwd;
 
           if (params.reattachAcpTurnId) {
@@ -1089,17 +1128,9 @@ export class CursorAcpProvider implements LLMProvider {
             }
             const clearedReasoningOverride = Boolean(hostedCursorAppliedEffort.get(params.sessionId) && !requestedEffort);
             const authStamp = readCursorAuthStamp(options.env);
-            const fingerprint = JSON.stringify({
-              cwd,
-              nativeId: params.cursorSessionId || '',
-              force: params.cursorForce === true,
-              model: model || '',
-              authStamp,
-              ...(clearedReasoningOverride ? { resetAt: Date.now() } : {}),
-            });
-            const ensured = await host.ensureSession({
+            const buildEnsureParams = (targetNativeId: string | undefined) => ({
               sessionKey,
-              runtime: 'cursor',
+              runtime: 'cursor' as const,
               bridgeSessionId: params.sessionId,
               executable: options.executable || resolveCursorAcpExecutable(),
               args: [...(options.args || []), ...(model ? ['--model', model] : []), ...(params.cursorForce === true ? ['--force'] : []), 'acp'],
@@ -1107,25 +1138,52 @@ export class CursorAcpProvider implements LLMProvider {
               env: options.env as Record<string, string | undefined> | undefined,
               requestTimeoutMs: options.requestTimeoutMs,
               label: 'Cursor ACP',
-              fingerprint,
+              fingerprint: JSON.stringify({
+                cwd,
+                nativeId: targetNativeId || '',
+                force: params.cursorForce === true,
+                model: model || '',
+                authStamp,
+                ...(clearedReasoningOverride ? { resetAt: Date.now() } : {}),
+              }),
               initializeParams: {
                 protocolVersion: 1,
                 clientInfo: { name: 'codelark', version: '0.6.0' },
                 clientCapabilities: { _meta: { parameterizedModelPicker: true } },
               },
               authenticateParams: { methodId: 'cursor_login' },
-              nativeSessionId: params.cursorSessionId,
+              nativeSessionId: targetNativeId,
               requireLoadCapability: true,
               loadUnsupportedMessage: '此 Cursor ACP 版本不能恢复会话，未创建替代会话或重发输入。',
               duplicateNativeMessage: '这个 Cursor ACP 会话已有执行者，未启动第二个进程。',
               missingNativeIdMessage: 'Cursor ACP 未返回原生会话 ID。',
             });
+            let ensured;
+            try {
+              ensured = await host.ensureSession(buildEnsureParams(params.cursorSessionId));
+            } catch (error) {
+              if (!params.cursorSessionId || params.cursorForce === false || !isCursorAcpSessionNotFoundError(error, params.cursorSessionId, options.env)) {
+                throw error;
+              }
+              const migrated = migrateLegacyCursorCliSessionToAcp(params.cursorSessionId, cwd, options.env);
+              if (migrated.migrated) {
+                ensured = await host.ensureSession(buildEnsureParams(params.cursorSessionId));
+              } else {
+                emit('history_item', {
+                  type: 'markdown',
+                  role: 'system',
+                  content: `原 Cursor ACP 会话（${params.cursorSessionId}）的本地会话库已不存在，已自动新建 Cursor 会话继续执行。`,
+                });
+                nativeSessionId = undefined;
+                ensured = await host.ensureSession(buildEnsureParams(undefined));
+              }
+            }
             hostedCursorForce.set(params.sessionId, params.cursorForce === true);
             if (clearedReasoningOverride) hostedCursorAppliedEffort.delete(params.sessionId);
 
             let configOptions = ensured.session.configOptions as Array<Record<string, any>>;
             nativeSessionId = ensured.session.nativeSessionId;
-            if (!ensured.reused && params.cursorSessionId) {
+            if (!ensured.reused && params.cursorSessionId && nativeSessionId === params.cursorSessionId) {
               const savedTodos = readCursorNativeTodos(cursorAcpSessionStorePath(params.cursorSessionId, options.env));
               if (savedTodos) updateTodos(todoHolder, savedTodos, false);
             }
@@ -1502,7 +1560,7 @@ export class CursorAcpProvider implements LLMProvider {
           }
           emit('error', errorMessage(error));
           emit('result', {
-            ...(params.cursorSessionId ? { session_id: params.cursorSessionId } : {}),
+            ...(nativeSessionId ? { session_id: nativeSessionId } : {}),
             outcome: 'failed',
             ...(activeTurnId ? { hosted_turn_id: activeTurnId } : {}),
           });

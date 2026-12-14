@@ -244,8 +244,7 @@ function canonicalPath(value: string): string {
   }
 }
 
-/** Stable socket/pipe path per CODELARK_HOME; survives Bridge restarts. */
-export function acpHostEndpoint(home = CODELARK_HOME, platform = process.platform): string {
+export function legacyTmpAcpHostEndpoint(home = CODELARK_HOME, platform = process.platform): string {
   const identity = canonicalPath(home);
   const hash = createHash('sha256')
     .update(platform === 'win32' ? identity.toLowerCase() : identity)
@@ -255,6 +254,21 @@ export function acpHostEndpoint(home = CODELARK_HOME, platform = process.platfor
     return `\\\\.\\pipe\\codelark-acp-${hash}`;
   }
   return path.join('/tmp', `codelark-acp-${hash}`, 'host.sock');
+}
+
+/** Stable socket/pipe path per CODELARK_HOME; survives Bridge restarts and /tmp cleanups. */
+export function acpHostEndpoint(home = CODELARK_HOME, platform = process.platform): string {
+  if (platform === 'win32') {
+    return legacyTmpAcpHostEndpoint(home, platform);
+  }
+  const identity = canonicalPath(home);
+  const persistent = path.join(identity, 'runtime', 'acp-host.sock');
+  // POSIX AF_UNIX sun_path is capped at 104–108 bytes; keep the socket inside
+  // CODELARK_HOME/runtime whenever it fits, falling back to /tmp only for deep paths.
+  if (Buffer.byteLength(persistent, 'utf8') <= 96) {
+    return persistent;
+  }
+  return legacyTmpAcpHostEndpoint(home, platform);
 }
 
 export function acpHostStateFile(home = CODELARK_HOME): string {

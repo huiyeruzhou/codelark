@@ -24,9 +24,27 @@ export interface AcpClientOptions {
   stdinPipe?: boolean;
 }
 
+function formatAcpRpcError(code: number, message: string, data: unknown, label: string): string {
+  let detail = '';
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const record = data as Record<string, unknown>;
+    if (typeof record.message === 'string' && record.message.trim()) {
+      detail = record.message.trim();
+    } else if (typeof record.detail === 'string' && record.detail.trim()) {
+      detail = record.detail.trim();
+    }
+  } else if (typeof data === 'string' && data.trim()) {
+    detail = data.trim();
+  }
+  if (detail && !message.includes(detail)) {
+    return `${label} (${code}): ${message}: ${detail}`;
+  }
+  return `${label} (${code}): ${message}`;
+}
+
 export class AcpRpcError extends Error {
   constructor(readonly code: number, message: string, readonly data?: unknown, label = 'ACP') {
-    super(`${label} (${code}): ${message}`);
+    super(formatAcpRpcError(code, message, data, label));
   }
 }
 

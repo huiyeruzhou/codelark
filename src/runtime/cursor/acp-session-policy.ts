@@ -22,6 +22,14 @@ export function cursorAcpSessionStorePath(sessionId: string, env: NodeJS.Process
   return path.join(resolveCursorConfigRoot(env), 'acp-sessions', sessionId, 'store.db');
 }
 
+export function hasCursorAcpSessionStore(sessionId: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    return fs.existsSync(cursorAcpSessionStorePath(sessionId, env));
+  } catch {
+    return false;
+  }
+}
+
 function readCursorStoreMetadata(storePath: string): { name?: string; isRunEverything?: boolean } {
   let db: DatabaseSync | undefined;
   try {
