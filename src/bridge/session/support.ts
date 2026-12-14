@@ -31,7 +31,6 @@ import {
   getSessionActiveRuntime,
   getSessionAcpAgentId,
   getSessionAcpMode,
-  getSessionAcpModel,
   getSessionAcpReasoningEffort,
   getSessionAcpSessionId,
   getSessionAgySessionId,
@@ -632,7 +631,9 @@ export function resolveAcpRuntimeConfig(session?: BridgeSession | null, binding?
   const { config } = scopedConfigForRuntime(binding, session);
   const agentId = getSessionAcpAgentId(session) || config.runtime.acp.agentId.trim();
   const agent = agentId ? getRegisteredAcpAgent(agentId) : undefined;
-  const model = getSessionAcpModel(session) || config.runtime.acp.model.trim() || undefined;
+  // runtime.acp.model in the session record is the last reported native
+  // model, not an instruction to override the next /model selection.
+  const model = config.runtime.acp.model.trim() || undefined;
   const mode = getSessionAcpMode(session) || config.runtime.acp.mode.trim() || undefined;
   const reasoningEffort = getSessionAcpReasoningEffort(session) || config.runtime.acp.reasoningEffort.trim() || undefined;
   return {
@@ -651,7 +652,7 @@ export function resolveDisplayedAcpModel(
   binding?: ChannelChat | null,
 ): string {
   const { effective, config } = scopedConfigForRuntime(binding, session);
-  const configured = getSessionAcpModel(session) || config.runtime.acp.model.trim();
+  const configured = config.runtime.acp.model.trim();
   if (configured && effective.provenance.get('runtime.acp.model')?.source === 'session') return configured;
   const acpSessionId = getSessionAcpSessionId(session);
   if (acpSessionId) {

@@ -78,8 +78,10 @@ CodeLark 会把当前聊天切换到 `agy` 运行时，并为它保持独立的�
 对于熟悉命令行的用户，也可以直接用一条消息完成注册和探测：
 
 ```text
-/acp add opencode opencode acp OPENAI_API_KEY=sk-xxx --queue --prompt
+/acp add opencode opencode acp --queue --prompt
 ```
+
+密钥建议在 Web 工作台的环境变量栏填写。聊天命令的原文会留在消息历史中，启动参数也会出现在框架列表里，请勿在这两处填写密钥。
 
 支持的可选标志：
 
@@ -99,3 +101,5 @@ CodeLark 会把当前聊天切换到 `agy` 运行时，并为它保持独立的�
 
 - 在同一个群聊里执行 `/runtime opencode`、`...`、再 `/runtime goose`、再 `/runtime opencode` 时，CodeLark 会自动恢复你上次在 `opencode` 下的会话，而不会和 `goose` 或内置 `codex` / `agy` 混淆。
 - 当配置或探测提示需要认证时（例如未登录的第三方 CLI），CodeLark 会返回清晰的中文提示并引导使用 `/acp edit` 或终端登录后重试。
+- 未声明 `loadSession` 的框架可以在进程存活期间连续对话、切换其支持的模型和模式。进程关闭或启动配置变化后不能恢复原生上下文，CodeLark 会提示 `/clear`，不会自动创建替代会话并重发输入。
+- 使用常驻 `acp-host` 时，bridge 热更新不会代答待审批请求；续接后仍需人工处理。直连模式不跨进程保留正在执行的任务。

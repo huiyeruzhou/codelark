@@ -4486,24 +4486,25 @@ describe('app-server real Feishu execution selection', () => {
     assert.match(runHarnessFailure(['--dry-run', '--launch-bridge', '--codex-app-server', '--runtime', 'claude']), /requires an isolated Codex bridge/);
   });
 
-  it('dry-runs Doubao ACP runtime-message through the shared real Feishu matrix', () => {
+  for (const runtime of ['doubao', 'agy', 'acp']) it(`dry-runs ${runtime} ACP runtime-message through the shared real Feishu matrix`, () => {
     const report = JSON.parse(runHarness([
       '--dry-run',
       '--launch-bridge',
       '--scenario',
       'runtime-message',
       '--runtime',
-      'doubao',
+      runtime,
+      ...(runtime === 'acp' ? ['--acp-agent-id', 'test-registered'] : []),
       '--provider',
       'acp',
       '--run-id',
-      'unit-doubao-acp',
+      `unit-${runtime}-acp`,
     ]));
     assert.equal(report.dryRun, true);
-    assert.equal(report.coverage.testName, 'real-feishu::runtime-message::doubao-acp');
+    assert.equal(report.coverage.testName, `real-feishu::runtime-message::${runtime}-acp`);
     assert.equal(report.coverage.providerCoverage, 'runtime-parameterized');
     assert.equal(report.canonicalEligibility.eligible, true);
-    assert.ok(report.commands.includes('/runtime doubao'));
+    assert.ok(report.commands.includes(`/runtime ${runtime === 'acp' ? 'test-registered' : runtime}`));
     assert.ok(report.commands.includes('/p acp'));
   });
 });

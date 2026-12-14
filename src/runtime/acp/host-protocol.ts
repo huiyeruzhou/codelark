@@ -240,6 +240,15 @@ export function makeAcpSessionKey(runtime: AcpRuntimeKind, bridgeSessionId: stri
   return `${runtime}:${bridgeSessionId}`;
 }
 
+export function hasAcpSessionCapability(caps: Record<string, unknown>, name: string): boolean {
+  if (name === 'load' && (caps.loadSession === true || caps.load_session === true)) return true;
+  return [caps.sessionCapabilities, caps.session_capabilities].some(group => {
+    if (!group || typeof group !== 'object') return false;
+    const value = (group as Record<string, unknown>)[name];
+    return value === true || Boolean(value && typeof value === 'object' && !Array.isArray(value));
+  });
+}
+
 function canonicalPath(value: string): string {
   let existing = path.resolve(value);
   const suffix: string[] = [];

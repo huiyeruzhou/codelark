@@ -13,6 +13,7 @@ import {
   type AcpHostClient,
 } from './host-client.js';
 import {
+  hasAcpSessionCapability,
   makeAcpSessionKey,
   type AcpApprovalPolicy,
   type AcpPendingServerRequest,
@@ -20,6 +21,7 @@ import {
   type AcpTurnSnapshot,
 } from './host-protocol.js';
 import { consumeHostedAcpTurn } from './hosted-session.js';
+import { redactAcpDiagnostic } from './registry.js';
 import {
   displayedModelFromAcpConfigOptions,
   type AcpEmitFn,
@@ -48,7 +50,6 @@ function mapPlanStatus(status: unknown): TaskProgressInfo['status'] {
 }
 
 interface DirectSession {
-  bridgeId: string;
   nativeId?: string;
   cwd: string;
   fingerprintKey: string;
@@ -61,8 +62,14 @@ interface DirectSession {
 
 interface DirectTurn {
   cancel(): Promise<void>;
-  allowWaitingPermissions(): void;
+  setApprovalPolicy(policy: AcpApprovalPolicy): void;
   done: Promise<void>;
+}
+
+// Ownership survives registry edits; plugins and permission gateways are per caller.
+export class AcpDirectSessionPool {
+  readonly sessions = new Map<string, DirectSession>();
+  readonly turns = new Map<string, DirectTurn>();
 }
 
 export interface AcpUnifiedProviderOptions extends AcpPluginProviderContext {
@@ -76,14 +83,11 @@ export interface AcpUnifiedProviderOptions extends AcpPluginProviderContext {
  * when `CODELARK_ACP_HOST_DISABLE=1`).
  */
 export class AcpUnifiedProvider implements LLMProvider {
-  private readonly directSessions = new Map<string, DirectSession>();
-  private readonly directTurns = new Map<string, DirectTurn>();
-  private readonly activeApprovalPolicies = new Map<string, AcpApprovalPolicy>();
-
   constructor(
     private readonly plugin: AcpRuntimePlugin,
     private readonly pendingPerms?: PendingPermissions,
     private readonly options: AcpUnifiedProviderOptions = {},
+    readonly direct = new AcpDirectSessionPool(),
   ) {}
 
   private shouldUseHost(): boolean {
@@ -98,14 +102,12 @@ export class AcpUnifiedProvider implements LLMProvider {
   }
 
   async syncApprovalPolicy(sessionId: string, policy: AcpApprovalPolicy): Promise<'active' | 'idle'> {
-    this.activeApprovalPolicies.set(sessionId, policy);
-    const directTurn = this.directTurns.get(sessionId);
+    const directTurn = this.direct.turns.get(sessionId);
     if (directTurn) {
-      if (policy === 'auto_allow') {
-        directTurn.allowWaitingPermissions();
-      }
+      directTurn.setApprovalPolicy(policy);
       return 'active';
     }
+    if (!this.shouldUseHost()) return 'idle';
     const host = this.options.hostClient
       || peekSharedAcpHostClient()
       || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
@@ -134,14 +136,8 @@ export class AcpUnifiedProvider implements LLMProvider {
   }
 
   async syncMode(sessionId: string, modeId: string, approvalPolicy: AcpApprovalPolicy): Promise<'active' | 'idle'> {
-    this.activeApprovalPolicies.set(sessionId, approvalPolicy);
-    const directTurn = this.directTurns.get(sessionId);
-    if (directTurn) {
-      if (approvalPolicy === 'auto_allow') {
-        directTurn.allowWaitingPermissions();
-      }
-      return 'active';
-    }
+    if (this.direct.turns.has(sessionId)) return this.syncApprovalPolicy(sessionId, approvalPolicy);
+    if (!this.shouldUseHost()) return 'idle';
     const host = this.options.hostClient
       || peekSharedAcpHostClient()
       || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
@@ -163,12 +159,13 @@ export class AcpUnifiedProvider implements LLMProvider {
   }
 
   async interruptSession(sessionId: string): Promise<boolean> {
-    const turn = this.directTurns.get(sessionId);
+    const turn = this.direct.turns.get(sessionId);
     if (turn) {
       try { await turn.cancel(); }
       finally { await turn.done; }
       return true;
     }
+    if (!this.shouldUseHost()) return false;
     const host = this.options.hostClient
       || peekSharedAcpHostClient()
       || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
@@ -178,18 +175,18 @@ export class AcpUnifiedProvider implements LLMProvider {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    this.activeApprovalPolicies.delete(sessionId);
-    const turn = this.directTurns.get(sessionId);
+    const turn = this.direct.turns.get(sessionId);
     if (turn) {
       await turn.cancel().catch(() => {});
       await turn.done.catch(() => {});
     }
-    const session = this.directSessions.get(sessionId);
+    const session = this.direct.sessions.get(sessionId);
     if (session) {
       await session.ready.catch(() => {});
       await Promise.resolve(session.client?.close()).catch(() => {});
-      this.directSessions.delete(sessionId);
+      this.direct.sessions.delete(sessionId);
     }
+    if (!this.shouldUseHost()) return;
     const host = this.options.hostClient
       || peekSharedAcpHostClient()
       || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
@@ -200,12 +197,12 @@ export class AcpUnifiedProvider implements LLMProvider {
 
   async closeAllSessions(): Promise<void> {
     const ids = new Set<string>([
-      ...this.directTurns.keys(),
-      ...this.directSessions.keys(),
+      ...this.direct.turns.keys(),
+      ...this.direct.sessions.keys(),
     ]);
     const host = this.options.hostClient || peekSharedAcpHostClient();
-    if (host && host.connected) {
-      const prefix = `${this.plugin.id}:`;
+    if (this.shouldUseHost() && host?.connected) {
+      const prefix = this.sessionKey('');
       for (const cached of await host.listSessions().catch(() => [])) {
         if (cached.sessionKey.startsWith(prefix)) {
           ids.add(cached.sessionKey.slice(prefix.length));
@@ -216,39 +213,40 @@ export class AcpUnifiedProvider implements LLMProvider {
   }
 
   async detachHostSessions(): Promise<void> {
-    this.activeApprovalPolicies.clear();
-    await Promise.all([...this.directSessions.keys()].map(async (sessionId) => {
-      const session = this.directSessions.get(sessionId);
+    await Promise.all([...this.direct.sessions.keys()].map(async (sessionId) => {
+      const session = this.direct.sessions.get(sessionId);
       if (!session) return;
+      await session.ready.catch(() => {});
       await Promise.resolve(session.client?.close()).catch(() => {});
-      this.directSessions.delete(sessionId);
+      this.direct.sessions.delete(sessionId);
     }));
   }
 
   getSessionActivity(sessionId: string): 'idle' | 'active' | 'unknown' {
-    const host = peekSharedAcpHostClient();
+    const host = this.shouldUseHost() ? this.options.hostClient || peekSharedAcpHostClient() : undefined;
     const hosted = host?.getCachedSession(this.sessionKey(sessionId));
     if (hosted) {
       if (hosted.disposalError || hosted.state === 'failed') return 'unknown';
       if (hosted.state === 'running' || hosted.state === 'waiting_permission' || hosted.state === 'cancelling') return 'active';
       return 'idle';
     }
-    const session = this.directSessions.get(sessionId);
+    const session = this.direct.sessions.get(sessionId);
     if (session?.disposalError) return 'unknown';
-    if (!this.directTurns.has(session?.bridgeId || sessionId)) return 'idle';
+    if (!this.direct.turns.has(sessionId)) return 'idle';
     return session?.client?.connected ? 'active' : 'unknown';
   }
 
   async steer(sessionId: string, text: string, _messageId: string): Promise<boolean> {
     if (this.plugin.steerMode !== 'concurrent_prompt') return false;
-    const direct = this.directSessions.get(sessionId);
-    if (direct?.client?.connected && direct.nativeId && this.directTurns.has(sessionId)) {
+    const direct = this.direct.sessions.get(sessionId);
+    if (direct?.client?.connected && direct.nativeId && this.direct.turns.has(sessionId)) {
       await direct.client.request('session/prompt', {
         sessionId: direct.nativeId,
         prompt: [{ type: 'text', text }],
       }, 0);
       return true;
     }
+    if (!this.shouldUseHost()) return false;
     const host = this.options.hostClient
       || peekSharedAcpHostClient()
       || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
@@ -276,9 +274,10 @@ export class AcpUnifiedProvider implements LLMProvider {
   }
 
   private formatPluginError(error: unknown): string {
-    return this.plugin.formatError
+    const message = this.plugin.formatError
       ? this.plugin.formatError(error)
       : (error instanceof Error ? error.message : String(error));
+    return redactAcpDiagnostic(message, this.options.env);
   }
 
   private emitSessionUpdate(
@@ -387,8 +386,6 @@ export class AcpUnifiedProvider implements LLMProvider {
       tools: Map<string, { name: string; kind?: string; complete: boolean }>,
       emit: AcpEmitFn,
     ) => this.emitSessionUpdate(updateParams, cwd, tools, emit);
-    const approvalMap = this.activeApprovalPolicies;
-
     let activeHost: AcpHostClient | undefined;
     let activeTurnId: string | undefined = params.reattachAcpTurnId;
 
@@ -398,6 +395,8 @@ export class AcpUnifiedProvider implements LLMProvider {
           if (!readerCanceled) controller.enqueue(sseEvent(type, data));
         };
         const waitingPermissions = new Map<string, string>();
+        let observing = true;
+        const canRespond = () => observing && !readerCanceled && !params.abortController?.signal.aborted;
         const cancelLocalPermissions = () => {
           for (const permId of waitingPermissions.values()) {
             pendingPerms?.resolve(permId, { behavior: 'deny', message: `${plugin.displayName} 请求已中断。` });
@@ -444,6 +443,9 @@ export class AcpUnifiedProvider implements LLMProvider {
             if (!fetched) {
               throw new Error(`找不到待续接的 ${plugin.displayName} 轮次：${params.reattachAcpTurnId}`);
             }
+            if (fetched.sessionKey !== sessionKey) {
+              throw new Error(`待续接的 ${plugin.displayName} 轮次与当前会话不匹配。`);
+            }
             currentTurn = fetched;
             nativeSessionId = fetched.nativeSessionId || nativeSessionId;
             effectiveCwd = fetched.meta.cwd || launchSpec.cwd;
@@ -486,7 +488,7 @@ export class AcpUnifiedProvider implements LLMProvider {
             let modes = ensured.session.modes;
             plugin.onSessionEnsured?.(ensured, params, emit);
 
-            let approvalPolicy = approvalMap.get(params.sessionId) ?? plugin.resolveApprovalPolicy(params);
+            let approvalPolicy = plugin.resolveApprovalPolicy(params);
             if (plugin.syncSessionOptions && nativeSessionId) {
               const synced = await plugin.syncSessionOptions(
                 {
@@ -514,6 +516,10 @@ export class AcpUnifiedProvider implements LLMProvider {
               ...(displayedModel ? { model: displayedModel } : {}),
             });
 
+            if (readerCanceled || params.abortController?.signal.aborted) {
+              emit('result', { outcome: 'aborted', stop_reason: 'cancelled' });
+              return;
+            }
             const promptText = plugin.resolvePromptText(params);
             const started = await host.startTurn({
               sessionKey,
@@ -526,7 +532,7 @@ export class AcpUnifiedProvider implements LLMProvider {
                 ...(params.acpTurnContext?.channelType ? { channelType: params.acpTurnContext.channelType } : {}),
                 ...(params.acpTurnContext?.chatId ? { chatId: params.acpTurnContext.chatId } : {}),
                 ...(params.acpTurnContext?.requestMessageId ? { requestMessageId: params.acpTurnContext.requestMessageId } : {}),
-                userText: params.prompt,
+                userText: params.acpTurnContext?.userText ?? params.prompt,
                 ...(displayedModel ? { model: displayedModel } : {}),
                 cwd: effectiveCwd,
                 approvalPolicy,
@@ -537,10 +543,13 @@ export class AcpUnifiedProvider implements LLMProvider {
           }
 
           activeTurnId = currentTurn.turnId;
-          emit('result', {
-            hosted_turn_id: currentTurn.turnId,
-            ...(nativeSessionId ? { session_id: nativeSessionId } : {}),
-          });
+          params.onHostedAcpTurn?.(activeTurnId);
+          if (readerCanceled) {
+            if (params.abortController?.signal.reason !== BRIDGE_SHUTDOWN_REASON) {
+              await host.cancelTurn({ turnId: activeTurnId, cancelTimeoutMs: options.cancelTimeoutMs });
+            }
+            return;
+          }
           markAccepted();
 
           const tools = new Map<string, { name: string; kind?: string; complete: boolean }>();
@@ -566,16 +575,18 @@ export class AcpUnifiedProvider implements LLMProvider {
                 return await pending;
               } finally {
                 waitingPermissions.delete(rKey);
-                params.onRuntimeStatusChange?.('running');
+                if (canRespond()) params.onRuntimeStatusChange?.('running');
               }
             };
 
             if (plugin.handleServerRequest) {
               const handled = await plugin.handleServerRequest(req, {
                 respond: (result) => {
+                  if (!canRespond()) return;
                   void host.respondTurnRequest({ turnId: currentTurn.turnId, requestId: req.requestId, result }).catch(() => {});
                 },
                 reject: (code, message) => {
+                  if (!canRespond()) return;
                   void host.respondTurnRequest({ turnId: currentTurn.turnId, requestId: req.requestId, error: { code, message } }).catch(() => {});
                 },
                 waitPermission,
@@ -587,15 +598,13 @@ export class AcpUnifiedProvider implements LLMProvider {
 
             if (req.method === 'session/request_permission') {
               const choices = Array.isArray(payload.options) ? payload.options : [];
-              const livePolicy = approvalMap.get(params.sessionId) ?? currentTurn.meta.approvalPolicy ?? 'prompt';
-              if (livePolicy === 'auto_allow') {
-                const allow = choices.find((c: any) => c.kind === 'allow_always')
-                  || choices.find((c: any) => c.kind === 'allow_once')
-                  || choices.find((c: any) => String(c.kind || '').startsWith('allow'));
+              // The host applies the live policy before publishing a request. A
+              // start-of-turn snapshot may still say yolo after `/yolo off`.
+              if (!pendingPerms) {
                 await host.respondTurnRequest({
                   turnId: currentTurn.turnId,
                   requestId: req.requestId,
-                  result: allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : { outcome: { outcome: 'cancelled' } },
+                  result: { outcome: { outcome: 'cancelled' } },
                 });
                 return;
               }
@@ -603,6 +612,7 @@ export class AcpUnifiedProvider implements LLMProvider {
                 record(payload.toolCall).title || `${plugin.displayName} Tool Permission`,
                 { ...record(payload.toolCall), options: payload.options },
               );
+              if (!canRespond()) return;
               const preferredKind = resolution.behavior === 'allow' ? 'allow_once' : 'reject_once';
               const option = choices.find((c: any) => c.kind === preferredKind)
                 || choices.find((c: any) => String(c.kind || '').startsWith(resolution.behavior === 'allow' ? 'allow' : 'reject'));
@@ -669,9 +679,11 @@ export class AcpUnifiedProvider implements LLMProvider {
             outcome: turnResult.status,
             ...(turnResult.stopReason ? { stop_reason: turnResult.stopReason } : {}),
           });
-          await host.ackTurn(currentTurn.turnId).catch(() => {});
+          // The bridge runner owns the ack after final card delivery. Standalone
+          // consumers with no checkpoint callback still need to release the turn.
+          if (!params.onHostedAcpTurn) await host.ackTurn(currentTurn.turnId).catch(() => {});
         } catch (error) {
-          if (error instanceof AcpHostTransportError) {
+          if (activeTurnId && error instanceof AcpHostTransportError) {
             emit('result', {
               detached: true,
               ...(activeTurnId ? { hosted_turn_id: activeTurnId } : {}),
@@ -685,8 +697,11 @@ export class AcpUnifiedProvider implements LLMProvider {
             });
           }
         } finally {
+          observing = false;
           cancelLocalPermissions();
-          emit('status', { clear_pending_questions: true });
+          if (params.abortController?.signal.reason !== BRIDGE_SHUTDOWN_REASON) {
+            emit('status', { clear_pending_questions: true });
+          }
           emit('done', '');
           if (!readerCanceled) controller.close();
         }
@@ -705,9 +720,7 @@ export class AcpUnifiedProvider implements LLMProvider {
     const plugin = this.plugin;
     const pendingPerms = this.pendingPerms;
     const options = this.options;
-    const directSessions = this.directSessions;
-    const directTurns = this.directTurns;
-    const approvalMap = this.activeApprovalPolicies;
+    const { sessions: directSessions, turns: directTurns } = this.direct;
     const formatError = (err: unknown) => this.formatPluginError(err);
     const emitUpdate = (
       updateParams: Record<string, unknown>,
@@ -739,15 +752,19 @@ export class AcpUnifiedProvider implements LLMProvider {
         let acceptingUpdates = false;
         let unsubscribe = () => {};
         let accepted = false;
-        const waitingPermissions = new Set<string>();
+        const waitingPermissions = new Map<string, 'tool' | 'question'>();
         const cancelPermissions = () => {
-          for (const id of waitingPermissions) {
+          for (const id of waitingPermissions.keys()) {
             pendingPerms?.resolve(id, { behavior: 'deny', message: `${plugin.displayName} 请求已中断。` });
           }
           waitingPermissions.clear();
         };
-        const allowWaitingPermissions = () => {
-          for (const id of [...waitingPermissions]) {
+        let liveApprovalPolicy: AcpApprovalPolicy | undefined;
+        const setApprovalPolicy = (policy: AcpApprovalPolicy) => {
+          liveApprovalPolicy = policy;
+          if (policy !== 'auto_allow') return;
+          for (const [id, kind] of waitingPermissions) {
+            if (kind !== 'tool') continue;
             pendingPerms?.resolve(id, { behavior: 'allow' });
             waitingPermissions.delete(id);
           }
@@ -786,7 +803,7 @@ export class AcpUnifiedProvider implements LLMProvider {
           interrupted = true;
           await cancelPrompt();
         };
-        directTurns.set(params.sessionId, { cancel, allowWaitingPermissions, done });
+        directTurns.set(params.sessionId, { cancel, setApprovalPolicy, done });
         const onAbort = () => { void cancel().catch(() => {}); };
         params.abortController?.signal.addEventListener('abort', onAbort, { once: true });
 
@@ -800,7 +817,10 @@ export class AcpUnifiedProvider implements LLMProvider {
 
         try {
           if (params.abortController?.signal.aborted) interrupted = true;
-          if (interrupted) return;
+          if (interrupted) {
+            emit('result', { outcome: 'aborted', stop_reason: 'cancelled' });
+            return;
+          }
 
           const launchSpec = plugin.buildLaunchSpec(params, options);
           const fingerprintKey = JSON.stringify(launchSpec.fingerprint);
@@ -809,7 +829,8 @@ export class AcpUnifiedProvider implements LLMProvider {
 
           if (existing) {
             await existing.ready.catch(() => {});
-            if (existing.fingerprintKey === fingerprintKey && existing.client?.connected) {
+            if (existing.fingerprintKey === fingerprintKey && existing.client?.connected
+              && (!requestedNativeId || existing.nativeId === requestedNativeId)) {
               session = existing;
             } else {
               await Promise.resolve(existing.client?.close()).catch(() => {});
@@ -819,7 +840,6 @@ export class AcpUnifiedProvider implements LLMProvider {
 
           if (!session) {
             const createdSession: DirectSession = {
-              bridgeId: params.sessionId,
               nativeId: requestedNativeId,
               cwd: launchSpec.cwd,
               fingerprintKey,
@@ -854,13 +874,7 @@ export class AcpUnifiedProvider implements LLMProvider {
               try {
                 const initialized = await client.request<Record<string, any>>('initialize', launchSpec.initializeParams);
                 const caps = record(initialized.agentCapabilities);
-                const sc = record(caps.sessionCapabilities);
-                const scSnake = record(caps.session_capabilities);
-                const canLoad = caps.loadSession === true
-                  || caps.load_session === true
-                  || sc.load !== undefined
-                  || scSnake.load !== undefined;
-                if (requestedNativeId && launchSpec.requireLoadCapability !== false && !canLoad) {
+                if (requestedNativeId && launchSpec.requireLoadCapability !== false && !hasAcpSessionCapability(caps, 'load')) {
                   throw new Error(launchSpec.loadUnsupportedMessage || `${plugin.displayName} 不支持恢复会话。`);
                 }
                 if (launchSpec.authenticateParams) {
@@ -905,7 +919,7 @@ export class AcpUnifiedProvider implements LLMProvider {
 
           const client = session.client!;
           let displayedModel = displayedModelFromAcpConfigOptions(session.configOptions);
-          let approvalPolicy = approvalMap.get(params.sessionId) ?? plugin.resolveApprovalPolicy(params);
+          let approvalPolicy = plugin.resolveApprovalPolicy(params);
 
           if (plugin.syncSessionOptions && session.nativeId) {
             const synced = await plugin.syncSessionOptions(
@@ -938,6 +952,22 @@ export class AcpUnifiedProvider implements LLMProvider {
             ...(displayedModel ? { model: displayedModel } : {}),
           });
 
+          const waitPermission = async (toolName: string, toolInput: unknown, kind: 'tool' | 'question' = 'question') => {
+            if (!pendingPerms || interrupted) return { behavior: 'deny' as const };
+            const id = `${plugin.id}:${params.sessionId}:${randomUUID()}`;
+            waitingPermissions.set(id, kind);
+            const pending = pendingPerms.waitFor(id);
+            emit('permission_request', { permissionRequestId: id, toolName, toolInput, suggestions: [] });
+            params.onRuntimeStatusChange?.('waiting');
+            try {
+              return await pending;
+            } finally {
+              waitingPermissions.delete(id);
+              if (acceptingUpdates && !waitingPermissions.size) {
+                params.onRuntimeStatusChange?.(interrupted ? 'interrupted' : 'running');
+              }
+            }
+          };
           const tools = new Map<string, { name: string; kind?: string; complete: boolean }>();
           unsubscribe = client.onMessage((msg: AcpMessage) => {
             if (!acceptingUpdates) return;
@@ -954,10 +984,17 @@ export class AcpUnifiedProvider implements LLMProvider {
             }
             if (msg.id !== undefined && msg.method) {
               const payload = record(msg.params);
+              const { id, method } = msg;
+              const respond = (result: unknown) => {
+                if (acceptingUpdates && client.connected) client.respond(id, result);
+              };
+              const reject = (code: number, message: string) => {
+                if (acceptingUpdates && client.connected) client.reject(id, code, message);
+              };
               if (msg.method === 'session/request_permission') {
                 markAccepted();
                 const choices = Array.isArray(payload.options) ? payload.options : [];
-                const livePolicy = approvalMap.get(params.sessionId) ?? approvalPolicy;
+                const livePolicy = liveApprovalPolicy ?? approvalPolicy;
                 if (livePolicy === 'auto_allow') {
                   const allow = choices.find((c: any) => c.kind === 'allow_always')
                     || choices.find((c: any) => c.kind === 'allow_once')
@@ -968,51 +1005,47 @@ export class AcpUnifiedProvider implements LLMProvider {
                   );
                   return;
                 }
-                const permId = `${plugin.id}:${params.sessionId}:${randomUUID()}`;
-                if (!pendingPerms) {
+                if (!pendingPerms || interrupted) {
                   client.respond(msg.id, { outcome: { outcome: 'cancelled' } });
                   return;
                 }
-                waitingPermissions.add(permId);
-                emit('permission_request', {
-                  permissionRequestId: permId,
-                  toolName: record(payload.toolCall).title || `${plugin.displayName} Tool Permission`,
-                  toolInput: { ...record(payload.toolCall), options: payload.options },
-                  suggestions: [],
-                });
-                params.onRuntimeStatusChange?.('waiting');
-                void pendingPerms.waitFor(permId).then(
+                void waitPermission(
+                  record(payload.toolCall).title || `${plugin.displayName} Tool Permission`,
+                  { ...record(payload.toolCall), options: payload.options },
+                  'tool',
+                ).then(
                   (resolution) => {
-                    waitingPermissions.delete(permId);
-                    params.onRuntimeStatusChange?.(interrupted ? 'interrupted' : 'running');
                     const preferredKind = resolution.behavior === 'allow' ? 'allow_once' : 'reject_once';
                     const option = choices.find((c: any) => c.kind === preferredKind)
                       || choices.find((c: any) => String(c.kind || '').startsWith(resolution.behavior === 'allow' ? 'allow' : 'reject'));
-                    client.respond(
-                      msg.id!,
-                      interrupted || !option
-                        ? { outcome: { outcome: 'cancelled' } }
-                        : { outcome: { outcome: 'selected', optionId: option.optionId } },
-                    );
+                    respond(interrupted || !option
+                      ? { outcome: { outcome: 'cancelled' } }
+                      : { outcome: { outcome: 'selected', optionId: option.optionId } });
                   },
-                  () => {
-                    waitingPermissions.delete(permId);
-                    client.respond(msg.id!, { outcome: { outcome: 'cancelled' } });
-                  },
+                  () => respond({ outcome: { outcome: 'cancelled' } }),
                 );
                 return;
               }
-              client.reject(msg.id, -32601, `Unsupported ACP server request: ${msg.method}`);
+              const unsupported = () => reject(-32601, `Unsupported ACP server request: ${method}`);
+              if (!plugin.handleServerRequest) return unsupported();
+              void plugin.handleServerRequest(
+                { requestId: id, method, params: payload, seq: 0 },
+                { respond, reject, waitPermission, markAccepted, emit },
+              ).then(handled => { if (!handled) unsupported(); }, error => reject(-32603, formatError(error)));
             }
           });
 
+          if (interrupted) {
+            emit('result', { outcome: 'aborted', stop_reason: 'cancelled' });
+            return;
+          }
           acceptingUpdates = true;
-          markAccepted();
           const promptText = plugin.resolvePromptText(params);
           promptPromise = client.request<Record<string, any>>('session/prompt', {
             sessionId: session.nativeId,
             prompt: [{ type: 'text', text: promptText }],
           }, 0);
+          markAccepted();
           if (params.abortController?.signal.aborted) onAbort();
           const result = await promptPromise;
           acceptingUpdates = false;

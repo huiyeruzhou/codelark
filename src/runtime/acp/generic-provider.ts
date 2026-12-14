@@ -1,11 +1,12 @@
 import os from 'node:os';
 import type { LLMProvider, StreamChatParams } from '../contracts.js';
 import type { PendingPermissions } from '../permission-gateway.js';
+import { sseEvent } from '../sse.js';
 import { AcpClient, type AcpClientOptions, type AcpConnection } from './client.js';
 import { GenericAcpPlugin } from './generic-plugin.js';
 import type { AcpApprovalPolicy } from './host-protocol.js';
 import { peekSharedAcpHostClient, tryConnectExistingAcpHost, type AcpHostClient } from './host-client.js';
-import { getRegisteredAcpAgent, type AcpRegisteredAgent } from './registry.js';
+import { acpAgentsRegistryPath, getRegisteredAcpAgent, normalizeAcpAgentId } from './registry.js';
 import { AcpUnifiedProvider, type AcpUnifiedProviderOptions } from './unified-provider.js';
 
 export interface GenericAcpProviderOptions extends AcpUnifiedProviderOptions {
@@ -25,25 +26,17 @@ export interface GenericAcpSessionSummary {
 const providersByAgent = new Map<string, AcpUnifiedProvider>();
 const cachedGenericSessions = new Map<string, { expiresAt: number; sessions: GenericAcpSessionSummary[] }>();
 
-function getOrCreateProvider(
-  agent: AcpRegisteredAgent,
-  pendingPerms?: PendingPermissions,
-  options: GenericAcpProviderOptions = {},
-): AcpUnifiedProvider {
-  // If test options specify overrides (hostClient, clientFactory, useHost), build a dedicated instance.
-  if (options.hostClient || options.clientFactory || options.useHost !== undefined || options.executable || options.env) {
-    return new AcpUnifiedProvider(new GenericAcpPlugin(agent), pendingPerms, options);
-  }
-  const cacheKey = `${agent.id}::${agent.updatedAt}`;
-  let existing = providersByAgent.get(cacheKey);
-  if (!existing) {
-    for (const k of providersByAgent.keys()) {
-      if (k.startsWith(`${agent.id}::`)) providersByAgent.delete(k);
-    }
-    existing = new AcpUnifiedProvider(new GenericAcpPlugin(agent), pendingPerms, options);
-    providersByAgent.set(cacheKey, existing);
-  }
-  return existing;
+function providerKey(agentId: string, home?: string): string {
+  return `${acpAgentsRegistryPath(home)}:${normalizeAcpAgentId(agentId)}`;
+}
+
+// Control commands must not create a shared provider without a permission gateway.
+// Keep existing sessions interruptible even after the registry entry was removed.
+function controlProvider(agentId: string, options: GenericAcpProviderOptions): AcpUnifiedProvider | undefined {
+  const cached = !options.hostClient && providersByAgent.get(providerKey(agentId, options.home));
+  if (cached) return cached;
+  const agent = getRegisteredAcpAgent(agentId, { home: options.home });
+  return agent && new AcpUnifiedProvider(new GenericAcpPlugin(agent), undefined, options);
 }
 
 export class GenericAcpProvider implements LLMProvider {
@@ -54,64 +47,35 @@ export class GenericAcpProvider implements LLMProvider {
     private readonly options: GenericAcpProviderOptions = {},
   ) {}
 
-  private resolveDelegate(agent: AcpRegisteredAgent): AcpUnifiedProvider {
-    if (
-      this.options.hostClient
-      || this.options.clientFactory
-      || this.options.useHost !== undefined
-      || this.options.executable
-      || this.options.env
-    ) {
-      const cacheKey = `${agent.id}::${agent.updatedAt}`;
-      let existing = this.instanceProviders.get(cacheKey);
-      if (!existing) {
-        for (const k of this.instanceProviders.keys()) {
-          if (k.startsWith(`${agent.id}::`)) this.instanceProviders.delete(k);
-        }
-        existing = new AcpUnifiedProvider(new GenericAcpPlugin(agent), this.pendingPerms, this.options);
-        this.instanceProviders.set(cacheKey, existing);
-      }
-      return existing;
-    }
-    return getOrCreateProvider(agent, this.pendingPerms, this.options);
-  }
-
   streamChat(params: StreamChatParams): ReadableStream<string> {
-    const agentId = params.acpAgentId?.trim();
-    if (!agentId) {
+    try {
+      const agentId = params.acpAgentId?.trim();
+      if (!agentId) throw new Error('缺少动态 ACP 框架 ID（acpAgentId）。');
+      const plugin = GenericAcpPlugin.fromRegistry(agentId, this.options.home);
+      const key = providerKey(agentId, this.options.home);
+      const shared = Object.keys(this.options).every(key => key === 'home');
+      const previous = (shared ? providersByAgent : this.instanceProviders).get(key);
+      const delegate = new AcpUnifiedProvider(plugin, this.pendingPerms, this.options, previous?.direct);
+      this.instanceProviders.set(key, delegate);
+      if (shared) providersByAgent.set(key, delegate);
+      return delegate.streamChat(params);
+    } catch (error) {
       return new ReadableStream<string>({
         start(controller) {
-          controller.enqueue(`event: error\ndata: ${JSON.stringify('缺少动态 ACP 框架 ID（acpAgentId）。')}\n\n`);
-          controller.enqueue(`event: done\ndata: ${JSON.stringify('')}\n\n`);
+          controller.enqueue(sseEvent('error', error instanceof Error ? error.message : String(error)));
+          controller.enqueue(sseEvent('result', { outcome: 'failed' }));
+          controller.enqueue(sseEvent('done', ''));
           controller.close();
         },
       });
     }
-    const agent = getRegisteredAcpAgent(agentId, { home: this.options.home });
-    if (!agent) {
-      return new ReadableStream<string>({
-        start(controller) {
-          controller.enqueue(`event: error\ndata: ${JSON.stringify(`未找到已注册的 ACP 框架 "${agentId}"。`)}\n\n`);
-          controller.enqueue(`event: done\ndata: ${JSON.stringify('')}\n\n`);
-          controller.close();
-        },
-      });
-    }
-    if (!agent.enabled) {
-      return new ReadableStream<string>({
-        start(controller) {
-          controller.enqueue(`event: error\ndata: ${JSON.stringify(`ACP 框架 "${agent.name || agent.id}" 已禁用。`)}\n\n`);
-          controller.enqueue(`event: done\ndata: ${JSON.stringify('')}\n\n`);
-          controller.close();
-        },
-      });
-    }
-    const delegate = this.resolveDelegate(agent);
-    return delegate.streamChat(params);
   }
 
   async closeAllSessions(): Promise<void> {
-    await Promise.all([...this.instanceProviders.values()].map((p) => p.detachHostSessions()));
+    await Promise.all([...this.instanceProviders].map(async ([key, provider]) => {
+      await provider.closeAllSessions();
+      if (providersByAgent.get(key) === provider) providersByAgent.delete(key);
+    }));
     this.instanceProviders.clear();
   }
 }
@@ -122,9 +86,7 @@ export async function syncGenericAcpApprovalPolicy(
   policy: AcpApprovalPolicy,
   options: { home?: string; hostClient?: AcpHostClient } = {},
 ): Promise<'active' | 'idle'> {
-  const agent = getRegisteredAcpAgent(agentId, { home: options.home });
-  if (!agent) return 'idle';
-  return getOrCreateProvider(agent, undefined, options.hostClient ? { hostClient: options.hostClient } : {}).syncApprovalPolicy(sessionId, policy);
+  return controlProvider(agentId, options)?.syncApprovalPolicy(sessionId, policy) ?? 'idle';
 }
 
 export async function interruptGenericAcpSession(
@@ -132,15 +94,13 @@ export async function interruptGenericAcpSession(
   sessionId: string,
   options: { home?: string; hostClient?: AcpHostClient } = {},
 ): Promise<boolean> {
-  const agent = getRegisteredAcpAgent(agentId, { home: options.home });
-  if (agent) {
-    return getOrCreateProvider(agent, undefined, { hostClient: options.hostClient }).interruptSession(sessionId);
-  }
+  const provider = controlProvider(agentId, options);
+  if (provider) return provider.interruptSession(sessionId);
   const host = options.hostClient
     || peekSharedAcpHostClient()
     || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (!host) return false;
-  const res = await host.cancelTurn({ sessionKey: `acp:${agentId}:${sessionId}` }).catch(() => ({ cancelled: false }));
+  const res = await host.cancelTurn({ sessionKey: `acp:${agentId}:${sessionId}` });
   return res.cancelled;
 }
 
@@ -149,11 +109,8 @@ export async function closeGenericAcpSession(
   sessionId: string,
   options: { home?: string; hostClient?: AcpHostClient } = {},
 ): Promise<void> {
-  const agent = getRegisteredAcpAgent(agentId, { home: options.home });
-  if (agent) {
-    await getOrCreateProvider(agent, undefined, { hostClient: options.hostClient }).closeSession(sessionId);
-    return;
-  }
+  const provider = controlProvider(agentId, options);
+  if (provider) return provider.closeSession(sessionId);
   const host = options.hostClient
     || peekSharedAcpHostClient()
     || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
@@ -164,12 +121,14 @@ export async function closeGenericAcpSession(
 
 export async function detachAllGenericAcpHostSessions(): Promise<void> {
   await Promise.all([...providersByAgent.values()].map((p) => p.detachHostSessions()));
+  providersByAgent.clear();
 }
 
 export const detachGenericAcpHostSessions = detachAllGenericAcpHostSessions;
 
 export async function closeAllGenericAcpSessions(): Promise<void> {
   await Promise.all([...providersByAgent.values()].map((p) => p.closeAllSessions()));
+  providersByAgent.clear();
 }
 
 export function getGenericAcpSessionActivity(
@@ -177,9 +136,7 @@ export function getGenericAcpSessionActivity(
   sessionId: string,
   options: { home?: string } = {},
 ): 'idle' | 'active' | 'unknown' {
-  const agent = getRegisteredAcpAgent(agentId, { home: options.home });
-  if (!agent) return 'idle';
-  return getOrCreateProvider(agent).getSessionActivity(sessionId);
+  return controlProvider(agentId, options)?.getSessionActivity(sessionId) ?? 'idle';
 }
 
 export async function steerGenericAcpSession(
@@ -190,8 +147,8 @@ export async function steerGenericAcpSession(
   options: { home?: string } = {},
 ): Promise<boolean> {
   const agent = getRegisteredAcpAgent(agentId, { home: options.home });
-  if (!agent || agent.steerStrategy !== 'concurrent_prompt') return false;
-  return getOrCreateProvider(agent).steer(sessionId, text, messageId);
+  if (!agent?.enabled || agent.steerStrategy !== 'concurrent_prompt') return false;
+  return controlProvider(agentId, options)?.steer(sessionId, text, messageId) ?? false;
 }
 
 export async function listGenericAcpSessions(
@@ -205,7 +162,7 @@ export async function listGenericAcpSessions(
   } = {},
 ): Promise<GenericAcpSessionSummary[]> {
   const agent = getRegisteredAcpAgent(agentId, { home: options.home });
-  if (!agent) return [];
+  if (!agent?.enabled) return [];
   if (agent.probeSnapshot?.capabilities && !agent.probeSnapshot.capabilities.sessionList) {
     return [];
   }

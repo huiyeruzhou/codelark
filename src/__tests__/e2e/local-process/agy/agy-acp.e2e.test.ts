@@ -8,10 +8,11 @@ import { randomUUID } from 'node:crypto';
 
 import {
   AgyAcpProvider,
-  closeAgyAcpSession,
   closeAllAgyAcpSessions,
-  interruptAgyAcpSession,
 } from '../../../../runtime/agy/acp-provider.js';
+import { BRIDGE_SHUTDOWN_REASON } from '../../../../runtime/contracts.js';
+import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
+import { connectAcpHostAt } from '../../../../runtime/acp/host-client.js';
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
 import { processMessage } from '../../../../bridge/turn/interactive/sdk-conversation-engine.js';
 import { consumeSseEvents } from '../../../../runtime/sse-stream-decoder.js';
@@ -55,7 +56,7 @@ rl.on('line', (line) => {
 
   if (msg.id !== undefined && !msg.method) {
     if (msg.id === pendingPermissionId && pendingPermissionPromptId !== null) {
-      const outcome = msg.result?.outcome?.optionId || 'unknown';
+      const outcome = msg.result?.outcome?.optionId || msg.result?.action || 'unknown';
       const promptId = pendingPermissionPromptId;
       pendingPermissionId = null;
       pendingPermissionPromptId = null;
@@ -159,6 +160,12 @@ rl.on('line', (line) => {
       return;
     }
 
+    if (promptText === 'ELICIT') {
+      pendingPermissionId = 5102;
+      pendingPermissionPromptId = msg.id;
+      send({ id: pendingPermissionId, method: 'elicitation/create', params: { message: '需要补充信息' } });
+      return;
+    }
     if (promptText === 'NEED_PERM') {
       pendingPermissionId = 5101;
       pendingPermissionPromptId = msg.id;
@@ -197,6 +204,46 @@ afterEach(async () => {
 });
 
 describe('Antigravity (agy) ACP local-process E2E', () => {
+  it('keeps pending approval on bridge shutdown and leaves final acknowledgement to the reattached runner', { timeout: 15_000 }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-agy-host-'));
+    const socketPath = path.join(dir, 'host.sock');
+    const server = await startAcpHostServer({ socketPath });
+    const hostClient = await connectAcpHostAt(socketPath);
+    const permissions = new PendingPermissions();
+    t.after(async () => {
+      permissions.denyAll();
+      hostClient.detach();
+      await server.close(true);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const options = { hostClient, executable: createFakeAgyCliScript(dir) };
+    const abortController = new AbortController();
+    const params = { sessionId: 'bridge-agy', workingDirectory: dir, prompt: 'NEED_PERM' };
+    const observed: string[] = [];
+    const onHostedAcpTurn = (id: string) => { observed.push(id); };
+    await consumeSseEvents(new AgyAcpProvider(permissions, options).streamChat({
+      ...params, abortController, onHostedAcpTurn,
+    }), ({ type }) => {
+      if (type === 'permission_request') abortController.abort(BRIDGE_SHUTDOWN_REASON);
+    });
+    assert.equal(permissions.size, 0);
+    const [turn] = await hostClient.listUnackedTurns();
+    assert.equal(turn?.status, 'waiting_permission');
+    assert.deepEqual(observed, [turn.turnId]);
+    let text = '';
+    await consumeSseEvents(new AgyAcpProvider(permissions, options).streamChat({
+      ...params, reattachAcpTurnId: turn.turnId, onHostedAcpTurn,
+    }), ({ type, data }) => {
+      if (type === 'permission_request') permissions.resolve(JSON.parse(data).permissionRequestId, { behavior: 'deny' });
+      if (type === 'text') text += data;
+    });
+    assert.equal(text, '审批结果:reject-once');
+    assert.deepEqual(observed, [turn.turnId, turn.turnId]);
+    assert.equal((await hostClient.getTurn(turn.turnId))?.acked, false);
+    assert.equal((await hostClient.ackTurn(turn.turnId)).ok, true);
+    assert.deepEqual(await hostClient.listUnackedTurns(), []);
+  });
+
   it('runs multi-turn conversation, hot-updates mode/model/effort, handles permission approval, cancels cleanly, and resumes in yolo mode without replay', { timeout: 20_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-agy-e2e-'));
     const scriptPath = createFakeAgyCliScript(tmpDir);
@@ -316,6 +363,13 @@ describe('Antigravity (agy) ACP local-process E2E', () => {
       assert.equal(r4.outcome, 'completed');
       assert.equal(r4.responseText, 'reply:after-restart|mode=default|skip=true|model=gemini-4-hydrogen|effort=high');
       assert.ok(!r4.responseText.includes('STALE REPLAY'));
+      // Even in yolo mode an elicitation is a question, not a tool approval.
+      const question = await processMessage(binding, 'ELICIT', async (perm) => {
+        assert.equal(perm.toolName, '需要补充信息');
+        permissions!.resolve(perm.permissionRequestId, { behavior: 'deny' });
+      }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { isCurrentTask: () => true }, port);
+      assert.equal(question.responseText, '审批结果:cancel');
+      assert.equal(permissions.size, 0);
     } finally {
       await provider?.closeAllSessions();
       permissions?.denyAll();

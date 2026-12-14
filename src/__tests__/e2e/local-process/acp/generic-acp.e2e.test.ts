@@ -67,7 +67,7 @@ rl.on('line', (line) => {
       id: msg.id,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },
+        agentCapabilities: { loadSession: !process.argv.includes('--no-load'), sessionCapabilities: { load: false, list: {} } },
         authMethods: [],
       },
     });
@@ -154,6 +154,39 @@ afterEach(async () => {
 });
 
 describe('Generic ACP local-process + persistent acp-host E2E', () => {
+  for (const hosted of [false, true]) {
+    it(`keeps a no-load agent live across turns, but never resends after close (host=${hosted})`, { timeout: 15_000 }, async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-noload-'));
+      const socketPath = path.join(dir, 'host.sock');
+      const server = hosted ? await startAcpHostServer({ socketPath }) : undefined;
+      const hostClient = hosted ? await connectAcpHostAt(socketPath) : undefined;
+      const provider = new GenericAcpProvider(undefined, { useHost: hosted, hostClient });
+      t.after(async () => {
+        await provider.closeAllSessions();
+        hostClient?.detach();
+        await server?.close(true);
+        fs.rmSync(dir, { recursive: true, force: true });
+      });
+      upsertRegisteredAcpAgent({ id: 'volatile', command: process.execPath, args: [createFakeGenericAcpCli(dir), '--no-load'] });
+      const run = async (prompt: string, acpSessionId?: string) => {
+        const events: string[] = [];
+        await consumeSseEvents(provider.streamChat({
+          sessionId: 'volatile-bridge', acpAgentId: 'volatile', workingDirectory: dir, acpSessionId, prompt,
+          ...(acpSessionId ? { model: 'model-b' } : {}),
+        }), ({ type, data }) => { if (type === 'error' || type === 'text') events.push(data); });
+        return events.join('');
+      };
+      assert.match(await run('first'), /GEN:first.*model=model-a/);
+      assert.match(await run('second', 'e2e-generic-session-1'), /GEN:second.*model=model-b/);
+      await provider.closeAllSessions();
+      if (hostClient) assert.deepEqual(await hostClient.listSessions(), []);
+      const failed = await run('must-not-send', 'e2e-generic-session-1');
+      assert.match(failed, /未声明支持 loadSession/);
+      assert.doesNotMatch(failed, /登录|GEN:/);
+      assert.match(await run('fresh'), /GEN:fresh/);
+    });
+  }
+
   it('runs multi-turn conversation on persistent acp-host, live-syncs yolo to release waiting permissions, survives client detach, and resumes cleanly', { timeout: 25_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-generic-acp-e2e-'));
     const sockPath = path.join(tmpDir, 'acp-host.sock');

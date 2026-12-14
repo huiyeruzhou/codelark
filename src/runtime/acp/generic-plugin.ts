@@ -4,7 +4,7 @@ import type { StreamChatParams } from '../contracts.js';
 import { prepareTextAttachmentPrompt } from '../local-attachments.js';
 import type { AcpApprovalPolicy } from './host-protocol.js';
 import { isAcpAuthRequiredError } from './probe.js';
-import { getRegisteredAcpAgent, type AcpRegisteredAgent } from './registry.js';
+import { getRegisteredAcpAgent, redactAcpDiagnostic, type AcpRegisteredAgent } from './registry.js';
 import {
   displayedModelFromAcpConfigOptions,
   extractAcpModeChoices,
@@ -44,7 +44,7 @@ export class GenericAcpPlugin implements AcpRuntimePlugin {
       throw new Error(`未找到已注册的 ACP 框架 "${agentId}"，请先通过 /acp add 或 Web 工作台注册。`);
     }
     if (!agent.enabled) {
-      throw new Error(`ACP 框架 "${agent.name || agent.id}" 已被禁用，请先在 Web 工作台或 /acp 启用。`);
+      throw new Error(`ACP 框架 "${agent.name || agent.id}" 已被禁用，请先在 Web 工作台启用。`);
     }
     return new GenericAcpPlugin(agent);
   }
@@ -78,9 +78,6 @@ export class GenericAcpPlugin implements AcpRuntimePlugin {
       .update(JSON.stringify(Object.entries(mergedEnv).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b))))
       .digest('hex')
       .slice(0, 16);
-    const model = params.model?.trim() || '';
-    const mode = params.acpMode?.trim() || '';
-    const effort = params.acpReasoningEffort?.trim() || '';
     return {
       executable: ctx.executable || this.agent.command,
       args: [...(this.agent.args || []), ...(ctx.args || [])],
@@ -96,10 +93,9 @@ export class GenericAcpPlugin implements AcpRuntimePlugin {
         args: [...(this.agent.args || []), ...(ctx.args || [])],
         cwd,
         envDigest,
-        nativeId: this.resolveNativeSessionId(params) || '',
-        model,
-        mode,
-        effort,
+        hostProfile: this.hostProfile,
+        authenticateMethodId: this.agent.authenticateMethodId,
+        requestTimeoutMs: ctx.requestTimeoutMs ?? this.agent.requestTimeoutMs,
         stdinPipe: Boolean(this.agent.stdinPipe),
       },
       initializeParams: {
@@ -241,13 +237,13 @@ export class GenericAcpPlugin implements AcpRuntimePlugin {
   }
 
   formatError(error: unknown): string {
-    const raw = error instanceof Error ? error.message : String(error);
+    const raw = redactAcpDiagnostic(error instanceof Error ? error.message : String(error), this.agent.env);
     if (isAcpAuthRequiredError(error)) {
       const methods = this.agent.probeSnapshot?.authMethods || [];
       const methodHint = methods.length
         ? `（可选认证方式：${methods.map((m) => m.name || m.id).join(' / ')}）`
         : '';
-      return `${raw}${methodHint} — 请先在终端登录 ${this.displayName} 或通过 /acp env ${this.agent.id} KEY=VALUE 配置凭据后重试。`;
+      return `${raw}${methodHint} — 请先在终端登录 ${this.displayName} 或在 Web 工作台配置凭据后重试。`;
     }
     return raw;
   }

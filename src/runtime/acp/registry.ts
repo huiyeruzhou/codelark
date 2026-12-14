@@ -256,6 +256,16 @@ export function isMaskedSecretPlaceholder(value: string): boolean {
   return value === '***' || /^[^\s*]{1,4}\*\*\*[^\s*]{1,4}$/.test(value);
 }
 
+/** Agent diagnostics can echo credentials even when the form itself is masked. */
+export function redactAcpDiagnostic(text: string, env: NodeJS.ProcessEnv = {}): string {
+  for (const [key, value] of Object.entries(env)) {
+    if (value && (value.length > 6 || /key|secret|token|password|credential/i.test(key))) {
+      text = text.replaceAll(value, '***');
+    }
+  }
+  return text;
+}
+
 export function redactAcpAgent(agent: AcpRegisteredAgent): AcpRegisteredAgent & {
   envMasked: Record<string, string>;
 } {
@@ -303,7 +313,13 @@ function readRegistryFile(filePath: string): AcpAgentsRegistryFile {
     registryCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, data: empty });
     return empty;
   }
-  const parsed = JSON.parse(raw) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // JSON.parse errors can include the raw fragment around a credential.
+    throw new Error(`ACP 注册表文件格式不合法（${filePath}）：JSON 解析失败。`);
+  }
   const result = acpAgentsRegistryFileSchema.safeParse(parsed);
   if (!result.success) {
     throw new Error(`ACP 注册表文件格式不合法（${filePath}）：${result.error.issues[0]?.message || 'invalid schema'}`);
@@ -407,12 +423,9 @@ export function upsertRegisteredAcpAgent(
     ...(existing?.probeSnapshot ? { probeSnapshot: existing.probeSnapshot } : {}),
   });
 
-  if (existingIdx >= 0) {
-    data.agents[existingIdx] = next;
-  } else {
-    data.agents.push(next);
-  }
-  writeRegistryFile(filePath, data);
+  const agents = [...data.agents];
+  agents[existingIdx >= 0 ? existingIdx : agents.length] = next;
+  writeRegistryFile(filePath, { ...data, agents });
   return next;
 }
 
@@ -430,14 +443,15 @@ export function updateRegisteredAcpAgentProbe(
   const inferredName = options?.updateNameFromAgentInfo && current.name === current.id
     ? (probeSnapshot.agentInfo?.title || probeSnapshot.agentInfo?.name || current.name)
     : current.name;
-  const updated: AcpRegisteredAgent = {
+  const updated = acpRegisteredAgentSchema.parse({
     ...current,
-    name: inferredName,
+    name: inferredName.trim().slice(0, 80) || current.name,
     probeSnapshot,
     updatedAt: new Date().toISOString(),
-  };
-  data.agents[idx] = updated;
-  writeRegistryFile(filePath, data);
+  });
+  const agents = [...data.agents];
+  agents[idx] = updated;
+  writeRegistryFile(filePath, { ...data, agents });
   return updated;
 }
 

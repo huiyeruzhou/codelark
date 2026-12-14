@@ -358,6 +358,15 @@ export async function handleProviderCommand(options: ProviderCommandOptions): Pr
   const session = options.store.getSession(binding.bridgeSessionId);
   if (!session) return { response: '当前会话不存在。' };
   const runtime = getSessionActiveRuntime(session) || 'codex';
+  if ((runtime === 'agy' || runtime === 'acp') && (rawRequested === 'acp' || rawRequested === 'tmux')
+    && sessionHasActiveRuntimeTurn(options.deps, session)) {
+    let richCard: OutboundRichCard | undefined;
+    const response = buildRuntimeSwitchWhileRunningResponse({
+      sessionId: session.id, runtime, provider: 'acp', commandLabel: `/provider ${rawRequested}`,
+      markdown: options.markdown, richCard: card => { richCard = card; },
+    });
+    return { response, richCard };
+  }
   const cursorAliasedFromTmux = runtime === 'cursor' && (rawRequested === 'tmux' || rawRequested === 'tmux --confirm');
   const doubaoAliasedFromTmux = runtime === 'doubao' && (rawRequested === 'tmux' || rawRequested === 'tmux --confirm');
   const requested = (cursorAliasedFromTmux || doubaoAliasedFromTmux)

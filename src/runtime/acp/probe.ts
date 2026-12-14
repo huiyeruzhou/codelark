@@ -1,5 +1,6 @@
-import { AcpClient, AcpRpcError, type AcpClientOptions, type AcpConnection } from './client.js';
-import type { AcpCapabilitiesSnapshot, AcpProbeSnapshot } from './registry.js';
+import { AcpClient, type AcpClientOptions, type AcpConnection } from './client.js';
+import { hasAcpSessionCapability } from './host-protocol.js';
+import { redactAcpDiagnostic, type AcpCapabilitiesSnapshot, type AcpProbeSnapshot } from './registry.js';
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -9,23 +10,19 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 export function normalizeAcpCapabilities(initialized: Record<string, unknown>): AcpCapabilitiesSnapshot {
   const caps = asRecord(initialized.agentCapabilities);
-  const sc = asRecord(caps.sessionCapabilities);
-  const scSnake = asRecord(caps.session_capabilities);
   const pc = asRecord(caps.promptCapabilities);
   const pcSnake = asRecord(caps.prompt_capabilities);
   const mc = asRecord(caps.mcpCapabilities);
   const mcSnake = asRecord(caps.mcp_capabilities);
   const meta = asRecord(caps._meta);
 
-  const hasSessionCap = (key: string): boolean => sc[key] !== undefined || scSnake[key] !== undefined;
-
   return {
     ...(typeof initialized.protocolVersion === 'number' ? { protocolVersion: initialized.protocolVersion } : {}),
-    loadSession: caps.loadSession === true || caps.load_session === true || hasSessionCap('load'),
-    sessionList: hasSessionCap('list'),
-    sessionFork: hasSessionCap('fork'),
-    sessionResume: hasSessionCap('resume'),
-    sessionClose: hasSessionCap('close'),
+    loadSession: hasAcpSessionCapability(caps, 'load'),
+    sessionList: hasAcpSessionCapability(caps, 'list'),
+    sessionFork: hasAcpSessionCapability(caps, 'fork'),
+    sessionResume: hasAcpSessionCapability(caps, 'resume'),
+    sessionClose: hasAcpSessionCapability(caps, 'close'),
     promptImage: pc.image === true || pcSnake.image === true,
     promptAudio: pc.audio === true || pcSnake.audio === true,
     embeddedContext: pc.embeddedContext === true || pcSnake.embedded_context === true,
@@ -51,10 +48,9 @@ export interface ProbeAcpAgentInput {
 }
 
 export function isAcpAuthRequiredError(error: unknown): boolean {
-  if (error instanceof AcpRpcError && error.code === -32000) return true;
-  const record = asRecord(error);
-  if (record.code === -32000) return true;
   const msg = error instanceof Error ? error.message : String(error);
+  // The host also wraps local session errors (e.g. load unsupported) in -32000.
+  if (asRecord(error).code === -32000 && !msg.startsWith('ACP Host (')) return true;
   return /\b(?:authentication required|unauthenticated|not logged in|please login|please sign in)\b/iu.test(msg);
 }
 
@@ -115,7 +111,7 @@ export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbe
           await client.request('authenticate', { methodId: input.authenticateMethodId });
         } catch (authError) {
           if (isAcpAuthRequiredError(authError)) authRequired = true;
-          deepWarning = authError instanceof Error ? authError.message : String(authError);
+          deepWarning = redactAcpDiagnostic(authError instanceof Error ? authError.message : String(authError), input.env);
         }
       }
       if (!authRequired) {
@@ -125,7 +121,8 @@ export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbe
             mcpServers: [],
           }, input.requestTimeoutMs ?? 15_000);
           if (Array.isArray(created.configOptions)) {
-            configOptions = created.configOptions as Array<Record<string, unknown>>;
+            configOptions = created.configOptions.filter((item): item is Record<string, unknown> =>
+              Boolean(item && typeof item === 'object' && !Array.isArray(item)));
           }
           if (created.modes && typeof created.modes === 'object' && !Array.isArray(created.modes)) {
             modes = asRecord(created.modes);
@@ -139,7 +136,7 @@ export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbe
             authRequired = true;
             deepWarning = 'ACP initialize 成功，但会话能力探测需要完成身份认证。';
           } else {
-            deepWarning = sessionError instanceof Error ? sessionError.message : String(sessionError);
+            deepWarning = redactAcpDiagnostic(sessionError instanceof Error ? sessionError.message : String(sessionError), input.env);
           }
         }
       }
@@ -163,7 +160,7 @@ export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbe
       ok: false,
       durationMs: Date.now() - startedAt,
       ...(isAcpAuthRequiredError(error) ? { authRequired: true } : {}),
-      error: error instanceof Error ? error.message : String(error),
+      error: redactAcpDiagnostic(error instanceof Error ? error.message : String(error), input.env),
       authMethods: [],
       configOptions: [],
     };

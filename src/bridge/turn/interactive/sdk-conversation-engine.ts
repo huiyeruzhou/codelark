@@ -488,7 +488,9 @@ async function consumeStream(
   let capturedDoubaoSessionId = getSessionDoubaoSessionId(store.getSession(sessionId)) || null;
   let capturedAgySessionId = getSessionAgySessionId(store.getSession(sessionId)) || null;
   let capturedAcpSessionId = getSessionAcpSessionId(store.getSession(sessionId)) || null;
-  const capturedAcpAgentId = getSessionAcpAgentId(store.getSession(sessionId)) || resolveAcpRuntimeConfig(store.getSession(sessionId)).agentId || '';
+  const capturedAcpAgentId = activeRuntime === 'acp'
+    ? getSessionAcpAgentId(store.getSession(sessionId)) || resolveAcpRuntimeConfig(store.getSession(sessionId)).agentId || ''
+    : '';
   const outboundAttachments: OutboundAttachment[] = [];
   const outboundQuestions: OutboundQuestion[] = [];
   const outboundPlatformMessages: OutboundPlatformMessage[] = [];

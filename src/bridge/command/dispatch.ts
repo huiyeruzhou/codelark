@@ -1015,12 +1015,14 @@ export async function handleBridgeCommand(
       } else if (requestedMode && activeRuntime === 'agy') {
         try {
           const applied = await syncAgyAcpMode(binding.bridgeSessionId, requestedMode);
-          if (applied === 'active') response += '\n\n当前轮权限策略已同步，原任务继续执行；已有审批随 yolo 放行，无需重启。';
-          else if (applied === 'idle') response += '\n\n当前原生会话模式已同步。';
+          if (applied === 'active') response += requestedMode === 'yolo'
+            ? '\n\n当前轮挂起的工具审批已自动放行，原任务继续执行。'
+            : '\n\n当前轮后续工具请求恢复人工审批；原生进程启动参数将在下一轮更新。';
         } catch (error) {
           response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
         }
-      } else if ((requestedMode === 'yolo' || requestedMode === 'normal' || modeToken === 'auto_allow') && activeRuntime === 'acp') {
+      } else if (activeRuntime === 'acp' && (requestedMode === 'yolo' || requestedMode === 'normal'
+        || (command === '/mode' && (modeToken === 'auto_allow' || modeToken === 'prompt')))) {
         const agentId = getSessionAcpAgentId(liveSession);
         if (agentId) {
           const isYolo = requestedMode === 'yolo' || modeToken === 'auto_allow';

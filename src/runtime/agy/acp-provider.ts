@@ -11,7 +11,7 @@ let defaultAgyProvider: AcpUnifiedProvider | undefined;
 
 function getDefaultAgyProvider(pendingPerms?: PendingPermissions): AcpUnifiedProvider {
   if (!defaultAgyProvider || pendingPerms) {
-    defaultAgyProvider = new AcpUnifiedProvider(sharedAgyPlugin, pendingPerms);
+    defaultAgyProvider = new AcpUnifiedProvider(sharedAgyPlugin, pendingPerms, {}, defaultAgyProvider?.direct);
   }
   return defaultAgyProvider;
 }

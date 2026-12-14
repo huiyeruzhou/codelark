@@ -45,6 +45,12 @@ rl.on('line', (raw) => {
   const { id, method } = msg;
   if (!method) return;
   if (method === 'initialize') {
+    if (process.env.PROBE_TEST_TOKEN) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: {
+        code: -32001, message: 'Invalid credential: ' + process.env.PROBE_TEST_TOKEN,
+      } }) + '\\n');
+      return;
+    }
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id,
@@ -318,6 +324,18 @@ describe('/acp centralized commands, /runtime <id>, /runtime agy, and Operator U
     });
     const probeJson = JSON.parse(probeRes.body);
     assert.equal(probeJson.probe.ok, true);
+
+    const failedProbe = createResponse();
+    await handleUiAcpAgentsRoute({
+      request: createJsonRequest('POST', { id: 'agy-custom', env: { PROBE_TEST_TOKEN: 'fixture-token-4719' } }),
+      response: failedProbe,
+      url: new URL('http://127.0.0.1:3000/api/acp-agents/probe'),
+      home,
+    });
+    assert.equal(JSON.parse(failedProbe.body).probe.ok, false);
+    assert.match(failedProbe.body, /Invalid credential/);
+    assert.doesNotMatch(failedProbe.body, /fixture-token-4719/);
+    assert.doesNotMatch(getRegisteredAcpAgent('agy-custom', { home })!.probeSnapshot!.error!, /fixture-token-4719/);
 
     // PUT /api/acp-agents/agy-custom
     const putRes = createResponse();

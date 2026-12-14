@@ -15,6 +15,7 @@ import {
   type AcpServerRequestHelpers,
 } from '../acp/plugin.js';
 import { isAcpAuthRequiredError } from '../acp/probe.js';
+import { redactAcpDiagnostic } from '../acp/registry.js';
 import { resolveAgyExecutable } from './executable.js';
 
 export type AgyAcpModeId = 'default' | 'accept-edits' | 'auto' | 'plan';
@@ -53,8 +54,6 @@ export class AgyAcpPlugin implements AcpRuntimePlugin {
 
   buildLaunchSpec(params: StreamChatParams, ctx: AcpPluginProviderContext): AcpLaunchSpec {
     const cwd = path.resolve(params.workingDirectory || process.cwd());
-    const model = params.model?.trim() || '';
-    const effort = params.agyReasoningEffort?.trim() || '';
     const mode = params.agyMode?.trim() || 'normal';
     const isYolo = mode === 'yolo';
     return {
@@ -72,10 +71,7 @@ export class AgyAcpPlugin implements AcpRuntimePlugin {
       label: this.displayName,
       fingerprint: {
         cwd,
-        nativeId: this.resolveNativeSessionId(params) || '',
         yolo: isYolo,
-        model,
-        effort,
       },
       initializeParams: {
         protocolVersion: 1,
@@ -217,7 +213,9 @@ export class AgyAcpPlugin implements AcpRuntimePlugin {
   }
 
   formatError(error: unknown): string {
-    const raw = error instanceof Error ? error.message : String(error);
+    const raw = redactAcpDiagnostic(error instanceof Error ? error.message : String(error), {
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    });
     if (isAcpAuthRequiredError(error)) {
       return `${raw}（请先在终端运行 \`agy acp --login\` 或配置环境变量 \`GEMINI_API_KEY\` 完成 Google Antigravity 认证）`;
     }

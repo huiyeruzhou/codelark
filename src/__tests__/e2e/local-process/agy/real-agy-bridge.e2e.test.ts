@@ -110,18 +110,16 @@ describe('real Antigravity (agy) CLI bridge e2e', () => {
     process.env.XDG_CACHE_HOME = path.join(hostHome, '.cache');
 
     // Inherit local agy LiteLLM shim credentials if configured on the host machine and not explicitly set in env.
-    if (!process.env.GEMINI_API_KEY || !process.env.GOOGLE_GEMINI_BASE_URL) {
+    if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GEMINI_BASE_URL) {
       try {
         const hostRegistryPath = path.join(hostHome, '.codelark', 'acp-agents.json');
         if (fs.existsSync(hostRegistryPath)) {
           const parsed = JSON.parse(fs.readFileSync(hostRegistryPath, 'utf-8')) as {
-            agents?: Array<{ id?: string; command?: string; env?: Record<string, string> }>;
+            agents?: Array<{ id?: string; enabled?: boolean; env?: Record<string, string> }>;
           };
-          const agyAgent = (parsed.agents || []).find((a) => a.id === 'agy-litellm' || a.command === 'agy');
-          if (agyAgent?.env?.GEMINI_API_KEY && !process.env.GEMINI_API_KEY) {
+          const agyAgent = (parsed.agents || []).find((a) => a.id === 'agy-litellm' && a.enabled !== false);
+          if (agyAgent?.env?.GEMINI_API_KEY && agyAgent.env.GOOGLE_GEMINI_BASE_URL) {
             process.env.GEMINI_API_KEY = agyAgent.env.GEMINI_API_KEY;
-          }
-          if (agyAgent?.env?.GOOGLE_GEMINI_BASE_URL && !process.env.GOOGLE_GEMINI_BASE_URL) {
             process.env.GOOGLE_GEMINI_BASE_URL = agyAgent.env.GOOGLE_GEMINI_BASE_URL;
           }
         }

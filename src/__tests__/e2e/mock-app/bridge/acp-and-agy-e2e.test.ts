@@ -11,7 +11,7 @@ import { _testOnly, registerAdapter } from '../../../../bridge/host/manager.js';
 import { CodexRoutingProvider } from '../../../../runtime/codex/routing-provider.js';
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
 import { closeAllAgyAcpSessions, detachAgyAcpHostSessions } from '../../../../runtime/agy/acp-provider.js';
-import { closeAllGenericAcpSessions, detachGenericAcpHostSessions } from '../../../../runtime/acp/generic-provider.js';
+import { closeAllGenericAcpSessions } from '../../../../runtime/acp/generic-provider.js';
 import { acpAgentsRegistryPath, resetAcpRegistryCacheForTests } from '../../../../runtime/acp/registry.js';
 import { clearAgySessionListCacheForTests } from '../../../../runtime/agy/session-index.js';
 import { getSessionAcpSessionId, getSessionAgySessionId } from '../../../../domain/session-runtime.js';
@@ -372,7 +372,7 @@ function findAllowCallbackInMessages(messages: OutboundMessage[]): string | unde
 
 describe('Mock Feishu app E2E for agy and generic ACP', () => {
   const savedAgyExe = process.env.CODELARK_AGY_EXECUTABLE;
-  const savedUseHost = process.env.CODELARK_ACP_USE_HOST;
+  const savedHostDisable = process.env.CODELARK_ACP_HOST_DISABLE;
 
   afterEach(async () => {
     await closeAllAgyAcpSessions();
@@ -384,15 +384,15 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
     resetBridgeTestState();
     if (savedAgyExe === undefined) delete process.env.CODELARK_AGY_EXECUTABLE;
     else process.env.CODELARK_AGY_EXECUTABLE = savedAgyExe;
-    if (savedUseHost === undefined) delete process.env.CODELARK_ACP_USE_HOST;
-    else process.env.CODELARK_ACP_USE_HOST = savedUseHost;
+    if (savedHostDisable === undefined) delete process.env.CODELARK_ACP_HOST_DISABLE;
+    else process.env.CODELARK_ACP_HOST_DISABLE = savedHostDisable;
   });
 
   it('runs agy end-to-end through Mock Feishu app: commands, card permission approval, yolo auto-allow, stop, and restart resume', { timeout: 30_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-mock-agy-e2e-'));
     const scriptPath = createFakeAgyCliScript(tmpDir);
     process.env.CODELARK_AGY_EXECUTABLE = scriptPath;
-    process.env.CODELARK_ACP_USE_HOST = '0';
+    process.env.CODELARK_ACP_HOST_DISABLE = '1';
 
     const permissions = new PendingPermissions();
     try {
@@ -404,7 +404,6 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
       });
       const adapter = new MockFeishuStreamingAdapter();
       registerAdapter(adapter);
-      (_testOnly as unknown as Record<string, any>);
       const bridgeState = (globalThis as unknown as Record<string, any>).__bridge_manager__;
       bridgeState.running = true;
 
@@ -417,8 +416,11 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
 
       // Turn 1: prompt triggers permission card, then click Allow callback
       const turn1Job = _testOnly.handleMessage(adapter, inboundMessage(address, 'NEED_PERM', 'msg-perm-1'));
-      await waitForCondition(() => Boolean(findAllowCallbackInMessages(adapter.sent)), 10_000, 30);
+      assert.ok(await waitForCondition(() => Boolean(findAllowCallbackInMessages(adapter.sent)), 10_000, 30));
       const allowCallback = findAllowCallbackInMessages(adapter.sent)!;
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/p acp', 'msg-busy-reset'));
+      assert.match(adapter.sent.at(-1)?.text || '', /请先停止当前对话/);
+      assert.equal(permissions.size, 1);
       await _testOnly.handleMessage(adapter, {
         address,
         text: '',
@@ -474,7 +476,7 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
   it('runs generic ACP end-to-end through Mock Feishu app: /acp add, /runtime <id>, live /yolo release on pending permission, and /acp rm', { timeout: 30_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-mock-generic-acp-e2e-'));
     const scriptPath = createFakeGenericAcpScript(tmpDir);
-    process.env.CODELARK_ACP_USE_HOST = '0';
+    process.env.CODELARK_ACP_HOST_DISABLE = '1';
 
     const permissions = new PendingPermissions();
     try {
@@ -496,10 +498,15 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
 
       await _testOnly.handleMessage(adapter, inboundMessage(address, '/runtime demo-acp', 'msg-rt-demo'));
       await _testOnly.handleMessage(adapter, inboundMessage(address, '/model alpha-2', 'msg-model-demo'));
+      // An idle mode change must not cache a provider without its permission gateway.
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/yolo off', 'msg-idle-normal'));
 
       // Start turn that blocks on permission card, then release live via /yolo on
       const permJob = _testOnly.handleMessage(adapter, inboundMessage(address, 'NEED_PERM', 'msg-perm-demo'));
-      await waitForCondition(() => Boolean(findAllowCallbackInMessages(adapter.sent)), 10_000, 30);
+      assert.ok(await waitForCondition(() => Boolean(findAllowCallbackInMessages(adapter.sent)), 10_000, 30));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/yolo auto_allow', 'msg-invalid-yolo'));
+      assert.match(adapter.sent.at(-1)?.text || '', /用法/);
+      assert.equal(permissions.size, 1);
 
       await _testOnly.handleMessage(adapter, inboundMessage(address, '/yolo on', 'msg-live-yolo'));
       await permJob;
@@ -518,8 +525,25 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
       assert.ok(currentCard);
       assert.match(JSON.stringify(currentCard), /demo-acp/);
 
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/mode prompt', 'msg-return-prompt'));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/model alpha-1', 'msg-change-model'));
+      const before = adapter.sent.length;
+      const next = _testOnly.handleMessage(adapter, inboundMessage(address, 'NEED_PERM', 'msg-perm-next'));
+      assert.ok(await waitForCondition(() => Boolean(findAllowCallbackInMessages(adapter.sent.slice(before))), 5_000, 30));
+      await _testOnly.handleMessage(adapter, {
+        address, text: '', messageId: 'cb-next', timestamp: Date.now(),
+        callbackData: findAllowCallbackInMessages(adapter.sent.slice(before))!,
+      });
+      await next;
+      assert.match(adapter.streamEvents.filter((e) => e.kind === 'end').at(-1)?.text || '', /GENERIC_PERM:allow-once\|mode=default\|model=alpha-1/);
+      assert.equal(permissions.size, 0);
+
       await _testOnly.handleMessage(adapter, inboundMessage(address, '/acp rm demo-acp', 'msg-acp-rm'));
       assert.match(adapter.sent.at(-1)?.text || '', /已删除 ACP 框架|demo-acp/);
+      await _testOnly.handleMessage(adapter, inboundMessage(address, 'after-remove', 'msg-after-remove'));
+      const failed = adapter.streamEvents.filter((e) => e.kind === 'end').at(-1)!;
+      assert.equal(failed.status, 'error');
+      assert.match(failed.text || '', /未找到已注册的 ACP 框架.*demo-acp/);
     } finally {
       permissions.denyAll();
       fs.rmSync(tmpDir, { recursive: true, force: true });

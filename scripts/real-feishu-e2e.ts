@@ -13,6 +13,7 @@ import { fixtureEnvironment, fixtureModel, startFixtureAppServer, startFixtureMo
 import { readOwnedTurnSettings } from '../src/testing/real-feishu/session-configuration.js';
 import { runAppServerLifecycle, readAllUserPages } from '../src/testing/real-feishu/app-server-lifecycle.js';
 import { CodexAppServerClient } from '../src/runtime/codex/app-server-client.js';
+import { getRegisteredAcpAgent } from '../src/runtime/acp/registry.js';
 
 import type { FeishuSite } from '../src/channels/types.js';
 import {
@@ -3231,12 +3232,12 @@ function prepareRuntimeEnvironment(options: CliOptions): RuntimeEnvironmentPlan 
 
   if (options.runtime === 'acp') {
     const hostCodelarkHome = process.env.CODELARK_HOME || path.join(os.homedir(), '.codelark');
-    const hostAcpRegistry = path.join(hostCodelarkHome, 'acp-agents.json');
     const targetAcpRegistry = path.join(options.codelarkHome, 'acp-agents.json');
-    if (fs.existsSync(hostAcpRegistry) && !fs.existsSync(targetAcpRegistry)) {
+    if (!fs.existsSync(targetAcpRegistry)) {
+      const agent = getRegisteredAcpAgent(options.acpAgentId, { home: hostCodelarkHome });
+      if (!agent?.enabled) throw new Error(`ACP test agent "${options.acpAgentId}" is missing or disabled.`);
       fs.mkdirSync(options.codelarkHome, { recursive: true, mode: 0o700 });
-      fs.copyFileSync(hostAcpRegistry, targetAcpRegistry);
-      try { fs.chmodSync(targetAcpRegistry, 0o600); } catch {}
+      fs.writeFileSync(targetAcpRegistry, JSON.stringify({ version: 1, agents: [agent] }), { mode: 0o600, flag: 'wx' });
     }
   }
 
@@ -6640,21 +6641,14 @@ function resolveHostAgyEnv(options: CliOptions): Record<string, string> {
   }
   if (process.env.GEMINI_API_KEY) extra.GEMINI_API_KEY = process.env.GEMINI_API_KEY;
   if (process.env.GOOGLE_GEMINI_BASE_URL) extra.GOOGLE_GEMINI_BASE_URL = process.env.GOOGLE_GEMINI_BASE_URL;
-  if (!extra.GEMINI_API_KEY || !extra.GOOGLE_GEMINI_BASE_URL) {
+  // Never pair a caller-provided API key with a registry-sourced endpoint (or vice versa).
+  if (!extra.GEMINI_API_KEY && !extra.GOOGLE_GEMINI_BASE_URL) {
     try {
       const hostCodelarkHome = process.env.CODELARK_HOME || path.join(os.homedir(), '.codelark');
-      const hostAcpRegistry = path.join(hostCodelarkHome, 'acp-agents.json');
-      if (fs.existsSync(hostAcpRegistry)) {
-        const parsed = JSON.parse(fs.readFileSync(hostAcpRegistry, 'utf-8')) as {
-          agents?: Array<{ id?: string; command?: string; env?: Record<string, string> }>;
-        };
-        const agyAgent = (parsed.agents || []).find((a) => a.id === 'agy-litellm' || a.command === 'agy');
-        if (agyAgent?.env?.GEMINI_API_KEY && !extra.GEMINI_API_KEY) {
-          extra.GEMINI_API_KEY = agyAgent.env.GEMINI_API_KEY;
-        }
-        if (agyAgent?.env?.GOOGLE_GEMINI_BASE_URL && !extra.GOOGLE_GEMINI_BASE_URL) {
-          extra.GOOGLE_GEMINI_BASE_URL = agyAgent.env.GOOGLE_GEMINI_BASE_URL;
-        }
+      const agent = getRegisteredAcpAgent('agy-litellm', { home: hostCodelarkHome });
+      if (agent?.enabled && agent.env.GEMINI_API_KEY && agent.env.GOOGLE_GEMINI_BASE_URL) {
+        extra.GEMINI_API_KEY = agent.env.GEMINI_API_KEY;
+        extra.GOOGLE_GEMINI_BASE_URL = agent.env.GOOGLE_GEMINI_BASE_URL;
       }
     } catch {
       // Ignore optional host registry read errors.

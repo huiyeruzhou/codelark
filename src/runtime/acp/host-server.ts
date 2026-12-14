@@ -10,6 +10,7 @@ import { cursorAcpSteeringOptions } from '../cursor/acp-steering-patch.js';
 import { doubaoAcpSteeringOptions } from '../doubao/acp-steering-patch.js';
 import {
   ACP_HOST_PROTOCOL_VERSION,
+  hasAcpSessionCapability,
   isAcpTurnActiveStatus,
   type AcpHostHelloResult,
   type AcpHostPushEnvelope,
@@ -134,15 +135,8 @@ function resolveHostProfile(runtime: AcpRuntimeKind, explicit?: string): string 
   return 'generic';
 }
 
-function supportsSessionLoad(capabilities: Record<string, unknown>): boolean {
-  if (capabilities.loadSession === true || capabilities.load_session === true) return true;
-  const sc = record(capabilities.sessionCapabilities);
-  const scSnake = record(capabilities.session_capabilities);
-  return sc.load !== undefined || scSnake.load !== undefined;
-}
-
 function shouldAutoAllowPermission(session: ManagedAcpSession, turn: ManagedAcpTurn): boolean {
-  if (turn.meta.approvalPolicy === 'auto_allow') return true;
+  if (turn.meta.approvalPolicy !== undefined) return turn.meta.approvalPolicy === 'auto_allow';
   if (session.hostProfile === 'doubao') {
     return (turn.meta.doubaoMode ?? session.modes?.currentModeId) === 'bypass_permissions';
   }
@@ -435,7 +429,8 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
           throw new Error(`${params.label} 上一轮尚未确认结束，请等待中断确认后再提交。`);
         }
       }
-      if (existing.fingerprint === params.fingerprint && existing.client?.connected && existing.state === 'ready') {
+      if (existing.fingerprint === params.fingerprint && existing.client?.connected && existing.state === 'ready'
+        && (!params.nativeSessionId || existing.nativeSessionId === params.nativeSessionId)) {
         return { reused: true, session: sessionSnapshot(existing) };
       }
       await disposeManagedSession(existing);
@@ -507,7 +502,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
           : [];
         session.supportsSteer = record(caps._meta).codelarkSteer === true;
         if (params.nativeSessionId && params.requireLoadCapability !== false) {
-          if (!supportsSessionLoad(caps)) {
+          if (!hasAcpSessionCapability(caps, 'load')) {
             throw new Error(params.loadUnsupportedMessage || `当前 ${params.label} 版本不支持恢复会话，未创建替代会话或重发输入。`);
           }
         }

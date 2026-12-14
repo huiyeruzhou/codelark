@@ -90,9 +90,9 @@ describe('real generic ACP registry bridge e2e', () => {
 
     const targetId = process.env.CODELARK_REAL_ACP_AGENT_ID?.trim() || 'agy-litellm';
     const hostAgents = JSON.parse(fs.readFileSync(hostRegistryPath, 'utf-8')) as { agents?: Array<Record<string, unknown>> };
-    const hostTarget = (hostAgents.agents || []).find((a) => a.id === targetId) || (hostAgents.agents || [])[0];
+    const hostTarget = (hostAgents.agents || []).find((a) => a.id === targetId && a.enabled !== false);
     if (!hostTarget) {
-      t.skip(`no ACP agent registered in ${hostRegistryPath}`);
+      t.skip(`no enabled ACP agent "${targetId}" registered in ${hostRegistryPath}`);
       return;
     }
 
