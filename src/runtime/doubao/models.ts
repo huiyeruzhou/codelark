@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { doubaoAcpSteeringOptions } from './acp-steering-patch.js';
 
 export interface DoubaoModelInfo {
   id: string;
@@ -121,11 +122,17 @@ export async function listDoubaoModels(options: {
   timeoutMs?: number;
   forceRefresh?: boolean;
 } = {}): Promise<DoubaoModelInfo[]> {
-  const executable = options.executable || resolveDoubaoExecutable(options.env);
+  const rawExecutable = options.executable || resolveDoubaoExecutable(options.env);
+  const env = options.env || process.env;
+  const executable = doubaoAcpSteeringOptions({
+    executable: rawExecutable,
+    args: [],
+    cwd: process.cwd(),
+    env,
+  }).executable;
   if (!options.forceRefresh && cachedModels && cachedModels.executable === executable && cachedModels.expiresAt > Date.now()) {
     return cachedModels.models;
   }
-  const env = options.env || process.env;
   const timeoutMs = options.timeoutMs ?? 15_000;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {

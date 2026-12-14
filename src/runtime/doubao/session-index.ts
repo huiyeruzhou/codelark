@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { AcpClient } from '../acp/client.js';
+import { doubaoAcpSteeringOptions } from './acp-steering-patch.js';
 import { resolveDoubaoExecutable } from './models.js';
 
 export interface DoubaoSessionSummary {
@@ -109,7 +110,12 @@ export function archiveDoubaoSession(
   if (!normalized) return false;
   try {
     const env = options.env || process.env;
-    const executable = options.executable || resolveDoubaoExecutable(env);
+    const executable = doubaoAcpSteeringOptions({
+      executable: options.executable || resolveDoubaoExecutable(env),
+      args: [],
+      cwd: process.cwd(),
+      env,
+    }).executable;
     const deleteId = resolveNumericDoubaoDeleteId(normalized, executable, env) || normalized;
     execFileSync(executable, ['delete', deleteId, '--yes'], {
       encoding: 'utf-8',
@@ -177,7 +183,7 @@ export async function listDoubaoSessions(options: {
     try {
       const timeoutMs = options.timeoutMs ?? 20_000;
       const launchCwd = options.cwd || os.homedir();
-      client = await AcpClient.start({
+      client = await AcpClient.start(doubaoAcpSteeringOptions({
         executable,
         args: ['acp', 'serve', '-C', launchCwd],
         cwd: launchCwd,
@@ -185,7 +191,7 @@ export async function listDoubaoSessions(options: {
         requestTimeoutMs: timeoutMs,
         label: 'Doubao ACP',
         stdinPipe: true,
-      });
+      }));
       await client.request('initialize', {
         protocolVersion: 1,
         clientInfo: { name: 'codelark', version: '0.5.1' },

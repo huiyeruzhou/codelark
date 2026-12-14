@@ -138,3 +138,87 @@ class FollowupSession {
   assert.equal(actions.length, 2);
   assert.notEqual(actions[0].action.value.expectedRunId, actions[1].action.value.expectedRunId);
 });
+
+it('discovers renamed ACP chunks and shifted minified identifiers (2026.12.10+ layout)', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-steer-202612-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const executable = path.join(dir, 'agent');
+  fs.writeFileSync(executable, 'fixture');
+  const bundle = path.join(dir, '6136.index.js');
+  const chunkSource = `
+const h=s("../proto/dist/generated/agent/v1/agent_pb.js");
+const O=s("./src/utils/interaction-utils.ts");
+const u={}; const R={};
+class ModernSession {
+  initialize() {
+    const a = { loadSession: true };
+    const s = [];
+    return{protocolVersion:o.WP,agentCapabilities:a,authMethods:s};
+  }
+  async extMethod(e,t){if(e===S.Hn)return{};return null;}
+  claimTaskToolCall() {}
+  noteWatchedShell() {}
+  async handlePrompt(e){this.pendingPromptCancel?.();
+    const l = () => {};
+    this.pendingPromptCancel = l;
+    const c = e.manager;
+    const v = { initial: true };
+    const C = { conversationId: 'conv-1' };
+    const t = {}, m = {}, s = 'turn-1';
+    const A={sendUpdate:async(e,t)=>{this.claimTaskToolCall(t,s),this.noteWatchedShell(t);}};
+    let _;
+    const I=await this.mcpLease.getTools(t);_=e=>this.sharedServices.agentClient.run(t,this.agentStore.getConversationStateStructure(),e,m.modelDetails,A,this.resources,this.agentStore.getBlobStore(),c,this.agentStore,I,C),await _(v);
+    this.pendingPromptCancel===l&&(this.pendingPromptCancel=null);
+  }
+}
+module.exports = ModernSession;
+`;
+  fs.writeFileSync(bundle, chunkSource);
+  const options = cursorAcpSteeringOptions({ executable, args: [], cwd: dir, env: { ...process.env, NODE_OPTIONS: '' } });
+  assert.match(options.env?.NODE_OPTIONS || '', /steer-.*\.cjs/);
+
+  const script = `
+    class Proto { constructor(v) { Object.assign(this, v); } }
+    const s = (id) => {
+      if (id.includes('agent_pb')) return { UserMessage: Proto, ConversationAction: Proto, hGJ: Proto, oW$: Proto };
+      if (id.includes('interaction-utils')) return { cT: () => 'agent' };
+      return {};
+    };
+    const o = { WP: 1 };
+    const S = { Hn: '_cursor/models' };
+    const ModernSession = require(${JSON.stringify(bundle)});
+    (async () => {
+      const session = new ModernSession();
+      const caps = session.initialize();
+      const actions = [];
+      let capturedRunOpts;
+      const manager = { acceptsActions: true, abortRequested: false, reopen() {}, close() {}, async submitConversationAction(a) { actions.push(a); } };
+      session.sessions = new Map([['native-1', { session }]]);
+      session.agentStore = { getMetadata: () => 'default', getConversationStateStructure: () => ({}), getBlobStore: () => ({}) };
+      session.mcpLease = { getTools: async () => ({}) };
+      session.sendSessionUpdate = async () => {};
+      session.sharedServices = {
+        agentClient: {
+          run: async (_t, _st, _act, _md, _ih, _res, _bs, _mgr, _as, _tools, runOpts) => {
+            capturedRunOpts = { ...runOpts };
+            await session.extMethod('_codelark/steer', { sessionId: 'native-1', id: 's-modern', text: 'steer modern' });
+          },
+        },
+      };
+      await session.handlePrompt({ manager });
+      console.log(JSON.stringify({
+        codelarkSteer: caps.agentCapabilities._meta?.codelarkSteer,
+        hasGenUuid: typeof capturedRunOpts?.generationUUID === 'string' && capturedRunOpts.generationUUID.length > 0,
+        steerText: actions[0]?.action?.value?.payload?.value?.userMessage?.text,
+        steerMode: actions[0]?.action?.value?.payload?.value?.userMessage?.mode,
+      }));
+    })();
+  `;
+  const out = execFileSync(process.execPath, ['-e', script], { env: options.env, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out), {
+    codelarkSteer: true,
+    hasGenUuid: true,
+    steerText: 'steer modern',
+    steerMode: 'agent',
+  });
+});
