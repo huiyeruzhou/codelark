@@ -89,6 +89,8 @@ export function mergePatch(target: ConfigPatch, source: ConfigPatch): ConfigPatc
       ...(source.runtime.cursor ? { cursor: { ...(target.runtime?.cursor || {}), ...source.runtime.cursor } } : {}),
       ...(source.runtime.zcode ? { zcode: { ...(target.runtime?.zcode || {}), ...source.runtime.zcode } } : {}),
       ...(source.runtime.doubao ? { doubao: { ...(target.runtime?.doubao || {}), ...source.runtime.doubao } } : {}),
+      ...(source.runtime.agy ? { agy: { ...(target.runtime?.agy || {}), ...source.runtime.agy } } : {}),
+      ...(source.runtime.acp ? { acp: { ...(target.runtime?.acp || {}), ...source.runtime.acp } } : {}),
     };
   }
   for (const channel of source.channels || []) mergeChannel(target, channel);

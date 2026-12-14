@@ -2,7 +2,7 @@
 
 ## 一眼看整体
 
-CodeLark 的核心不是“把 IM 消息转发给一个模型 API”，而是把 IM、Web 工作台、本地 Codex / Claude Code / Kimi Code / Cursor Agent / ZCode 会话和飞书卡片都收敛到同一个 `BridgeSession` 生命周期里。IM 只是入口，`BridgeSession` 是 CodeLark 自己维护的会话边界，各 agent 的 thread/session 才是底层 runtime 的真实会话。
+CodeLark 的核心不是“把 IM 消息转发给一个模型 API”，而是把 IM、Web 工作台、本地 Codex / Claude Code / Kimi Code / Cursor Agent / ZCode / Doubao 会话和飞书卡片都收敛到同一个 `BridgeSession` 生命周期里。IM 只是入口，`BridgeSession` 是 CodeLark 自己维护的会话边界，各 agent 的 thread/session 才是底层 runtime 的真实会话。
 
 ```mermaid
 flowchart LR
@@ -12,9 +12,9 @@ flowchart LR
   bridge[Bridge daemon]
   session[BridgeSession]
   lane[Lane 调度]
-  runtime[Codex / Claude / Kimi / Cursor / ZCode Runtime]
-  jsonl[本地 JSONL]
-  mirror[Mirror 同步]
+  runtime[Codex / Claude / Kimi / Cursor / ZCode / Doubao Runtime]
+  acphost[acp-host 持久化宿主机]
+  jsonl[本地存储 / Mirror]
   card[IM 文本 / 卡片]
 
   user --> feishu
@@ -24,10 +24,10 @@ flowchart LR
   bridge --> session
   session --> lane
   lane --> runtime
+  runtime --> acphost
+  acphost --> card
   runtime --> jsonl
-  runtime --> card
-  jsonl --> mirror
-  mirror --> card
+  jsonl --> card
 ```
 
 设计上有三条主线：
@@ -44,7 +44,7 @@ flowchart LR
 | Bridge host | 维护 daemon 生命周期，并把通道、命令、turn、mirror、权限和健康检查装配在一起。 |
 | BridgeSession | 表达“当前聊天对应哪条本地工作会话”，承载 runtime 身份、工作目录和会话级设置。 |
 | Lane 调度 | 表达“这条消息要和谁互相等待”，决定控制命令、长任务、普通命令和 prompt 的并发关系。 |
-| Runtime provider | 屏蔽 Codex app-server + tmux、Claude SDK/pty/tmux、Kimi tmux、Cursor tmux/Desktop 与 ZCode tmux 的底层差异。 |
+| Runtime provider | 屏蔽 Codex app-server + tmux、Claude SDK/pty/tmux、Kimi tmux、ZCode tmux 与 Cursor/Doubao ACP（含 `acp-host` 与 Cursor Desktop）的底层差异。 |
 | Mirror 与 Stream UI | 把本地 JSONL 变化聚合为 turn progress，并用卡片 diff 推送到 IM。 |
 
 ## 消息投递到后端
@@ -98,7 +98,7 @@ flowchart TD
 
 ### 先区分三个问题
 
-`BridgeSession` 回答“这条聊天现在连着哪条工作会话”。它保存底层 Codex thread、Claude/Kimi/Cursor/ZCode session、tmux provider 会话名、运行健康和消息生命周期等身份/状态；当前工作目录、模型、provider、sandbox、reasoning 等用户配置覆盖已经迁到 Session TOML。一个 IM 群聊、Web 工作台入口或本地接管动作，最后都要落到某个 `BridgeSession`，再按 scoped TOML 解析 effective runtime 配置。
+`BridgeSession` 回答“这条聊天现在连着哪条工作会话”。它保存底层 Codex thread、Claude/Kimi/Cursor/ZCode/Doubao session、tmux provider 会话名、运行健康和消息生命周期等身份/状态；当前工作目录、模型、provider、sandbox、reasoning 等用户配置覆盖已经迁到 Session TOML。一个 IM 群聊、Web 工作台入口或本地接管动作，最后都要落到某个 `BridgeSession`，再按 scoped TOML 解析 effective runtime 配置。
 
 Lane 回答“这条消息要和谁互相等待”。同一条 lane 里的消息按顺序执行；不同 lane 里的消息，默认认为互不影响，可以同时执行。它解决的是并发边界：哪些事情必须排队，哪些事情不应该互相拖慢。
 
@@ -157,17 +157,18 @@ conversation barrier 是 lane 之上的保护规则，用来处理“这条命�
 - 会话串行执行：`src/bridge/session/session-executor.ts`
 - 普通 prompt turn：`src/bridge/turn/interactive/runner.ts`
 - provider 路由：`src/runtime/codex/routing-provider.ts`
+- 持久化 ACP 宿主机：`src/runtime/acp/host-server.ts`、`src/runtime/acp/host-client.ts`、`src/runtime/acp/hosted-session.ts`
 
-## `/t` 接管本地 runtime 会话
+## `/t` 接管本地与原生 runtime 会话
 
 列表 query、聊天 attach、runtime identity 和运行中停止的完整不变量见 [Chat 与 Session 接管契约](chat-session-attachment.md)。
 
-`/t` 命令用于把本机可发现的 Codex thread、Claude Code session、Kimi Code session、Cursor chat 或 ZCode session 接入 IM。它展示的是本地 runtime 历史和当前聊天绑定关系，而不是单一 provider 的内部列表。
+`/t` 命令用于把可发现的 Codex thread、Claude Code session、Kimi Code session、Cursor chat、ZCode session 或 Doubao 会话接入 IM。它展示的是各 runtime 的原生会话历史和当前聊天绑定关系，而不是单一 provider 的内部列表。
 
 典型过程：
 
 1. 用户发送 `/t`。
-2. local session index 按 runtime 扫描本地历史：Codex 读 `~/.codex/sessions/**/*.jsonl`，Claude Code 读项目目录下的 Claude JSONL，Kimi Code 读 `~/.kimi-code/sessions/wd_*/session_*/agents/main/wire.jsonl`，Cursor 合并 `~/.cursor/projects/*/agent-transcripts/**/*.jsonl` 与 Desktop conversation index，ZCode 只读其 SQLite session store。
+2. local session index 按 runtime 扫描历史：Codex 读 `~/.codex/sessions/**/*.jsonl`，Claude Code 读项目目录下的 Claude JSONL，Kimi Code 读 `~/.kimi-code/sessions/wd_*/session_*/agents/main/wire.jsonl`，Cursor 合并 ACP/CLI 会话库与 Desktop conversation index，ZCode 只读其 SQLite session store，Doubao 通过 ACP `session/list`（配合短期缓存）拉取云端会话。
 3. bridge 返回最近的本地 runtime 会话列表，并标出 runtime、底层 id、cwd 和当前绑定状态。
 4. 用户发送 `/t 1`。
 5. 被选中的本地 runtime 会话会被 materialized 成一个 `BridgeSession`，或复用已有同底层身份的 `BridgeSession`。
@@ -540,7 +541,7 @@ flowchart TD
 ### 主要页面
 
 - 概览：显示 UI、bridge、通道数量和进程状态。
-- Sessions：列出 Bridge 会话和本机可发现的 Codex、Claude、Kimi、Cursor、ZCode 本地会话。
+- Sessions：列出 Bridge 会话和可发现的 Codex、Claude、Kimi、Cursor、ZCode、Doubao 原生会话。
 - Session History：查看某个 session 的历史。
 - Channels：管理飞书通道实例、具体 ChannelChat 绑定和测试。
 - Config：编辑全局默认设置。

@@ -29,6 +29,12 @@ import { getBridgeContext } from '../host/context.js';
 import {
   buildRuntimeProviderIdentity,
   getSessionActiveRuntime,
+  getSessionAcpAgentId,
+  getSessionAcpMode,
+  getSessionAcpModel,
+  getSessionAcpReasoningEffort,
+  getSessionAcpSessionId,
+  getSessionAgySessionId,
   getSessionCodexThreadId,
   getSessionCursorSessionId,
   getSessionDoubaoSessionId,
@@ -36,6 +42,12 @@ import {
 } from '../../domain/session-runtime.js';
 import type { ChannelChat } from '../../domain/channel.js';
 import type {
+  AcpDynamicMode,
+  AcpDynamicReasoningEffort,
+  AcpProviderChoice,
+  AgyMode,
+  AgyProviderChoice,
+  AgyReasoningEffort,
   BridgeSession,
   BridgeSessionClaudeRuntimeState,
   BridgeSessionCodexRuntimeState,
@@ -53,6 +65,7 @@ import type {
   ZcodeMode,
   ZcodeProviderChoice,
 } from '../../domain/session.js';
+import { getRegisteredAcpAgent } from '../../runtime/acp/registry.js';
 import { DEFAULT_CURSOR_MODEL } from '../../runtime/cursor/constants.js';
 import { findCursorSessionFileById } from '../../runtime/cursor/session-index.js';
 import { validateWorkingDirectory } from '../../shared/security/validators.js';
@@ -218,6 +231,24 @@ export interface DoubaoRuntimeConfig {
   reasoningEffort?: DoubaoReasoningEffort;
 }
 
+export interface AgyRuntimeConfig {
+  runtime: 'agy';
+  provider: AgyProviderChoice;
+  model?: string;
+  mode: AgyMode;
+  reasoningEffort?: AgyReasoningEffort;
+}
+
+export interface AcpRuntimeConfig {
+  runtime: 'acp';
+  provider: AcpProviderChoice;
+  agentId: string;
+  agentName?: string;
+  model?: string;
+  mode?: AcpDynamicMode;
+  reasoningEffort?: AcpDynamicReasoningEffort;
+}
+
 export interface RuntimeMetadataConfig {
   runtime: RuntimeAgent;
   reasoningEffort: string;
@@ -277,6 +308,22 @@ export function hasSessionDoubaoProviderOverride(session?: BridgeSession | null)
   return getSessionDoubaoProviderOverride(session) !== undefined;
 }
 
+export function getSessionAgyProviderOverride(session?: BridgeSession | null): AgyProviderChoice | undefined {
+  return getSessionTomlOverride<AgyProviderChoice>(session, 'runtime.agy.provider') === 'acp' ? 'acp' : undefined;
+}
+
+export function hasSessionAgyProviderOverride(session?: BridgeSession | null): boolean {
+  return getSessionAgyProviderOverride(session) !== undefined;
+}
+
+export function getSessionAcpProviderOverride(session?: BridgeSession | null): AcpProviderChoice | undefined {
+  return getSessionTomlOverride<AcpProviderChoice>(session, 'runtime.acp.provider') === 'acp' ? 'acp' : undefined;
+}
+
+export function hasSessionAcpProviderOverride(session?: BridgeSession | null): boolean {
+  return getSessionAcpProviderOverride(session) !== undefined;
+}
+
 export function resolveEffectiveMode(
   binding?: ChannelChat | null,
   session?: BridgeSession | null,
@@ -305,6 +352,16 @@ export function resolveEffectiveRuntimeMode(
   if (activeRuntime === 'doubao') {
     return resolveDoubaoRuntimeConfig(session, binding).mode === 'yolo' ? 'yolo' : 'normal';
   }
+  if (activeRuntime === 'agy') {
+    return resolveAgyRuntimeConfig(session, binding).mode === 'yolo' ? 'yolo' : 'normal';
+  }
+  if (activeRuntime === 'acp') {
+    const acpConfig = resolveAcpRuntimeConfig(session, binding);
+    const agent = acpConfig.agentId ? getRegisteredAcpAgent(acpConfig.agentId) : undefined;
+    if (acpConfig.mode === 'yolo' || acpConfig.mode === 'auto_allow') return 'yolo';
+    if (!acpConfig.mode && agent?.approvalPolicy === 'auto_allow') return 'yolo';
+    return 'normal';
+  }
   return resolveEffectiveMode(binding, session);
 }
 
@@ -326,7 +383,7 @@ export function hasSessionCodexProviderOverride(session?: BridgeSession | null):
 
 export interface EffectiveRuntimeProvider {
   runtime: RuntimeAgent;
-  provider: RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice | DoubaoProviderChoice;
+  provider: RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice | DoubaoProviderChoice | AgyProviderChoice | AcpProviderChoice;
   identity: RuntimeProviderIdentity;
 }
 
@@ -336,7 +393,11 @@ export function resolveEffectiveRuntimeProvider(
 ): EffectiveRuntimeProvider {
   const configuredRuntime = scopedConfigForRuntime(binding, session).config.runtime.agent;
   const runtime = getSessionActiveRuntime(session) || configuredRuntime;
-  const provider = runtime === 'doubao'
+  const provider = runtime === 'acp'
+    ? resolveAcpRuntimeConfig(session, binding).provider
+    : runtime === 'agy'
+    ? resolveAgyRuntimeConfig(session, binding).provider
+    : runtime === 'doubao'
     ? resolveDoubaoRuntimeConfig(session, binding).provider
     : runtime === 'zcode'
     ? resolveZcodeRuntimeConfig(session, binding).provider
@@ -540,6 +601,68 @@ export function resolveDisplayedDoubaoModel(
   return configured || 'default';
 }
 
+export function resolveAgyRuntimeConfig(session?: BridgeSession | null, binding?: ChannelChat | null): AgyRuntimeConfig {
+  const { config } = scopedConfigForRuntime(binding, session);
+  return {
+    runtime: 'agy',
+    provider: 'acp',
+    model: config.runtime.agy.model.trim() || undefined,
+    mode: config.runtime.agy.mode,
+    ...(config.runtime.agy.reasoningEffort ? { reasoningEffort: config.runtime.agy.reasoningEffort } : {}),
+  };
+}
+
+export function resolveDisplayedAgyModel(
+  session?: BridgeSession | null,
+  binding?: ChannelChat | null,
+): string {
+  const { effective, config } = scopedConfigForRuntime(binding, session);
+  const configured = config.runtime.agy.model.trim();
+  if (configured && effective.provenance.get('runtime.agy.model')?.source === 'session') return configured;
+  const agySessionId = getSessionAgySessionId(session);
+  if (agySessionId) {
+    const stored = session?.runtime?.agy?.model?.trim();
+    if (stored) return stored;
+    return configured || '跟随会话';
+  }
+  return configured || 'default';
+}
+
+export function resolveAcpRuntimeConfig(session?: BridgeSession | null, binding?: ChannelChat | null): AcpRuntimeConfig {
+  const { config } = scopedConfigForRuntime(binding, session);
+  const agentId = getSessionAcpAgentId(session) || config.runtime.acp.agentId.trim();
+  const agent = agentId ? getRegisteredAcpAgent(agentId) : undefined;
+  const model = getSessionAcpModel(session) || config.runtime.acp.model.trim() || undefined;
+  const mode = getSessionAcpMode(session) || config.runtime.acp.mode.trim() || undefined;
+  const reasoningEffort = getSessionAcpReasoningEffort(session) || config.runtime.acp.reasoningEffort.trim() || undefined;
+  return {
+    runtime: 'acp',
+    provider: 'acp',
+    agentId,
+    ...(agent?.name ? { agentName: agent.name } : {}),
+    ...(model ? { model } : {}),
+    ...(mode ? { mode } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  };
+}
+
+export function resolveDisplayedAcpModel(
+  session?: BridgeSession | null,
+  binding?: ChannelChat | null,
+): string {
+  const { effective, config } = scopedConfigForRuntime(binding, session);
+  const configured = getSessionAcpModel(session) || config.runtime.acp.model.trim();
+  if (configured && effective.provenance.get('runtime.acp.model')?.source === 'session') return configured;
+  const acpSessionId = getSessionAcpSessionId(session);
+  if (acpSessionId) {
+    const stored = session?.runtime?.acp?.model?.trim();
+    if (stored) return stored;
+    return configured || '跟随会话';
+  }
+  const acpConfig = resolveAcpRuntimeConfig(session, binding);
+  return acpConfig.model || 'default';
+}
+
 export function resolveRuntimeMetadataConfig(
   session: BridgeSession | null | undefined,
   runtime: RuntimeAgent = session?.runtime?.activeRuntime === 'claude'
@@ -552,6 +675,10 @@ export function resolveRuntimeMetadataConfig(
           ? 'zcode'
           : session?.runtime?.activeRuntime === 'doubao'
             ? 'doubao'
+            : session?.runtime?.activeRuntime === 'agy'
+              ? 'agy'
+              : session?.runtime?.activeRuntime === 'acp'
+                ? 'acp'
         : 'codex',
   binding?: ChannelChat | null,
 ): RuntimeMetadataConfig {
@@ -593,6 +720,22 @@ export function resolveRuntimeMetadataConfig(
       runtime: 'doubao',
       reasoningEffort: doubaoConfig.reasoningEffort || '',
       model: resolveDisplayedDoubaoModel(session, binding),
+    };
+  }
+  if (runtime === 'agy') {
+    const agyConfig = resolveAgyRuntimeConfig(session, binding);
+    return {
+      runtime: 'agy',
+      reasoningEffort: agyConfig.reasoningEffort || '',
+      model: resolveDisplayedAgyModel(session, binding),
+    };
+  }
+  if (runtime === 'acp') {
+    const acpConfig = resolveAcpRuntimeConfig(session, binding);
+    return {
+      runtime: 'acp',
+      reasoningEffort: acpConfig.reasoningEffort || '',
+      model: resolveDisplayedAcpModel(session, binding),
     };
   }
   const codexThreadId = getSessionCodexThreadId(session);

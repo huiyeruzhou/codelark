@@ -61,7 +61,9 @@ export async function handleUiSessionRoute(options: {
     const zcodeCwd = asString(url.searchParams.get('zcodeCwd'));
     const doubaoSessionId = asString(url.searchParams.get('doubaoSessionId'));
     const doubaoCwd = asString(url.searchParams.get('doubaoCwd'));
-    if (!bridgeSessionId && !codexThreadId && !(claudeSessionId && claudeCwd) && !(kimiSessionId && kimiCwd) && !(cursorSessionId && cursorCwd) && !(zcodeSessionId && zcodeCwd) && !(doubaoSessionId && doubaoCwd)) {
+    const agySessionId = asString(url.searchParams.get('agySessionId'));
+    const agyCwd = asString(url.searchParams.get('agyCwd'));
+    if (!bridgeSessionId && !codexThreadId && !(claudeSessionId && claudeCwd) && !(kimiSessionId && kimiCwd) && !(cursorSessionId && cursorCwd) && !(zcodeSessionId && zcodeCwd) && !(doubaoSessionId && doubaoCwd) && !(agySessionId && agyCwd)) {
       json(response, 400, { error: 'bridgeSessionId、codexThreadId 或本地 runtime sessionId+cwd 不能为空。' });
       return true;
     }
@@ -80,6 +82,8 @@ export async function handleUiSessionRoute(options: {
         zcodeCwd,
         doubaoSessionId,
         doubaoCwd,
+        agySessionId,
+        agyCwd,
       }));
     } catch (error) {
       json(response, 404, { error: error instanceof Error ? error.message : String(error) });
@@ -219,6 +223,25 @@ export async function handleUiSessionRoute(options: {
     return true;
   }
 
+  if (request.method === 'POST' && url.pathname === '/api/sessions/import-agy-thread') {
+    const payload = await readJsonBody<Record<string, unknown>>(request);
+    const agySessionId = asString(payload.agySessionId);
+    const agyCwd = asString(payload.agyCwd);
+    if (!agySessionId || !agyCwd) {
+      json(response, 400, { error: 'agySessionId 和 agyCwd 不能为空。' });
+      return true;
+    }
+    try {
+      json(response, 200, {
+        ok: true,
+        ...createSessionApplication(createStore).importAgyThread(agySessionId, agyCwd),
+      });
+    } catch (error) {
+      json(response, 404, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return true;
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/sessions/rename') {
     const payload = await readJsonBody<Record<string, unknown>>(request);
     const bridgeSessionId = asString(payload.bridgeSessionId);
@@ -233,7 +256,9 @@ export async function handleUiSessionRoute(options: {
     const zcodeCwd = asString(payload.zcodeCwd);
     const doubaoSessionId = asString(payload.doubaoSessionId);
     const doubaoCwd = asString(payload.doubaoCwd);
-    if (!bridgeSessionId && !codexThreadId && !(claudeSessionId && claudeCwd) && !(kimiSessionId && kimiCwd) && !(cursorSessionId && cursorCwd) && !(zcodeSessionId && zcodeCwd) && !(doubaoSessionId && doubaoCwd)) {
+    const agySessionId = asString(payload.agySessionId);
+    const agyCwd = asString(payload.agyCwd);
+    if (!bridgeSessionId && !codexThreadId && !(claudeSessionId && claudeCwd) && !(kimiSessionId && kimiCwd) && !(cursorSessionId && cursorCwd) && !(zcodeSessionId && zcodeCwd) && !(doubaoSessionId && doubaoCwd) && !(agySessionId && agyCwd)) {
       json(response, 400, { error: 'bridgeSessionId、codexThreadId 或本地 runtime sessionId+cwd 不能为空。' });
       return true;
     }
@@ -253,6 +278,8 @@ export async function handleUiSessionRoute(options: {
         zcodeCwd,
         doubaoSessionId,
         doubaoCwd,
+        agySessionId,
+        agyCwd,
       }, name);
       json(response, 200, { ok: true, config });
     } catch (error) {
@@ -292,7 +319,9 @@ export async function handleUiSessionRoute(options: {
     const zcodeCwd = asString(payload.zcodeCwd);
     const doubaoSessionId = asString(payload.doubaoSessionId);
     const doubaoCwd = asString(payload.doubaoCwd);
-    if (!bridgeSessionId && !codexThreadId && !(claudeSessionId && claudeCwd) && !(kimiSessionId && kimiCwd) && !(cursorSessionId && cursorCwd) && !(zcodeSessionId && zcodeCwd) && !(doubaoSessionId && doubaoCwd)) {
+    const agySessionId = asString(payload.agySessionId);
+    const agyCwd = asString(payload.agyCwd);
+    if (!bridgeSessionId && !codexThreadId && !(claudeSessionId && claudeCwd) && !(kimiSessionId && kimiCwd) && !(cursorSessionId && cursorCwd) && !(zcodeSessionId && zcodeCwd) && !(doubaoSessionId && doubaoCwd) && !(agySessionId && agyCwd)) {
       json(response, 400, { error: 'bridgeSessionId、codexThreadId 或本地 runtime sessionId+cwd 不能为空。' });
       return true;
     }
@@ -313,6 +342,8 @@ export async function handleUiSessionRoute(options: {
           zcodeCwd,
           doubaoSessionId,
           doubaoCwd,
+          agySessionId,
+          agyCwd,
         }),
       });
     } catch (error) {

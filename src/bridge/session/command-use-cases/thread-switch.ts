@@ -26,7 +26,14 @@ import {
 import type { CommandThreadDisplay } from '../../command/thread-display.js';
 import { parseForceFlag } from './args.js';
 import { sessionLooksRunning } from './status-guards.js';
-import { getCommandLocalRuntimeThreadByIdSafe, listCommandLocalRuntimeSessions, refreshCommandDoubaoSessions } from './source.js';
+import {
+  getCommandLocalRuntimeThreadByIdSafe,
+  listCommandLocalRuntimeSessions,
+  refreshCommandAgySessions,
+  refreshCommandDoubaoSessions,
+  refreshCommandGenericAcpSessions,
+} from './source.js';
+import { mergeAcpBridgeFallbackSessions } from './local-runtime-list.js';
 import { validateSessionId } from '../../../shared/security/validators.js';
 import { prepareCurrentSessionForAttachment } from './attachment-lifecycle.js';
 import { buildTakeoverConfirmationCard } from './takeover-confirmation.js';
@@ -40,6 +47,8 @@ import {
   findBridgeSessionByKimiIdentity,
   findBridgeSessionByZcodeIdentity,
   findBridgeSessionByDoubaoIdentity,
+  findBridgeSessionByAgyIdentity,
+  findBridgeSessionByAcpIdentity,
   getRawCodexTitle,
   localRuntimeOf,
   selectDirectThreadTarget,
@@ -52,6 +61,8 @@ function localRuntimeDisplayName(runtime: ReturnType<typeof localRuntimeOf>): st
   if (runtime === 'cursor') return 'Cursor Agent';
   if (runtime === 'zcode') return 'ZCode';
   if (runtime === 'doubao') return 'Doubao';
+  if (runtime === 'agy') return 'Antigravity';
+  if (runtime === 'acp') return 'ACP';
   return 'Codex';
 }
 
@@ -65,6 +76,8 @@ function bindingRuntimeIdentityFieldName(display: ReturnType<CommandThreadDispla
     || display.originator === 'Cursor Agent'
     || display.originator === 'ZCode'
     || display.originator === 'Doubao'
+    || display.originator === 'Antigravity CLI'
+    || display.creatorKind === 'tui_cli'
     ? 'session_id'
     : 'thread_id';
 }
@@ -213,10 +226,18 @@ export async function handleThreadSwitchCommand(options: {
   }
   if (threadArgs === 'all') {
     const runtime = options.threadDisplay.activeRuntimeForChat(options.msg.address.channelType, options.msg.address.chatId);
+    const acpAgentId = options.threadDisplay.activeAcpAgentIdForChat(options.msg.address.channelType, options.msg.address.chatId);
     if (runtime === 'doubao') {
       await refreshCommandDoubaoSessions();
+    } else if (runtime === 'agy') {
+      await refreshCommandAgySessions();
+    } else if (runtime === 'acp') {
+      await refreshCommandGenericAcpSessions(acpAgentId);
     }
-    const localSessions = listCommandLocalRuntimeSessions(MAX_LOCAL_SESSION_LIST_LIMIT, runtime);
+    let localSessions = listCommandLocalRuntimeSessions(MAX_LOCAL_SESSION_LIST_LIMIT, runtime, runtime === 'acp' ? acpAgentId : undefined);
+    if (runtime === 'acp' && localSessions) {
+      localSessions = mergeAcpBridgeFallbackSessions(localSessions, options.threadDisplay, acpAgentId, MAX_LOCAL_SESSION_LIST_LIMIT);
+    }
     if (!localSessions) {
       return { response: '读取本地会话列表失败，请稍后重试。' };
     }
@@ -245,17 +266,25 @@ export async function handleThreadSwitchCommand(options: {
   }
 
   const runtime = options.threadDisplay.activeRuntimeForChat(options.msg.address.channelType, options.msg.address.chatId);
+  const acpAgentId = options.threadDisplay.activeAcpAgentIdForChat(options.msg.address.channelType, options.msg.address.chatId);
   if (runtime === 'doubao') {
     await refreshCommandDoubaoSessions();
+  } else if (runtime === 'agy') {
+    await refreshCommandAgySessions();
+  } else if (runtime === 'acp') {
+    await refreshCommandGenericAcpSessions(acpAgentId);
   }
   // Card actions carry an exact native ID, possibly from a different runtime
   // than the current binding. Resolve it before enumerating the old runtime.
   const directThread = validateSessionId(threadArgs)
     ? getCommandLocalRuntimeThreadByIdSafe(threadArgs, undefined, 'thread switch by exact id').thread
     : undefined;
-  const displayedThreads = directThread
+  let displayedThreads = directThread
     ? [directThread]
-    : listCommandLocalRuntimeSessions(MAX_LOCAL_SESSION_LIST_LIMIT, runtime);
+    : listCommandLocalRuntimeSessions(MAX_LOCAL_SESSION_LIST_LIMIT, runtime, runtime === 'acp' ? acpAgentId : undefined);
+  if (!directThread && runtime === 'acp' && displayedThreads) {
+    displayedThreads = mergeAcpBridgeFallbackSessions(displayedThreads, options.threadDisplay, acpAgentId, MAX_LOCAL_SESSION_LIST_LIMIT);
+  }
   if (!displayedThreads) {
     return { response: '读取本地会话列表失败，请稍后重试。' };
   }
@@ -363,7 +392,7 @@ export async function handleThreadSwitchCommand(options: {
       return {
         response: displayedThreads.length > 0
           ? `当前只找到 ${displayedThreads.length} 条全局会话，没有第 ${selected.index} 条。先发送 \`/t\` 查看列表后再选择。`
-          : '没有找到本地 Codex、Claude Code、Kimi Code、Cursor Agent、ZCode 或 Doubao 会话。先创建一个会话，再回来试一次。',
+          : '没有找到本地 Codex、Claude Code、Kimi Code、Cursor Agent、ZCode、Doubao、Antigravity 或 ACP 会话。先创建一个会话，再回来试一次。',
       };
     }
     const bridgeMatch = findVisibleBridgeSessionByToken(options.store, threadArgs);
@@ -418,7 +447,7 @@ export async function handleThreadSwitchCommand(options: {
         threadTableCardScope: richCard && options.deps.threadCardRefreshScope ? options.deps.threadCardRefreshScope : undefined,
       };
     }
-    return { response: `没有找到对应会话：${threadArgs}。/t 列表按“序号 > thread/session id > bridge_id > 名称”解析；先发送 \`/t\` 刷新列表后优先用序号接管，或用 \`/t codex\`、\`/t claude\`、\`/t kimi\`、\`/t cursor\`、\`/t zcode\`、\`/t doubao\` 切换 runtime 列表。` };
+    return { response: `没有找到对应会话：${threadArgs}。/t 列表按“序号 > thread/session id > bridge_id > 名称”解析；先发送 \`/t\` 刷新列表后优先用序号接管，或用 \`/t codex\`、\`/t claude\`、\`/t kimi\`、\`/t cursor\`、\`/t zcode\`、\`/t doubao\`、\`/t agy\`、\`/t acp\` 切换 runtime 列表。` };
   }
   if (!selected.thread) {
     const blocked = await prepareCurrentSessionForSwitch(
@@ -486,6 +515,10 @@ export async function handleThreadSwitchCommand(options: {
             ? findConflictBySessionId(findBridgeSessionByZcodeIdentity(options.store, selected.thread.threadId, selected.thread.cwd)?.id)
             : selectedRuntime === 'doubao'
               ? findConflictBySessionId(findBridgeSessionByDoubaoIdentity(options.store, selected.thread.threadId, selected.thread.cwd)?.id)
+              : selectedRuntime === 'agy'
+                ? findConflictBySessionId(findBridgeSessionByAgyIdentity(options.store, selected.thread.threadId, selected.thread.cwd)?.id)
+                : selectedRuntime === 'acp'
+                  ? findConflictBySessionId(findBridgeSessionByAcpIdentity(options.store, selected.thread.threadId, selected.thread.acpAgentId, selected.thread.cwd)?.id)
         : findConflictByThreadId(selected.thread.threadId);
     const takeover = await prepareTakeover(conflict);
     if (takeover) return takeover;

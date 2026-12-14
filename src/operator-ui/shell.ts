@@ -10,6 +10,7 @@ import {
   sessionsPageHtml,
   sessionHistoryPageHtml,
   configPageHtml,
+  acpAgentsPageHtml,
   commandsPageHtml,
   channelsPageHtml,
   logsPageHtml,
@@ -49,6 +50,7 @@ export function renderUiShellHtml(): string {
           <button type="button" class="nav-link" data-page="app-server">app-server</button>
           <button type="button" class="nav-link" data-page="sessions">会话</button>
           <button type="button" class="nav-link" data-page="config">配置</button>
+          <button type="button" class="nav-link" data-page="acp-agents">ACP 框架</button>
           <button type="button" class="nav-link" data-page="channels">通道</button>
           <button type="button" class="nav-link" data-page="logs">日志</button>
           <button type="button" class="nav-link" data-page="commands">命令说明</button>
@@ -60,6 +62,7 @@ ${appServerPageHtml}
 ${sessionsPageHtml}
 ${sessionHistoryPageHtml}
 ${configPageHtml}
+${acpAgentsPageHtml}
 ${commandsPageHtml}
 ${channelsPageHtml}
 ${logsPageHtml}      </main>
@@ -146,6 +149,19 @@ ${logsPageHtml}      </main>
             <label>Doubao Provider<select id="sessionConfigDoubaoProvider"><option value="">跟随全局</option><option value="acp">acp</option></select></label>
             <label>Doubao 模式<select id="sessionConfigDoubaoMode"><option value="">跟随全局</option><option value="normal">normal</option><option value="plan">plan</option><option value="yolo">yolo</option></select></label>
             <label>Doubao 思考级别<select id="sessionConfigDoubaoReasoning"><option value="">跟随全局</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
+          </div>
+          <div class="field-row triple" id="sessionConfigAgyBlock" hidden>
+            <label>Antigravity 模型<input id="sessionConfigAgyModel" placeholder="留空跟随全局 Antigravity 默认模型" /></label>
+            <label>Antigravity Provider<select id="sessionConfigAgyProvider"><option value="">跟随全局</option><option value="acp">acp</option></select></label>
+            <label>Antigravity 模式<select id="sessionConfigAgyMode"><option value="">跟随全局</option><option value="normal">normal</option><option value="accept-edits">accept-edits</option><option value="auto">auto</option><option value="plan">plan</option><option value="yolo">yolo</option></select></label>
+            <label>Antigravity 思考级别<select id="sessionConfigAgyReasoning"><option value="">跟随全局</option><option value="none">none</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
+          </div>
+          <div class="field-row triple" id="sessionConfigAcpBlock" hidden>
+            <label>ACP 框架 ID<input id="sessionConfigAcpAgentId" placeholder="例如 opencode / goose / custom-agent" /></label>
+            <label>ACP 模型<input id="sessionConfigAcpModel" placeholder="留空跟随全局或框架默认模型" /></label>
+            <label>ACP Provider<select id="sessionConfigAcpProvider"><option value="">跟随全局</option><option value="acp">acp</option></select></label>
+            <label>ACP 模式<input id="sessionConfigAcpMode" placeholder="例如 code / architect / yolo" /></label>
+            <label>ACP 思考级别<input id="sessionConfigAcpReasoning" placeholder="留空跟随默认" /></label>
           </div>
           <label>系统提示<textarea id="sessionConfigPrompt" placeholder="留空则不覆盖系统提示"></textarea></label>
         </div>

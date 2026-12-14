@@ -6,6 +6,7 @@ import type { BridgeSession, BridgeStore, ChannelChat, OutboundRichCard } from '
 import type { RuntimeAgent } from '../../domain/session.js';
 import {
   getSessionActiveRuntime,
+  getSessionAcpAgentId,
   getSessionRuntimeTmuxSessionName,
   getSessionSystemPrompt,
   getSessionWorkingDirectory,
@@ -25,6 +26,8 @@ import {
   hasSessionCursorProviderOverride,
   hasSessionZcodeProviderOverride,
   hasSessionDoubaoProviderOverride,
+  hasSessionAgyProviderOverride,
+  hasSessionAcpProviderOverride,
 } from '../session/support.js';
 import { createConfigService } from '../../configuration/service.js';
 import { projectSessionConfiguration } from '../session/command-use-cases/inherit-session-configuration.js';
@@ -46,15 +49,32 @@ export function formatSessionRuntimeMode(binding: ChannelChat | null | undefined
 
 export function sessionRuntimeName(session: BridgeSession | null | undefined): SupportedRuntimeName {
   const runtime = getSessionActiveRuntime(session);
-  return runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao' ? runtime : 'codex';
+  return runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao' || runtime === 'agy' || runtime === 'acp'
+    ? runtime
+    : 'codex';
 }
 
 export function mappedRuntimeSessionId(
   store: BridgeStore,
   binding: ChannelChat,
   runtime: SupportedRuntimeName,
+  acpAgentId?: string,
 ): string | undefined {
-  const mapped = binding.runtimeBridgeSessionIds?.[runtime];
+  if (runtime === 'acp' && acpAgentId) {
+    const mappedDynamic = binding.runtimeBridgeSessionIds?.acpAgents?.[acpAgentId];
+    if (mappedDynamic) {
+      const mappedSession = store.getSession(mappedDynamic);
+      if (mappedSession && sessionRuntimeName(mappedSession) === 'acp' && getSessionAcpAgentId(mappedSession) === acpAgentId) {
+        return mappedDynamic;
+      }
+    }
+    const activeSession = store.getSession(binding.bridgeSessionId);
+    if (activeSession && sessionRuntimeName(activeSession) === 'acp' && getSessionAcpAgentId(activeSession) === acpAgentId) {
+      return activeSession.id;
+    }
+    return undefined;
+  }
+  const mapped = binding.runtimeBridgeSessionIds?.[runtime as Exclude<RuntimeAgent, 'acp'>];
   if (mapped) {
     const mappedSession = store.getSession(mapped);
     if (mappedSession && sessionRuntimeName(mappedSession) === runtime) return mapped;
@@ -70,21 +90,49 @@ export function createRuntimeSessionForChat(options: {
   baseSession: BridgeSession;
   chatId: string;
   binding?: ChannelChat | null;
+  acpAgentId?: string;
+  acpAgentName?: string;
 }): BridgeSession {
   const workDir = getSessionWorkingDirectory(options.baseSession) || process.cwd();
   const systemPrompt = getSessionSystemPrompt(options.baseSession);
   const rawBaseName = options.baseSession.name?.trim() || `Bridge: ${options.chatId}`;
-  const baseName = rawBaseName.replace(/\s+\((?:Claude Code|Kimi Code|Cursor Agent|ZCode|Doubao|Codex)\)$/u, '');
-  const suffix = options.runtime === 'claude' ? 'Claude Code' : options.runtime === 'kimi' ? 'Kimi Code' : options.runtime === 'cursor' ? 'Cursor Agent' : options.runtime === 'zcode' ? 'ZCode' : options.runtime === 'doubao' ? 'Doubao' : 'Codex';
+  const baseName = rawBaseName.replace(/\s+\((?:Claude Code|Kimi Code|Cursor Agent|ZCode|Doubao|Antigravity|ACP[^)]*|Codex)\)$/u, '');
+  const suffix = options.runtime === 'claude'
+    ? 'Claude Code'
+    : options.runtime === 'kimi'
+      ? 'Kimi Code'
+      : options.runtime === 'cursor'
+        ? 'Cursor Agent'
+        : options.runtime === 'zcode'
+          ? 'ZCode'
+          : options.runtime === 'doubao'
+            ? 'Doubao'
+            : options.runtime === 'agy'
+              ? 'Antigravity'
+              : options.runtime === 'acp'
+                ? (options.acpAgentName || options.acpAgentId || 'ACP')
+                : 'Codex';
   const { config } = scopedConfigForRuntime(options.binding, options.baseSession);
   const patch = projectSessionConfiguration(config, workDir, options.runtime);
+  if (options.runtime === 'acp' && options.acpAgentId) {
+    patch.runtime = {
+      ...patch.runtime,
+      acp: {
+        ...(patch.runtime?.acp || {}),
+        agentId: options.acpAgentId,
+      },
+    };
+  }
+  const initialRuntime = options.runtime === 'acp' && options.acpAgentId
+    ? { activeRuntime: options.runtime, acp: { agentId: options.acpAgentId } }
+    : { activeRuntime: options.runtime };
   const created = options.store.createSession(
     `${baseName} (${suffix})`,
     options.runtime === 'codex' ? config.runtime.codex.model : '',
     systemPrompt,
     workDir,
     options.runtime === 'codex' ? resolveEffectiveMode(options.binding, options.baseSession) : undefined,
-    { activeRuntime: options.runtime },
+    initialRuntime,
   );
   createConfigService({ migrate: false }).set({ kind: 'session', sessionId: created.id }, patch);
   return options.store.getSession(created.id) || created;
@@ -130,6 +178,10 @@ export function formatSessionRuntimeProvider(session?: BridgeSession | null, bin
         ? hasSessionZcodeProviderOverride(session)
       : effective.runtime === 'doubao'
         ? hasSessionDoubaoProviderOverride(session)
+      : effective.runtime === 'agy'
+        ? hasSessionAgyProviderOverride(session)
+      : effective.runtime === 'acp'
+        ? hasSessionAcpProviderOverride(session)
       : effective.runtime === 'kimi'
       ? hasSessionKimiProviderOverride(session)
     : hasSessionCodexProviderOverride(session);

@@ -54,6 +54,19 @@ function baseConfigV2(): ConfigV2 {
         mode: 'normal',
         reasoningEffort: '',
       },
+      agy: {
+        model: '',
+        provider: 'acp',
+        mode: 'normal',
+        reasoningEffort: '',
+      },
+      acp: {
+        agentId: '',
+        model: '',
+        provider: 'acp',
+        mode: '',
+        reasoningEffort: '',
+      },
     },
     bridge: {
       defaultWorkspace: '~',

@@ -18,6 +18,10 @@ import {
   doubaoProviderSchema,
   doubaoModeSchema,
   doubaoReasoningEffortSchema,
+  agyProviderSchema,
+  agyModeSchema,
+  agyReasoningEffortSchema,
+  acpProviderSchema,
   reasoningEffortSchema,
   runtimeAgentSchema,
   sandboxModeSchema,
@@ -120,6 +124,18 @@ const uiConfigPayloadSchema = z.object({
     (value) => typeof value === 'string' ? value.trim().toLowerCase() : value,
     z.union([doubaoReasoningEffortSchema, z.literal('')]),
   ).optional(),
+  agyDefaultModel: optionalString(),
+  agyProvider: optionalEnum(agyProviderSchema),
+  agyMode: optionalEnum(agyModeSchema),
+  agyReasoningEffort: z.preprocess(
+    (value) => typeof value === 'string' ? value.trim().toLowerCase() : value,
+    z.union([agyReasoningEffortSchema, z.literal('')]),
+  ).optional(),
+  acpAgentId: optionalString(),
+  acpDefaultModel: optionalString(),
+  acpProvider: optionalEnum(acpProviderSchema),
+  acpMode: optionalString(),
+  acpReasoningEffort: optionalString(),
   uiAllowLan: z.boolean().optional(),
   uiAccessToken: optionalString(),
 }).strict();
@@ -188,6 +204,15 @@ export function configV2ToPayload(config: ConfigV2, presentation: UiConfigPresen
     doubaoProvider: config.runtime.doubao.provider || 'acp',
     doubaoMode: config.runtime.doubao.mode || 'normal',
     doubaoReasoningEffort: config.runtime.doubao.reasoningEffort || '',
+    agyDefaultModel: config.runtime.agy?.model || '',
+    agyProvider: config.runtime.agy?.provider || 'acp',
+    agyMode: config.runtime.agy?.mode || 'normal',
+    agyReasoningEffort: config.runtime.agy?.reasoningEffort || '',
+    acpAgentId: config.runtime.acp?.agentId || '',
+    acpDefaultModel: config.runtime.acp?.model || '',
+    acpProvider: config.runtime.acp?.provider || 'acp',
+    acpMode: config.runtime.acp?.mode || '',
+    acpReasoningEffort: config.runtime.acp?.reasoningEffort || '',
     uiAllowLan: config.bridge.uiAllowLan === true,
     uiAccessToken: config.bridge.uiAccessToken || '',
     channels: config.channels.map(v2ChannelToPayload),
@@ -281,6 +306,29 @@ export function mergeConfigV2HomePatch(current: ConfigV2, payload: Record<string
         provider: parsed.doubaoProvider ?? current.runtime.doubao.provider,
         mode: parsed.doubaoMode ?? current.runtime.doubao.mode,
         reasoningEffort: parsed.doubaoReasoningEffort ?? current.runtime.doubao.reasoningEffort,
+      },
+      agy: {
+        model: parsed.agyDefaultModel === undefined
+          ? (current.runtime.agy?.model || '')
+          : parsed.agyDefaultModel || '',
+        provider: parsed.agyProvider ?? current.runtime.agy?.provider ?? 'acp',
+        mode: parsed.agyMode ?? current.runtime.agy?.mode ?? 'normal',
+        reasoningEffort: parsed.agyReasoningEffort ?? current.runtime.agy?.reasoningEffort ?? '',
+      },
+      acp: {
+        agentId: parsed.acpAgentId === undefined
+          ? (current.runtime.acp?.agentId || '')
+          : parsed.acpAgentId || '',
+        model: parsed.acpDefaultModel === undefined
+          ? (current.runtime.acp?.model || '')
+          : parsed.acpDefaultModel || '',
+        provider: parsed.acpProvider ?? current.runtime.acp?.provider ?? 'acp',
+        mode: parsed.acpMode === undefined
+          ? (current.runtime.acp?.mode || '')
+          : parsed.acpMode || '',
+        reasoningEffort: parsed.acpReasoningEffort === undefined
+          ? (current.runtime.acp?.reasoningEffort || '')
+          : parsed.acpReasoningEffort || '',
       },
     },
     bridge: {

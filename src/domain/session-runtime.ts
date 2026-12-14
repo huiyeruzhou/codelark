@@ -8,6 +8,10 @@ import type {
   BridgeSessionCursorRuntimeState,
   BridgeSessionZcodeRuntimeState,
   BridgeSessionDoubaoRuntimeState,
+  BridgeSessionAgyRuntimeState,
+  BridgeSessionAcpRuntimeState,
+  AcpProviderChoice,
+  AgyProviderChoice,
   CursorProviderChoice,
   DoubaoProviderChoice,
   KimiProviderChoice,
@@ -56,6 +60,17 @@ export type SessionRuntimeLike = {
       cwd?: string | null;
       model?: string | null;
     };
+    agy?: Omit<Partial<BridgeSessionAgyRuntimeState>, 'sessionId' | 'cwd' | 'model'> & {
+      sessionId?: string | null;
+      cwd?: string | null;
+      model?: string | null;
+    };
+    acp?: Omit<Partial<BridgeSessionAcpRuntimeState>, 'agentId' | 'sessionId' | 'cwd' | 'model'> & {
+      agentId?: string | null;
+      sessionId?: string | null;
+      cwd?: string | null;
+      model?: string | null;
+    };
     general?: Partial<BridgeSessionGeneralState>;
   };
 };
@@ -80,12 +95,22 @@ function isDoubaoRuntime(session: SessionRuntimeLike | null | undefined): boolea
   return session?.runtime?.activeRuntime === 'doubao';
 }
 
+function isAgyRuntime(session: SessionRuntimeLike | null | undefined): boolean {
+  return session?.runtime?.activeRuntime === 'agy';
+}
+
+function isAcpRuntime(session: SessionRuntimeLike | null | undefined): boolean {
+  return session?.runtime?.activeRuntime === 'acp';
+}
+
 function isNonCodexRuntime(session: SessionRuntimeLike | null | undefined): boolean {
   return isClaudeRuntime(session)
     || isKimiRuntime(session)
     || isCursorRuntime(session)
     || isZcodeRuntime(session)
-    || isDoubaoRuntime(session);
+    || isDoubaoRuntime(session)
+    || isAgyRuntime(session)
+    || isAcpRuntime(session);
 }
 
 function trimOrUndefined(value: string | null | undefined): string | undefined {
@@ -113,7 +138,14 @@ export function getSessionCodexThreadId(session: SessionRuntimeLike | null | und
 
 export function getSessionActiveRuntime(session: SessionRuntimeLike | null | undefined): BridgeSessionRuntimeState['activeRuntime'] {
   const activeRuntime = session?.runtime?.activeRuntime;
-  return activeRuntime === 'claude' || activeRuntime === 'codex' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao'
+  return activeRuntime === 'claude'
+    || activeRuntime === 'codex'
+    || activeRuntime === 'kimi'
+    || activeRuntime === 'cursor'
+    || activeRuntime === 'zcode'
+    || activeRuntime === 'doubao'
+    || activeRuntime === 'agy'
+    || activeRuntime === 'acp'
     ? activeRuntime
     : undefined;
 }
@@ -299,7 +331,89 @@ export function getSessionDoubaoReasoningEffort(session: SessionRuntimeLike | nu
     : undefined;
 }
 
-export function getSessionRuntimeProvider(session: SessionRuntimeLike | null | undefined): RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice | DoubaoProviderChoice | undefined {
+export function getSessionAgySessionId(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAgyRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.agy?.sessionId);
+}
+
+export function getSessionAgyCwd(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAgyRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.agy?.cwd);
+}
+
+export function getSessionAgyModel(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAgyRuntime(session)) return undefined;
+  return trimOrUndefined(getSessionTomlOverride<string>(session, 'runtime.agy.model'));
+}
+
+export function getSessionAgyProvider(session: SessionRuntimeLike | null | undefined): AgyProviderChoice | undefined {
+  if (!isAgyRuntime(session)) return undefined;
+  return getSessionTomlOverride<string>(session, 'runtime.agy.provider') === 'acp' ? 'acp' : undefined;
+}
+
+export function getSessionAgyMode(session: SessionRuntimeLike | null | undefined): BridgeSessionAgyRuntimeState['mode'] | undefined {
+  if (!isAgyRuntime(session)) return undefined;
+  const mode = getSessionTomlOverride<string>(session, 'runtime.agy.mode');
+  return mode === 'normal' || mode === 'accept-edits' || mode === 'auto' || mode === 'plan' || mode === 'yolo'
+    ? mode
+    : undefined;
+}
+
+export function getSessionAgyReasoningEffort(session: SessionRuntimeLike | null | undefined): BridgeSessionAgyRuntimeState['reasoningEffort'] | undefined {
+  if (!isAgyRuntime(session)) return undefined;
+  const effort = getSessionTomlOverride<string>(session, 'runtime.agy.reasoningEffort');
+  return effort === 'none'
+    || effort === 'low'
+    || effort === 'medium'
+    || effort === 'high'
+    || effort === 'xhigh'
+    || effort === 'max'
+    ? effort
+    : undefined;
+}
+
+export function getSessionAcpAgentId(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAcpRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.acp?.agentId)
+    || trimOrUndefined(getSessionTomlOverride<string>(session, 'runtime.acp.agentId'));
+}
+
+export function getSessionAcpSessionId(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAcpRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.acp?.sessionId);
+}
+
+export function getSessionAcpCwd(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAcpRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.acp?.cwd);
+}
+
+export function getSessionAcpModel(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAcpRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.acp?.model)
+    || trimOrUndefined(getSessionTomlOverride<string>(session, 'runtime.acp.model'));
+}
+
+export function getSessionAcpMode(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAcpRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.acp?.mode)
+    || trimOrUndefined(getSessionTomlOverride<string>(session, 'runtime.acp.mode'));
+}
+
+export function getSessionAcpReasoningEffort(session: SessionRuntimeLike | null | undefined): string | undefined {
+  if (!isAcpRuntime(session)) return undefined;
+  return trimOrUndefined(session?.runtime?.acp?.reasoningEffort)
+    || trimOrUndefined(getSessionTomlOverride<string>(session, 'runtime.acp.reasoningEffort'));
+}
+
+export function getSessionAcpProvider(session: SessionRuntimeLike | null | undefined): AcpProviderChoice | undefined {
+  if (!isAcpRuntime(session)) return undefined;
+  return 'acp';
+}
+
+export function getSessionRuntimeProvider(session: SessionRuntimeLike | null | undefined): RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice | DoubaoProviderChoice | AgyProviderChoice | AcpProviderChoice | undefined {
+  if (isAcpRuntime(session)) return getSessionAcpProvider(session);
+  if (isAgyRuntime(session)) return getSessionAgyProvider(session);
   if (isDoubaoRuntime(session)) return getSessionDoubaoProvider(session);
   if (isZcodeRuntime(session)) return getSessionZcodeProvider(session);
   if (isCursorRuntime(session)) return getSessionCursorProvider(session);
@@ -309,7 +423,11 @@ export function getSessionRuntimeProvider(session: SessionRuntimeLike | null | u
 
 export function getSessionRuntimeProviderIdentity(session: SessionRuntimeLike | null | undefined): RuntimeProviderIdentity | undefined {
   const provider = getSessionRuntimeProvider(session)
-    || (isDoubaoRuntime(session)
+    || (isAcpRuntime(session)
+      ? 'acp'
+      : isAgyRuntime(session)
+      ? session?.runtime?.agy?.provider
+      : isDoubaoRuntime(session)
       ? session?.runtime?.doubao?.provider
       : isZcodeRuntime(session)
       ? session?.runtime?.zcode?.provider
@@ -318,6 +436,8 @@ export function getSessionRuntimeProviderIdentity(session: SessionRuntimeLike | 
       : isKimiRuntime(session)
       ? session?.runtime?.kimi?.provider
       : isClaudeRuntime(session) ? session?.runtime?.claude?.provider : session?.runtime?.codex?.provider);
+  if (isAcpRuntime(session)) return 'acp:acp';
+  if (isAgyRuntime(session)) return 'agy:acp';
   if (isDoubaoRuntime(session)) return 'doubao:acp';
   if (isZcodeRuntime(session)) return provider === 'tmux' ? 'zcode:tmux' : undefined;
   if (isCursorRuntime(session)) return provider === 'acp' ? 'cursor:acp' : 'cursor:tmux';
@@ -329,8 +449,10 @@ export function getSessionRuntimeProviderIdentity(session: SessionRuntimeLike | 
 
 export function buildRuntimeProviderIdentity(
   runtime: RuntimeAgent,
-  provider: RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice | DoubaoProviderChoice,
+  provider: RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice | DoubaoProviderChoice | AgyProviderChoice | AcpProviderChoice,
 ): RuntimeProviderIdentity {
+  if (runtime === 'acp') return 'acp:acp';
+  if (runtime === 'agy') return 'agy:acp';
   if (runtime === 'doubao') return 'doubao:acp';
   if (runtime === 'zcode') return 'zcode:tmux';
   if (runtime === 'cursor') return provider === 'acp' ? 'cursor:acp' : 'cursor:tmux';
@@ -393,6 +515,10 @@ export function materializeBridgeSessionRuntime(rawSession: BridgeSession): Brid
           ? 'zcode'
           : rawSession.runtime?.activeRuntime === 'doubao'
             ? 'doubao'
+            : rawSession.runtime?.activeRuntime === 'agy'
+              ? 'agy'
+              : rawSession.runtime?.activeRuntime === 'acp'
+                ? 'acp'
         : 'codex';
   const codex = {
     ...rawSession.runtime?.codex,
@@ -408,6 +534,12 @@ export function materializeBridgeSessionRuntime(rawSession: BridgeSession): Brid
   };
   const doubao = {
     ...rawSession.runtime?.doubao,
+  };
+  const agy = {
+    ...rawSession.runtime?.agy,
+  };
+  const acp = {
+    ...rawSession.runtime?.acp,
   };
   const general = {
     ...rawSession.runtime?.general,
@@ -445,6 +577,18 @@ export function materializeBridgeSessionRuntime(rawSession: BridgeSession): Brid
                   ...(Object.keys(doubao).length > 0 ? { doubao } : {}),
                   ...(Object.keys(general).length > 0 ? { general } : {}),
                 } satisfies BridgeSessionRuntimeState
+              : activeRuntime === 'agy'
+                ? {
+                    activeRuntime: 'agy',
+                    ...(Object.keys(agy).length > 0 ? { agy } : {}),
+                    ...(Object.keys(general).length > 0 ? { general } : {}),
+                  } satisfies BridgeSessionRuntimeState
+                : activeRuntime === 'acp'
+                  ? {
+                      activeRuntime: 'acp',
+                      ...(Object.keys(acp).length > 0 ? { acp } : {}),
+                      ...(Object.keys(general).length > 0 ? { general } : {}),
+                    } satisfies BridgeSessionRuntimeState
           : {
             ...(rawSession.runtime?.activeRuntime === 'codex' ? { activeRuntime: 'codex' as const } : {}),
             ...(Object.keys(codex).length > 0 ? { codex } : {}),
@@ -578,6 +722,44 @@ export function setSessionDoubaoIdentityUpdate(
   };
 }
 
+export function setSessionAgyIdentityUpdate(
+  sessionId: string | undefined,
+  cwd: string | undefined,
+  model?: string,
+): BridgeSessionRuntimeUpdate {
+  return {
+    runtime: {
+      activeRuntime: 'agy',
+      agy: {
+        sessionId,
+        cwd,
+        provider: 'acp',
+        ...(model ? { model } : {}),
+      },
+    },
+  };
+}
+
+export function setSessionAcpIdentityUpdate(
+  agentId: string,
+  sessionId: string | undefined,
+  cwd: string | undefined,
+  model?: string,
+): BridgeSessionRuntimeUpdate {
+  return {
+    runtime: {
+      activeRuntime: 'acp',
+      acp: {
+        agentId,
+        sessionId,
+        cwd,
+        provider: 'acp',
+        ...(model ? { model } : {}),
+      },
+    },
+  };
+}
+
 export function setSessionSystemPromptUpdate(systemPrompt: string | undefined): BridgeSessionRuntimeUpdate {
   return { runtime: { general: { systemPrompt } } };
 }
@@ -651,6 +833,12 @@ export function mergeSessionRuntimeUpdates(...updates: BridgeSessionRuntimeUpdat
         doubao: update.runtime.doubao
           ? { ...acc.runtime?.doubao, ...update.runtime.doubao }
           : acc.runtime?.doubao,
+        agy: update.runtime.agy
+          ? { ...acc.runtime?.agy, ...update.runtime.agy }
+          : acc.runtime?.agy,
+        acp: update.runtime.acp
+          ? { ...acc.runtime?.acp, ...update.runtime.acp }
+          : acc.runtime?.acp,
         general: update.runtime.general
           ? { ...acc.runtime?.general, ...update.runtime.general }
           : acc.runtime?.general,

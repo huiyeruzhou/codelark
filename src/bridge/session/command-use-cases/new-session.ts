@@ -34,7 +34,7 @@ import { guardBindingChangeWhileRunning } from './status-guards.js';
 import { auditCommandBindingChange } from './thread-targets.js';
 import type { SessionCommandDeps, SessionCommandResult } from './types.js';
 
-type InheritedRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+type InheritedRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 
 const CLOUD_DOCUMENT_GROUP_TITLE_CHARS = 8;
 
@@ -80,15 +80,20 @@ function buildCloudDocumentBootstrapPrompt(cloudDocument: CloudDocumentAddress):
 
 function activeRuntimeForNewSession(previousSession: BridgeSession | null): InheritedRuntime {
   const activeRuntime = getSessionActiveRuntime(previousSession);
-  return activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' ? activeRuntime : 'codex';
+  return activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp' ? activeRuntime : 'codex';
 }
 
-function formatInheritedRuntimeLabel(runtime: InheritedRuntime): string {
+function formatInheritedRuntimeLabel(runtime: InheritedRuntime, previousSession?: BridgeSession | null): string {
   if (runtime === 'claude') return 'Claude Code';
   if (runtime === 'kimi') return 'Kimi Code';
   if (runtime === 'cursor') return 'Cursor Agent';
   if (runtime === 'zcode') return 'ZCode';
   if (runtime === 'doubao') return 'Doubao';
+  if (runtime === 'agy') return 'Antigravity';
+  if (runtime === 'acp') {
+    const agentId = previousSession?.runtime?.acp?.agentId;
+    return agentId ? `ACP (${agentId})` : 'ACP';
+  }
   return 'Codex';
 }
 
@@ -230,7 +235,7 @@ export async function handleNewSessionCommand(options: {
           ['chat_id', groupChat.chatId],
           ['Session', binding.bridgeSessionId],
           ['目录', formatCommandPath(getSessionWorkingDirectory(session) || workDir)],
-          ['Runtime', formatInheritedRuntimeLabel(activeRuntimeForNewSession(currentSession))],
+          ['Runtime', formatInheritedRuntimeLabel(activeRuntimeForNewSession(currentSession), currentSession)],
           ...(cloudDocument.title ? [['标题', cloudDocument.title] as [string, string]] : []),
           ['文档', `${cloudDocument.fileType}/${cloudDocument.fileToken}`],
         ],
@@ -324,7 +329,7 @@ export async function handleNewSessionCommand(options: {
         ['chat_id', groupChat.chatId],
         ['标题', session ? getSessionDisplayName(session, getSessionWorkingDirectory(session)) : options.threadDisplay.binding(binding).title],
         ['目录', formatCommandPath(getSessionWorkingDirectory(session) || workDir)],
-        ['Runtime', formatInheritedRuntimeLabel(inheritedRuntime)],
+        ['Runtime', formatInheritedRuntimeLabel(inheritedRuntime, currentSession)],
         ['模式', formatSessionRuntimeMode(binding, session)],
         ['Provider', formatSessionRuntimeProvider(session, binding)],
       ],

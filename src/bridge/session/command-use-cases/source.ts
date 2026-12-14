@@ -32,6 +32,19 @@ import {
   listDoubaoSessions,
   type DoubaoSessionSummary,
 } from '../../../runtime/doubao/session-index.js';
+import {
+  archiveAgySession,
+  findCachedAgySessionById,
+  getCachedAgySessions,
+  listAgySessions,
+  type AgySessionSummary,
+} from '../../../runtime/agy/session-index.js';
+import {
+  getCachedGenericAcpSessions,
+  listGenericAcpSessions,
+  type GenericAcpSessionSummary,
+} from '../../../runtime/acp/generic-provider.js';
+import { getRegisteredAcpAgent, listRegisteredAcpAgents } from '../../../runtime/acp/registry.js';
 import type { LocalRuntimeSessionSummary } from '../local-runtime-session.js';
 import { validateSessionId } from '../../../shared/security/validators.js';
 import { userInputTurnCountCache } from './user-input-turn-cache.js';
@@ -39,7 +52,7 @@ import { userInputTurnCountCache } from './user-input-turn-cache.js';
 export type { CodexSessionSummary };
 export type { LocalRuntimeSessionSummary };
 
-export type LocalRuntimeFilter = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+export type LocalRuntimeFilter = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 
 function isSafeLocalRuntimeThreadId(id: string): boolean {
   const trimmed = id.trim();
@@ -246,6 +259,77 @@ export async function refreshCommandDoubaoSessions(forceRefresh = false): Promis
   }
 }
 
+function listCommandAgyThreads(limit?: number): LocalRuntimeSessionSummary[] {
+  return getCachedAgySessions(limit).map(toAgyRuntimeSession);
+}
+
+function toAgyRuntimeSession(session: AgySessionSummary): LocalRuntimeSessionSummary {
+  return {
+    runtime: 'agy',
+    threadId: session.sessionId,
+    filePath: '',
+    cwd: session.cwd,
+    originator: 'Antigravity CLI',
+    source: 'agy',
+    firstSeenAt: session.firstSeenAt || new Date(0).toISOString(),
+    lastEventAt: session.lastEventAt || session.firstSeenAt || new Date(0).toISOString(),
+    title: session.title || session.sessionId.slice(0, 8),
+    activeEstimate: false,
+  };
+}
+
+export async function refreshCommandAgySessions(forceRefresh = false): Promise<LocalRuntimeSessionSummary[]> {
+  try {
+    const sessions = await listAgySessions({ forceRefresh });
+    return sessions.map(toAgyRuntimeSession);
+  } catch (error) {
+    console.error('[command-session-source] Failed to refresh Antigravity sessions:', error);
+    return listCommandAgyThreads();
+  }
+}
+
+function toGenericAcpRuntimeSession(session: GenericAcpSessionSummary): LocalRuntimeSessionSummary {
+  return {
+    runtime: 'acp',
+    acpAgentId: session.agentId,
+    threadId: session.sessionId,
+    filePath: '',
+    cwd: session.cwd,
+    originator: session.agentName || session.agentId,
+    source: `acp:${session.agentId}`,
+    firstSeenAt: session.firstSeenAt || new Date(0).toISOString(),
+    lastEventAt: session.lastEventAt || session.firstSeenAt || new Date(0).toISOString(),
+    title: session.title || session.sessionId.slice(0, 8),
+    activeEstimate: false,
+  };
+}
+
+function listCommandGenericAcpThreads(limit?: number, agentId?: string): LocalRuntimeSessionSummary[] {
+  const agents = agentId
+    ? [getRegisteredAcpAgent(agentId)].filter((a): a is NonNullable<typeof a> => Boolean(a))
+    : listRegisteredAcpAgents().filter((a) => a.enabled);
+  const items: LocalRuntimeSessionSummary[] = [];
+  for (const agent of agents) {
+    items.push(...getCachedGenericAcpSessions(agent.id, limit).map(toGenericAcpRuntimeSession));
+  }
+  return items;
+}
+
+export async function refreshCommandGenericAcpSessions(agentId?: string, forceRefresh = false): Promise<LocalRuntimeSessionSummary[]> {
+  const agents = agentId
+    ? [getRegisteredAcpAgent(agentId)].filter((a): a is NonNullable<typeof a> => Boolean(a))
+    : listRegisteredAcpAgents().filter((a) => a.enabled);
+  const results = await Promise.all(agents.map(async (agent) => {
+    try {
+      const sessions = await listGenericAcpSessions(agent.id, { forceRefresh });
+      return sessions.map(toGenericAcpRuntimeSession);
+    } catch {
+      return [];
+    }
+  }));
+  return results.flat();
+}
+
 function sortRuntimeSessionsByActivity(sessions: LocalRuntimeSessionSummary[]): LocalRuntimeSessionSummary[] {
   return sessions.sort((left, right) => right.lastEventAt.localeCompare(left.lastEventAt));
 }
@@ -259,7 +343,7 @@ export function listCommandCodexThreads(limit?: number): CodexSessionSummary[] |
   }
 }
 
-export function listCommandLocalRuntimeSessions(limit?: number, runtime?: LocalRuntimeFilter): LocalRuntimeSessionSummary[] | null {
+export function listCommandLocalRuntimeSessions(limit?: number, runtime?: LocalRuntimeFilter, acpAgentId?: string): LocalRuntimeSessionSummary[] | null {
   try {
     const codex = runtime && runtime !== 'codex' ? [] : listCodexSessions(limit).map(toCodexRuntimeSession);
     const claude = runtime && runtime !== 'claude' ? [] : listCommandClaudeThreads(limit);
@@ -267,7 +351,9 @@ export function listCommandLocalRuntimeSessions(limit?: number, runtime?: LocalR
     const cursor = runtime && runtime !== 'cursor' ? [] : listCommandCursorThreads(limit);
     const zcode = runtime && runtime !== 'zcode' ? [] : listCommandZcodeThreads(limit);
     const doubao = runtime && runtime !== 'doubao' ? [] : listCommandDoubaoThreads(limit);
-    return sortRuntimeSessionsByActivity([...codex, ...claude, ...kimi, ...cursor, ...zcode, ...doubao])
+    const agy = runtime && runtime !== 'agy' ? [] : listCommandAgyThreads(limit);
+    const acp = runtime && runtime !== 'acp' ? [] : listCommandGenericAcpThreads(limit, acpAgentId);
+    return sortRuntimeSessionsByActivity([...codex, ...claude, ...kimi, ...cursor, ...zcode, ...doubao, ...agy, ...acp])
       .slice(0, typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.floor(limit)) : undefined);
   } catch (error) {
     console.error('[command-session-source] Failed to list local runtime sessions:', error);
@@ -370,6 +456,30 @@ export function archiveCommandDoubaoThread(threadId: string, cwd: string | undef
   }
 }
 
+export function archiveCommandAgyThread(threadId: string, cwd: string | undefined): LocalRuntimeSessionSummary | null {
+  try {
+    const cached = findCachedAgySessionById(threadId, cwd);
+    if (!archiveAgySession(threadId)) return null;
+    if (cached) return toAgyRuntimeSession(cached);
+    const now = new Date().toISOString();
+    return {
+      runtime: 'agy',
+      threadId,
+      filePath: '',
+      cwd: cwd || '',
+      originator: 'Antigravity CLI',
+      source: 'agy',
+      firstSeenAt: now,
+      lastEventAt: now,
+      title: threadId.slice(0, 8),
+      activeEstimate: false,
+    };
+  } catch (error) {
+    console.error(`[command-session-source] Failed to archive Antigravity thread ${threadId}:`, error);
+    return null;
+  }
+}
+
 export function getCommandCodexThreadByIdSafe(
   rawThreadId: string,
   context: string,
@@ -419,6 +529,8 @@ export function getCommandLocalRuntimeThreadByIdSafe(
       if (zcode) return { threadId, thread: toZcodeRuntimeSession(zcode) };
       const doubao = findCachedDoubaoSessionById(threadId, cwd);
       if (doubao) return { threadId, thread: toDoubaoRuntimeSession(doubao) };
+      const agy = findCachedAgySessionById(threadId, cwd);
+      if (agy) return { threadId, thread: toAgyRuntimeSession(agy) };
     }
     const claudeMatches = listClaudeSessionJsonlSummaries()
       .filter((session) => session.sessionId === threadId);
@@ -437,6 +549,12 @@ export function getCommandLocalRuntimeThreadByIdSafe(
     if (zcode) return { threadId, thread: toZcodeRuntimeSession(zcode) };
     const doubao = findCachedDoubaoSessionById(threadId);
     if (doubao) return { threadId, thread: toDoubaoRuntimeSession(doubao) };
+    const agy = findCachedAgySessionById(threadId);
+    if (agy) return { threadId, thread: toAgyRuntimeSession(agy) };
+    for (const agent of listRegisteredAcpAgents()) {
+      const match = getCachedGenericAcpSessions(agent.id).find((s) => s.sessionId === threadId && (!cwd || s.cwd === cwd));
+      if (match) return { threadId, thread: toGenericAcpRuntimeSession(match) };
+    }
     return { threadId };
   } catch (error) {
     console.error(

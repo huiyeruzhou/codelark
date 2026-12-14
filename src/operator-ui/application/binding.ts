@@ -22,6 +22,8 @@ export class UiBindingApplication {
     zcodeCwd?: string;
     doubaoSessionId?: string;
     doubaoCwd?: string;
+    agySessionId?: string;
+    agyCwd?: string;
   }) {
     if (options.bridgeSessionId) {
       return this.registry.switchBindingToBridgeSession(options.bindingId, options.bridgeSessionId);
@@ -37,6 +39,8 @@ export class UiBindingApplication {
           ? this.registry.materializeCursorThread(options.cursorSessionId, options.cursorCwd)
           : options.doubaoSessionId && options.doubaoCwd
             ? this.registry.materializeDoubaoThread(options.doubaoSessionId, options.doubaoCwd)
+            : options.agySessionId && options.agyCwd
+              ? this.registry.materializeAgyThread(options.agySessionId, options.agyCwd)
           : this.registry.materializeZcodeThread(options.zcodeSessionId!, options.zcodeCwd!);
     return this.registry.switchBindingToBridgeSession(options.bindingId, session.id);
   }

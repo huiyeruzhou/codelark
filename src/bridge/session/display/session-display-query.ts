@@ -12,6 +12,11 @@ import {
 } from './session-creator.js';
 import type { ChannelChat } from '../../../domain/channel.js';
 import {
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
   getSessionCodexThreadId,
   getSessionCodexTitle,
   getSessionClaudeCwd,
@@ -29,6 +34,8 @@ import {
 } from '../../../domain/session-runtime.js';
 import {
   hasSessionCodexProviderOverride,
+  resolveAcpRuntimeConfig,
+  resolveAgyRuntimeConfig,
   resolveClaudeRuntimeConfig,
   resolveCursorRuntimeConfig,
   resolveDoubaoRuntimeConfig,
@@ -39,8 +46,8 @@ import {
 } from '../support.js';
 
 export interface SessionDisplaySummary {
-  kind: 'bridge' | 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
-  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+  kind: 'bridge' | 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
+  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
   bridgeSessionId?: string;
   sessionId?: string;
   claudeSessionId?: string;
@@ -53,6 +60,11 @@ export interface SessionDisplaySummary {
   zcodeCwd?: string;
   doubaoSessionId?: string;
   doubaoCwd?: string;
+  agySessionId?: string;
+  agyCwd?: string;
+  acpAgentId?: string;
+  acpSessionId?: string;
+  acpCwd?: string;
   codexThreadId: string;
   threadId: string;
   displayTitle: string;
@@ -85,11 +97,15 @@ export interface SessionDisplayCounts {
   cursorPhysical?: number;
   zcodePhysical?: number;
   doubaoPhysical?: number;
+  agyPhysical?: number;
+  acpPhysical?: number;
   bridgeClaudeLinked?: number;
   bridgeKimiLinked?: number;
   bridgeCursorLinked?: number;
   bridgeZcodeLinked?: number;
   bridgeDoubaoLinked?: number;
+  bridgeAgyLinked?: number;
+  bridgeAcpLinked?: number;
 }
 
 export interface SessionDisplayListPayload {
@@ -146,6 +162,8 @@ export function bridgeSessionExecutionProvider(session: BridgeSession | null | u
   if (activeRuntime === 'cursor') return resolveCursorRuntimeConfig(session).provider;
   if (activeRuntime === 'zcode') return resolveZcodeRuntimeConfig(session).provider;
   if (activeRuntime === 'doubao') return resolveDoubaoRuntimeConfig(session).provider;
+  if (activeRuntime === 'agy') return resolveAgyRuntimeConfig(session).provider;
+  if (activeRuntime === 'acp') return resolveAcpRuntimeConfig(session).provider;
   if (activeRuntime === 'claude') return resolveClaudeRuntimeConfig(session).provider;
   return hasSessionCodexProviderOverride(session) ? resolveEffectiveCodexProvider(session) : 'default';
 }
@@ -231,6 +249,36 @@ export function findVisibleBridgeSessionByDoubaoSession(
   ));
 }
 
+export function findVisibleBridgeSessionByAgySession(
+  store: Pick<BridgeStore, 'listSessions'>,
+  agySessionId: string,
+  cwd?: string,
+): BridgeSession | undefined {
+  if (!agySessionId) return undefined;
+  return store.listSessions().find((session) => (
+    isVisibleBridgeSession(session)
+    && getSessionActiveRuntime(session) === 'agy'
+    && getSessionAgySessionId(session) === agySessionId
+    && (!cwd || getSessionAgyCwd(session) === cwd || getSessionWorkingDirectory(session) === cwd)
+  ));
+}
+
+export function findVisibleBridgeSessionByAcpSession(
+  store: Pick<BridgeStore, 'listSessions'>,
+  acpSessionId: string,
+  acpAgentId?: string,
+  cwd?: string,
+): BridgeSession | undefined {
+  if (!acpSessionId) return undefined;
+  return store.listSessions().find((session) => (
+    isVisibleBridgeSession(session)
+    && getSessionActiveRuntime(session) === 'acp'
+    && (!acpAgentId || getSessionAcpAgentId(session) === acpAgentId)
+    && getSessionAcpSessionId(session) === acpSessionId
+    && (!cwd || getSessionAcpCwd(session) === cwd || getSessionWorkingDirectory(session) === cwd)
+  ));
+}
+
 export function buildBridgeSessionDisplaySummary(
   session: BridgeSession,
   linkedCodexSession?: CodexSessionSummary,
@@ -246,9 +294,12 @@ export function buildBridgeSessionDisplaySummary(
   const cursorSessionId = getSessionCursorSessionId(session) || undefined;
   const zcodeSessionId = getSessionZcodeSessionId(session) || undefined;
   const doubaoSessionId = getSessionDoubaoSessionId(session) || undefined;
+  const agySessionId = getSessionAgySessionId(session) || undefined;
+  const acpAgentId = getSessionAcpAgentId(session) || undefined;
+  const acpSessionId = getSessionAcpSessionId(session) || undefined;
   return {
     kind: 'bridge',
-    runtime: activeRuntime === 'claude' ? 'claude' : activeRuntime === 'kimi' ? 'kimi' : activeRuntime === 'cursor' ? 'cursor' : activeRuntime === 'zcode' ? 'zcode' : activeRuntime === 'doubao' ? 'doubao' : 'codex',
+    runtime: activeRuntime === 'claude' ? 'claude' : activeRuntime === 'kimi' ? 'kimi' : activeRuntime === 'cursor' ? 'cursor' : activeRuntime === 'zcode' ? 'zcode' : activeRuntime === 'doubao' ? 'doubao' : activeRuntime === 'agy' ? 'agy' : activeRuntime === 'acp' ? 'acp' : 'codex',
     bridgeSessionId: session.id,
     sessionId: session.id,
     claudeSessionId,
@@ -261,8 +312,13 @@ export function buildBridgeSessionDisplaySummary(
     zcodeCwd: getSessionZcodeCwd(session) || undefined,
     doubaoSessionId,
     doubaoCwd: getSessionDoubaoCwd(session) || undefined,
+    agySessionId,
+    agyCwd: getSessionAgyCwd(session) || undefined,
+    acpAgentId,
+    acpSessionId,
+    acpCwd: getSessionAcpCwd(session) || undefined,
     codexThreadId,
-    threadId: codexThreadId || claudeSessionId || kimiSessionId || cursorSessionId || zcodeSessionId || doubaoSessionId || '',
+    threadId: codexThreadId || claudeSessionId || kimiSessionId || cursorSessionId || zcodeSessionId || doubaoSessionId || agySessionId || acpSessionId || '',
     displayTitle: title,
     title,
     codexTitle: sessionCodexTitle || linkedCodexSession?.title || '',
@@ -340,7 +396,19 @@ export function buildLocalRuntimeSessionDisplaySummary(
     }, linkedBridgeSession);
   }
 
-  const runtime = session.runtime === 'kimi' ? 'kimi' : session.runtime === 'cursor' ? 'cursor' : session.runtime === 'zcode' ? 'zcode' : session.runtime === 'doubao' ? 'doubao' : 'claude';
+  const runtime = session.runtime === 'kimi'
+    ? 'kimi'
+    : session.runtime === 'cursor'
+      ? 'cursor'
+      : session.runtime === 'zcode'
+        ? 'zcode'
+        : session.runtime === 'doubao'
+          ? 'doubao'
+          : session.runtime === 'agy'
+            ? 'agy'
+            : session.runtime === 'acp'
+              ? 'acp'
+              : 'claude';
   const title = linkedBridgeSession
     ? getBridgeSessionDisplayTitleWithCodexFallback(linkedBridgeSession, session.title)
     : session.title;
@@ -360,6 +428,11 @@ export function buildLocalRuntimeSessionDisplaySummary(
     zcodeCwd: runtime === 'zcode' ? session.cwd : undefined,
     doubaoSessionId: runtime === 'doubao' ? session.threadId : undefined,
     doubaoCwd: runtime === 'doubao' ? session.cwd : undefined,
+    agySessionId: runtime === 'agy' ? session.threadId : undefined,
+    agyCwd: runtime === 'agy' ? session.cwd : undefined,
+    acpAgentId: runtime === 'acp' ? session.acpAgentId : undefined,
+    acpSessionId: runtime === 'acp' ? session.threadId : undefined,
+    acpCwd: runtime === 'acp' ? session.cwd : undefined,
     codexThreadId: '',
     threadId: session.threadId,
     displayTitle: title,
@@ -367,13 +440,13 @@ export function buildLocalRuntimeSessionDisplaySummary(
     codexTitle: '',
     cwd: session.cwd,
     mode: '-',
-    executionProvider: runtime === 'doubao'
+    executionProvider: runtime === 'doubao' || runtime === 'agy' || runtime === 'acp'
       ? 'acp'
       : runtime === 'cursor' && session.source === 'cursor-desktop'
         ? 'desktop'
         : runtime === 'cursor' ? 'acp'
         : runtime === 'kimi' || runtime === 'zcode' ? 'tmux' : 'pty',
-    codexProvider: runtime === 'doubao'
+    codexProvider: runtime === 'doubao' || runtime === 'agy' || runtime === 'acp'
       ? 'acp'
       : runtime === 'cursor' && session.source === 'cursor-desktop'
         ? 'desktop'
@@ -387,7 +460,7 @@ export function buildLocalRuntimeSessionDisplaySummary(
       source: session.source || undefined,
       cliVersion: session.cliVersion || undefined,
     },
-    originator: session.originator || (runtime === 'kimi' ? 'Kimi Code' : runtime === 'cursor' ? 'Cursor Agent' : runtime === 'zcode' ? 'ZCode' : runtime === 'doubao' ? 'Doubao' : 'Claude Code'),
+    originator: session.originator || (runtime === 'kimi' ? 'Kimi Code' : runtime === 'cursor' ? 'Cursor Agent' : runtime === 'zcode' ? 'ZCode' : runtime === 'doubao' ? 'Doubao' : runtime === 'agy' ? 'Antigravity CLI' : runtime === 'acp' ? (session.acpAgentId || 'ACP') : 'Claude Code'),
     source: session.source || runtime,
     lastEventAt: session.lastEventAt,
   };
@@ -441,6 +514,10 @@ export class SessionDisplayQuery {
               ? findVisibleBridgeSessionByZcodeSession(this.store, session.threadId, session.cwd)
               : session.runtime === 'doubao'
                 ? findVisibleBridgeSessionByDoubaoSession(this.store, session.threadId, session.cwd)
+                : session.runtime === 'agy'
+                  ? findVisibleBridgeSessionByAgySession(this.store, session.threadId, session.cwd)
+                  : session.runtime === 'acp'
+                    ? findVisibleBridgeSessionByAcpSession(this.store, session.threadId, session.acpAgentId, session.cwd)
             : findVisibleBridgeSessionByClaudeSession(this.store, session.threadId, session.cwd),
     );
   }
@@ -541,6 +618,8 @@ export class SessionDisplayQuery {
     const bridgeByCursorIdentity = new Map<string, BridgeSession>();
     const bridgeByZcodeIdentity = new Map<string, BridgeSession>();
     const bridgeByDoubaoIdentity = new Map<string, BridgeSession>();
+    const bridgeByAgyIdentity = new Map<string, BridgeSession>();
+    const bridgeByAcpIdentity = new Map<string, BridgeSession>();
     for (const session of bridgeRawSessions) {
       const codexThreadId = getBridgeSessionCodexThreadId(session);
       if (codexThreadId && !bridgeByCodexThreadId.has(codexThreadId)) {
@@ -576,6 +655,19 @@ export class SessionDisplayQuery {
         const key = `${doubaoCwd}\0${doubaoSessionId}`;
         if (!bridgeByDoubaoIdentity.has(key)) bridgeByDoubaoIdentity.set(key, session);
       }
+      const agySessionId = getSessionAgySessionId(session);
+      const agyCwd = getSessionAgyCwd(session) || getSessionWorkingDirectory(session);
+      if (agySessionId && agyCwd) {
+        const key = `${agyCwd}\0${agySessionId}`;
+        if (!bridgeByAgyIdentity.has(key)) bridgeByAgyIdentity.set(key, session);
+      }
+      const acpAgentId = getSessionAcpAgentId(session) || '';
+      const acpSessionId = getSessionAcpSessionId(session);
+      const acpCwd = getSessionAcpCwd(session) || getSessionWorkingDirectory(session) || '';
+      if (acpSessionId) {
+        const key = `${acpAgentId}\0${acpCwd}\0${acpSessionId}`;
+        if (!bridgeByAcpIdentity.has(key)) bridgeByAcpIdentity.set(key, session);
+      }
     }
 
     let dedupedBridgeRows = 0;
@@ -585,6 +677,8 @@ export class SessionDisplayQuery {
     const seenCursorIdentities = new Set<string>();
     const seenZcodeIdentities = new Set<string>();
     const seenDoubaoIdentities = new Set<string>();
+    const seenAgyIdentities = new Set<string>();
+    const seenAcpIdentities = new Set<string>();
     const bridgeSessions: SessionDisplaySummary[] = [];
     for (const session of bridgeRawSessions) {
       const codexThreadId = getBridgeSessionCodexThreadId(session);
@@ -645,6 +739,27 @@ export class SessionDisplayQuery {
         }
         seenDoubaoIdentities.add(key);
       }
+      const agySessionId = getSessionAgySessionId(session);
+      const agyCwd = getSessionAgyCwd(session) || getSessionWorkingDirectory(session);
+      if (agySessionId && agyCwd) {
+        const key = `${agyCwd}\0${agySessionId}`;
+        if (seenAgyIdentities.has(key)) {
+          dedupedBridgeRows += 1;
+          continue;
+        }
+        seenAgyIdentities.add(key);
+      }
+      const acpAgentId = getSessionAcpAgentId(session) || '';
+      const acpSessionId = getSessionAcpSessionId(session);
+      const acpCwd = getSessionAcpCwd(session) || getSessionWorkingDirectory(session) || '';
+      if (acpSessionId) {
+        const key = `${acpAgentId}\0${acpCwd}\0${acpSessionId}`;
+        if (seenAcpIdentities.has(key)) {
+          dedupedBridgeRows += 1;
+          continue;
+        }
+        seenAcpIdentities.add(key);
+      }
       const linkedCodex = codexThreadId ? codexByThreadId.get(codexThreadId) : undefined;
       bridgeSessions.push(buildBridgeSessionDisplaySummary(session, linkedCodex as CodexSessionSummary | undefined));
     }
@@ -665,6 +780,10 @@ export class SessionDisplayQuery {
               ? bridgeByZcodeIdentity.has(identityKey)
               : session.runtime === 'doubao'
                 ? bridgeByDoubaoIdentity.has(identityKey)
+                : session.runtime === 'agy'
+                  ? bridgeByAgyIdentity.has(identityKey)
+                  : session.runtime === 'acp'
+                    ? bridgeByAcpIdentity.has(`${session.acpAgentId || ''}\0${session.cwd}\0${session.threadId}`)
             : bridgeByClaudeIdentity.has(identityKey);
         if (linked) dedupedBridgeRows += 1;
         return !linked;
@@ -687,12 +806,16 @@ export class SessionDisplayQuery {
     const cursorPhysical = localRuntimeSessions.filter((session) => session.runtime === 'cursor').length;
     const zcodePhysical = localRuntimeSessions.filter((session) => session.runtime === 'zcode').length;
     const doubaoPhysical = localRuntimeSessions.filter((session) => session.runtime === 'doubao').length;
+    const agyPhysical = localRuntimeSessions.filter((session) => session.runtime === 'agy').length;
+    const acpPhysical = localRuntimeSessions.filter((session) => session.runtime === 'acp').length;
     const bridgeCodexLinked = bridgeRawSessions.filter((session) => Boolean(getBridgeSessionCodexThreadId(session))).length;
     const bridgeClaudeLinked = bridgeRawSessions.filter((session) => Boolean(getSessionClaudeSessionId(session))).length;
     const bridgeKimiLinked = bridgeRawSessions.filter((session) => Boolean(getSessionKimiSessionId(session))).length;
     const bridgeCursorLinked = bridgeRawSessions.filter((session) => Boolean(getSessionCursorSessionId(session))).length;
     const bridgeZcodeLinked = bridgeRawSessions.filter((session) => Boolean(getSessionZcodeSessionId(session))).length;
     const bridgeDoubaoLinked = bridgeRawSessions.filter((session) => Boolean(getSessionDoubaoSessionId(session))).length;
+    const bridgeAgyLinked = bridgeRawSessions.filter((session) => Boolean(getSessionAgySessionId(session))).length;
+    const bridgeAcpLinked = bridgeRawSessions.filter((session) => Boolean(getSessionAcpSessionId(session))).length;
 
     return {
       root: options.root,
@@ -704,6 +827,8 @@ export class SessionDisplayQuery {
         cursorPhysical,
         zcodePhysical,
         doubaoPhysical,
+        agyPhysical,
+        acpPhysical,
         bridgeStored: bridgeRawSessions.length,
         bridgeWithoutCodexThread,
         bridgeCodexLinked,
@@ -712,6 +837,8 @@ export class SessionDisplayQuery {
         bridgeCursorLinked,
         bridgeZcodeLinked,
         bridgeDoubaoLinked,
+        bridgeAgyLinked,
+        bridgeAcpLinked,
         dedupedBridgeRows,
         totalDisplayable: combined.length,
         displayed: sessions.length,

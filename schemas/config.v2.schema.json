@@ -53,7 +53,7 @@
       "type": "object",
       "properties": {
         "agent": {
-          "enum": ["codex", "claude", "kimi", "cursor", "zcode", "doubao"]
+          "enum": ["codex", "claude", "kimi", "cursor", "zcode", "doubao", "agy", "acp"]
         },
         "codex": {
           "$ref": "#/$defs/codex"
@@ -72,6 +72,12 @@
         },
         "doubao": {
           "$ref": "#/$defs/doubao"
+        },
+        "agy": {
+          "$ref": "#/$defs/agy"
+        },
+        "acp": {
+          "$ref": "#/$defs/acp"
         }
       },
       "additionalProperties": false
@@ -190,6 +196,45 @@
         },
         "reasoning_effort": {
           "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "agy": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "const": "acp"
+        },
+        "mode": {
+          "enum": ["normal", "accept-edits", "auto", "plan", "yolo"]
+        },
+        "reasoning_effort": {
+          "enum": ["", "none", "low", "medium", "high", "xhigh", "max"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "acp": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "const": "acp"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "type": "string"
         }
       },
       "additionalProperties": false

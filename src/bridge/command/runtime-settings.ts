@@ -34,19 +34,32 @@ import {
   resolveCursorRuntimeConfig,
   resolveZcodeRuntimeConfig,
   resolveDoubaoRuntimeConfig,
+  resolveAgyRuntimeConfig,
+  resolveAcpRuntimeConfig,
   resolveSessionWorkingDirectoryPath,
 } from '../session/support.js';
 import type { BridgeSession, BridgeStore } from '../../domain/index.js';
-import type { CursorReasoningEffort, DoubaoMode, DoubaoReasoningEffort, KimiThinkingMode, ZcodeMode } from '../../domain/session.js';
+import type { AgyMode, AgyReasoningEffort, CursorReasoningEffort, DoubaoMode, DoubaoReasoningEffort, KimiThinkingMode, ZcodeMode } from '../../domain/session.js';
 import { listDoubaoModels, resolveDoubaoModelChoice, type DoubaoModelInfo } from '../../runtime/doubao/models.js';
 import {
   buildDoubaoModelPickerCard,
   DOUBAO_MODEL_REFRESH_ARG,
   formatDoubaoModelDisplay,
 } from './doubao-model-picker.js';
+import { listAgyModels, resolveAgyModelChoice, type AgyModelInfo } from '../../runtime/agy/models.js';
+import {
+  AGY_MODEL_REFRESH_ARG,
+  buildAgyModelPickerCard,
+  buildGenericAcpModelPickerCard,
+  formatAgyModelDisplay,
+} from './agy-model-picker.js';
+import { getRegisteredAcpAgent, listRegisteredAcpAgents } from '../../runtime/acp/registry.js';
+import { findAcpConfigOption } from '../../runtime/acp/plugin.js';
+import { switchChatToAcpAgent } from './acp.js';
 import { parseMode } from '../../shared/security/validators.js';
 import {
   getSessionActiveRuntime,
+  getSessionAcpAgentId,
   getSessionClaudeModel,
   getSessionCodexThreadId,
   getSessionCursorSessionId,
@@ -95,12 +108,14 @@ export {
 } from './runtime-session.js';
 
 const MODE_OPTIONS_TEXT = '可选：`normal`（普通执行，默认） `yolo`（YOLO模式：允许 agent 无需审批绕过沙箱）。';
-const RUNTIME_OPTIONS_TEXT = '可选：`codex`（OpenAI Codex，默认） `claude`（Claude Code） `kimi`（Kimi Code） `cursor`（Cursor Agent） `zcode`（ZCode） `doubao`（Doubao CLI）。`/provider` 选择使用何种方式运行 agent，不切换 runtime。';
+const RUNTIME_OPTIONS_TEXT = '可选：`codex`（OpenAI Codex，默认） `claude`（Claude Code） `kimi`（Kimi Code） `cursor`（Cursor Agent） `zcode`（ZCode） `doubao`（Doubao CLI） `agy`（Google Antigravity），以及通过 `/acp` 注册的自定义 ACP 框架 ID。`/provider` 选择使用何种方式运行 agent，不切换 runtime。';
 const REASONING_OPTIONS_TEXT = '可选：`1=minimal` `2=low` `3=medium` `4=high` `5=xhigh` `6=max` `7=ultra`；`m=max`，`u=ultra`。';
 const CLAUDE_REASONING_OPTIONS_TEXT = '可选：`1=low` `2=medium` `3=high` `4=xhigh` `5=max`；`m` 等同于 `max`，`minimal` 会映射为 Claude Code `low`。';
 const KIMI_THINKING_OPTIONS_TEXT = 'Kimi Code 只支持 Thinking 开关：`on`、`off`、`default`；`high` 等同于 `on`。';
 const CURSOR_REASONING_OPTIONS_TEXT = 'Cursor 的 effort 是模型参数，可选：`low`、`medium`、`high`、`xhigh`、`max`；实际可用值由所选模型和账号决定。';
 const DOUBAO_REASONING_OPTIONS_TEXT = 'Doubao 思考级别可选：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 或 `default`；ACP 会话会在下一轮自动热更新。';
+const AGY_REASONING_OPTIONS_TEXT = 'Antigravity (agy) 思考强度可选：`minimal`、`low`、`medium`、`high` 或 `default`；ACP 会话会在下一轮自动热更新。';
+const ACP_REASONING_OPTIONS_TEXT = '动态 ACP 思考强度可选：`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 或 `default`（若目标框架暴露 `thought_level`/`effort` 将自动同步，否则在启动/执行时提示）。';
 const SANDBOX_OPTIONS_TEXT = '可选：`read-only` `workspace-write` `danger-full-access` `default`（回到全局默认）';
 const NETWORK_OPTIONS_TEXT = '可选：`on`/`true` 开启网络，`off`/`false` 关闭网络，`default` 回到全局默认。';
 const CLAUDE_PTY_RUNTIME_UPDATE_NOTE = '已保存为当前会话的 Claude Code 启动配置；如果 Claude Code pty 已经启动，不会向运行中的 TUI 注入切换命令，下一条普通消息会按新参数启动或重启 Claude Code pty。';
@@ -171,6 +186,13 @@ function parseDoubaoReasoningCommandArg(raw: string): DoubaoReasoningEffort | un
   const normalized = raw.trim().toLowerCase();
   return ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(normalized)
     ? normalized as DoubaoReasoningEffort
+    : undefined;
+}
+
+function parseAgyReasoningCommandArg(raw: string): AgyReasoningEffort | undefined {
+  const normalized = raw.trim().toLowerCase();
+  return ['minimal', 'low', 'medium', 'high'].includes(normalized)
+    ? normalized as AgyReasoningEffort
     : undefined;
 }
 
@@ -387,6 +409,76 @@ function clearSessionDoubaoReasoningToml(sessionId: string): void {
   );
 }
 
+function setSessionAgyModelToml(sessionId: string, model: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { agy: { model } } },
+  );
+}
+
+function clearSessionAgyModelToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.agy.model',
+  );
+}
+
+function setSessionAgyModeToml(sessionId: string, mode: AgyMode): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { agy: { mode } } },
+  );
+}
+
+function setSessionAgyReasoningToml(sessionId: string, reasoningEffort: AgyReasoningEffort): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { agy: { reasoningEffort } } },
+  );
+}
+
+function clearSessionAgyReasoningToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.agy.reasoningEffort',
+  );
+}
+
+function setSessionAcpModelToml(sessionId: string, model: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { acp: { model } } },
+  );
+}
+
+function clearSessionAcpModelToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.acp.model',
+  );
+}
+
+function setSessionAcpModeToml(sessionId: string, mode: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { acp: { mode } } },
+  );
+}
+
+function setSessionAcpReasoningToml(sessionId: string, reasoningEffort: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { acp: { reasoningEffort } } },
+  );
+}
+
+function clearSessionAcpReasoningToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.acp.reasoningEffort',
+  );
+}
+
 function clearSessionKimiModelToml(sessionId: string): void {
   createConfigService({ migrate: false }).unset(
     { kind: 'session', sessionId },
@@ -444,6 +536,24 @@ export function handleReasoningCommand(options: {
     return CURSOR_DESKTOP_MODEL_CONTROL_NOTICE;
   }
   if (!options.args) {
+    if (activeRuntime === 'agy') {
+      const agyConfig = resolveAgyRuntimeConfig(session, options.binding);
+      return buildCommandFields(
+        '当前 Antigravity (agy) 思考级别',
+        [['级别', agyConfig.reasoningEffort || 'default'], ['模型', agyConfig.model || 'default']],
+        [AGY_REASONING_OPTIONS_TEXT],
+        options.markdown,
+      );
+    }
+    if (activeRuntime === 'acp') {
+      const acpConfig = resolveAcpRuntimeConfig(session, options.binding);
+      return buildCommandFields(
+        '当前 ACP 思考级别',
+        [['ACP ID', acpConfig.agentId || '-'], ['级别', acpConfig.reasoningEffort || 'default'], ['模型', acpConfig.model || 'default']],
+        [ACP_REASONING_OPTIONS_TEXT],
+        options.markdown,
+      );
+    }
     if (activeRuntime === 'doubao') {
       const doubaoConfig = resolveDoubaoRuntimeConfig(session, options.binding);
       return buildCommandFields(
@@ -489,6 +599,24 @@ export function handleReasoningCommand(options: {
     );
   }
   if (options.args.trim().toLowerCase() === 'default' || options.args.trim().toLowerCase() === 'reset') {
+    if (activeRuntime === 'agy') {
+      clearSessionAgyReasoningToml(session.id);
+      return buildCommandFields(
+        '已恢复默认 Antigravity 思考级别',
+        [['级别', resolveAgyRuntimeConfig(options.store.getSession(session.id), options.binding).reasoningEffort || 'default']],
+        ['当前会话已清除 Antigravity effort 覆盖值，后续将跟随全局或 CLI 默认值。'],
+        options.markdown,
+      );
+    }
+    if (activeRuntime === 'acp') {
+      clearSessionAcpReasoningToml(session.id);
+      return buildCommandFields(
+        '已恢复默认 ACP 思考级别',
+        [['级别', resolveAcpRuntimeConfig(options.store.getSession(session.id), options.binding).reasoningEffort || 'default']],
+        ['当前会话已清除 ACP effort 覆盖值。'],
+        options.markdown,
+      );
+    }
     if (activeRuntime === 'doubao') {
       clearSessionDoubaoReasoningToml(session.id);
       return buildCommandFields(
@@ -531,6 +659,42 @@ export function handleReasoningCommand(options: {
       [['级别', formatReasoningEffort(resolveEffectiveReasoningEffort(options.store.getSession(session.id)))]],
       ['当前 BridgeSession 已清除 Codex reasoning 覆盖值，后续请求会跟随全局 Codex 默认值。',
         hasBoundCodexAppServer(session) ? CODEX_APP_SERVER_UPDATE_NOTE : CODEX_RUNTIME_UPDATE_NOTE],
+      options.markdown,
+    );
+  }
+  if (activeRuntime === 'agy') {
+    const agyReasoning = parseAgyReasoningCommandArg(options.args);
+    if (!agyReasoning) {
+      return buildCommandFields(
+        'Antigravity 思考级别用法',
+        [['命令', '`/reasoning minimal|low|medium|high|default`']],
+        [AGY_REASONING_OPTIONS_TEXT],
+        options.markdown,
+      );
+    }
+    setSessionAgyReasoningToml(session.id, agyReasoning);
+    return buildCommandFields(
+      '已更新 Antigravity 思考级别',
+      [['级别', agyReasoning], ['Provider', 'acp']],
+      ['下一轮发消息时 Antigravity ACP 会通过 `session/set_config_option` 自动同步思考强度。'],
+      options.markdown,
+    );
+  }
+  if (activeRuntime === 'acp') {
+    const requestedEffort = options.args.trim().toLowerCase();
+    if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(requestedEffort)) {
+      return buildCommandFields(
+        'ACP 思考级别用法',
+        [['命令', '`/reasoning minimal|low|medium|high|xhigh|max|default`']],
+        [ACP_REASONING_OPTIONS_TEXT],
+        options.markdown,
+      );
+    }
+    setSessionAcpReasoningToml(session.id, requestedEffort);
+    return buildCommandFields(
+      '已更新 ACP 思考级别',
+      [['级别', requestedEffort], ['Provider', 'acp']],
+      ['下一轮发消息时若目标 ACP 框架暴露思考强度配置项将自动同步；若未暴露则会给出明确提示。'],
       options.markdown,
     );
   }
@@ -645,6 +809,58 @@ export function handleModeCommand(options: {
   const session = options.store.getSession(binding.bridgeSessionId);
   const activeRuntime = getSessionActiveRuntime(session) || 'codex';
   const mode = formatSessionRuntimeMode(binding, session);
+  if (activeRuntime === 'agy') {
+    const current = resolveAgyRuntimeConfig(session, binding).mode;
+    if (!options.args) {
+      return buildCommandFields(
+        '当前 Antigravity (agy) 模式',
+        [['Runtime', 'agy'], ['模式', current], ['Provider', 'acp']],
+        ['可选：`normal`（默认审批）、`accept-edits`（自动接受编辑）、`auto`、`plan`（只读规划）、`yolo`（`--dangerously-skip-permissions` 跳过权限审批）。'],
+        options.markdown,
+      );
+    }
+    const requested = options.args.trim().toLowerCase();
+    if (requested !== 'normal' && requested !== 'plan' && requested !== 'accept-edits' && requested !== 'auto' && requested !== 'yolo') {
+      return buildCommandFields('Antigravity 模式用法', [['命令', '`/mode normal|accept-edits|auto|plan|yolo`']], [], options.markdown);
+    }
+    setSessionAgyModeToml(session!.id, requested as AgyMode);
+    return buildCommandFields(
+      '已更新 Antigravity 模式',
+      [['模式', requested], ['Provider', 'acp']],
+      ['配置已保存；`normal`/`plan` 支持运行中热同步，`yolo` 会在当前轮放行审批并在下一轮以 `--dangerously-skip-permissions` 执行。'],
+      options.markdown,
+    );
+  }
+  if (activeRuntime === 'acp') {
+    const acpConfig = resolveAcpRuntimeConfig(session, binding);
+    const agent = acpConfig.agentId ? getRegisteredAcpAgent(acpConfig.agentId) : undefined;
+    const current = acpConfig.mode || (agent?.approvalPolicy === 'auto_allow' ? 'yolo' : 'normal');
+    if (!options.args) {
+      return buildCommandFields(
+        '当前 ACP 模式',
+        [['Runtime', acpConfig.agentId ? `acp (${acpConfig.agentId})` : 'acp'], ['模式', current], ['Provider', 'acp']],
+        ['保底支持：`normal`（按飞书审批卡片确认）与 `yolo`（`auto_allow` 自动放行）；若目标 ACP 框架暴露原生 mode（如 `plan`），也可直接传入原生模式 ID。'],
+        options.markdown,
+      );
+    }
+    const requested = options.args.trim();
+    if (!requested) {
+      return buildCommandFields('ACP 模式用法', [['命令', '`/mode normal|yolo|<native-mode>`']], [], options.markdown);
+    }
+    const lowered = requested.toLowerCase();
+    const normalized = lowered === 'auto_allow' || lowered === 'yolo'
+      ? 'yolo'
+      : lowered === 'normal' || lowered === 'prompt'
+        ? 'normal'
+        : requested;
+    setSessionAcpModeToml(session!.id, normalized);
+    return buildCommandFields(
+      '已更新 ACP 模式',
+      [['模式', normalized], ['Provider', 'acp']],
+      ['配置已保存；`yolo`/`normal` 审批策略可实时同步，原生模式会在下一轮通过 ACP `session/set_mode` / `session/set_config_option` 同步。'],
+      options.markdown,
+    );
+  }
   if (activeRuntime === 'doubao') {
     const current = resolveDoubaoRuntimeConfig(session, binding).mode;
     if (!options.args) {
@@ -880,24 +1096,82 @@ export function handleRuntimeCommand(options: {
   }
   const requested = options.args.trim().toLowerCase();
   const currentRuntime = getSessionActiveRuntime(session) || 'codex';
+  const currentAcpAgentId = currentRuntime === 'acp' ? getSessionAcpAgentId(session) : undefined;
   if (!requested) {
+    const registeredAcp = listRegisteredAcpAgents({ includeDisabled: false });
     return buildCommandFields(
       '当前 Runtime',
-      [['Runtime', currentRuntime]],
+      [
+        ['Runtime', currentRuntime === 'acp' && currentAcpAgentId ? `acp (${currentAcpAgentId})` : currentRuntime],
+        ...(registeredAcp.length > 0 ? [['已注册 ACP', registeredAcp.map((a) => a.id).join(' / ')] as [string, string]] : []),
+      ],
       [RUNTIME_OPTIONS_TEXT],
       options.markdown,
     );
   }
-  if (requested !== 'codex' && requested !== 'claude' && requested !== 'kimi' && requested !== 'cursor' && requested !== 'zcode' && requested !== 'doubao') {
+  const acpParts = requested.split(/\s+/);
+  if (acpParts[0] === 'acp' && acpParts[1]) {
+    return switchChatToAcpAgent({
+      agentId: acpParts[1]!,
+      msg: options.msg,
+      currentBinding: binding,
+      store: options.store,
+      deps: options.deps,
+      markdown: options.markdown,
+      richCard: options.richCard,
+      prepareSwitch: options.prepareSwitch,
+    });
+  }
+  if (requested === 'acp') {
+    const configuredAgentId = resolveAcpRuntimeConfig(session, binding).agentId?.trim();
+    const enabledAgents = listRegisteredAcpAgents({ includeDisabled: false });
+    const targetAgentId = configuredAgentId || (enabledAgents.length === 1 ? enabledAgents[0]!.id : undefined);
+    if (!targetAgentId) {
+      return buildCommandFields(
+        '请选择具体 ACP 框架',
+        [['已注册 ACP', enabledAgents.length > 0 ? enabledAgents.map((a) => a.id).join(' / ') : '暂无']],
+        ['发送 `/runtime <acp-id>` 切换，或发送 `/acp` 查看和新增 ACP 框架。'],
+        options.markdown,
+      );
+    }
+    return switchChatToAcpAgent({
+      agentId: targetAgentId,
+      msg: options.msg,
+      currentBinding: binding,
+      store: options.store,
+      deps: options.deps,
+      markdown: options.markdown,
+      richCard: options.richCard,
+      prepareSwitch: options.prepareSwitch,
+    });
+  }
+  if (requested !== 'codex' && requested !== 'claude' && requested !== 'kimi' && requested !== 'cursor' && requested !== 'zcode' && requested !== 'doubao' && requested !== 'agy') {
+    const registered = getRegisteredAcpAgent(requested);
+    if (registered) {
+      return switchChatToAcpAgent({
+        agentId: registered.id,
+        msg: options.msg,
+        currentBinding: binding,
+        store: options.store,
+        deps: options.deps,
+        markdown: options.markdown,
+        richCard: options.richCard,
+        prepareSwitch: options.prepareSwitch,
+      });
+    }
+    const registeredAcp = listRegisteredAcpAgents({ includeDisabled: false });
     return buildCommandFields(
       'Runtime 用法',
-      [['命令', '`/runtime codex|claude|kimi|cursor|zcode|doubao`']],
+      [
+        ['命令', '`/runtime codex|claude|kimi|cursor|zcode|doubao|agy|<acp-id>`'],
+        ...(registeredAcp.length > 0 ? [['已注册 ACP', registeredAcp.map((a) => a.id).join(' / ')] as [string, string]] : []),
+      ],
       [RUNTIME_OPTIONS_TEXT],
       options.markdown,
     );
   }
   if (requested === currentRuntime) {
-    const label = requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : requested === 'doubao' ? 'Doubao' : 'Codex';
+    const label = requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : requested === 'doubao' ? 'Doubao' : requested === 'agy' ? 'Antigravity (agy)' : 'Codex';
     return buildCommandFields(
       'Runtime 未变化',
       [['Runtime', currentRuntime]],
@@ -929,9 +1203,15 @@ export function handleRuntimeCommand(options: {
     });
     createdNewSession = true;
   }
+  const previousIds = binding.runtimeBridgeSessionIds || {};
+  const previousAcpAgents = { ...(previousIds.acpAgents || {}) };
+  if (currentRuntime === 'acp' && currentAcpAgentId) {
+    previousAcpAgents[currentAcpAgentId] = session.id;
+  }
   const runtimeBridgeSessionIds = {
-    ...binding.runtimeBridgeSessionIds,
-    [currentRuntime]: session.id,
+    ...previousIds,
+    ...(currentRuntime !== 'acp' ? { [currentRuntime]: session.id } : {}),
+    ...(Object.keys(previousAcpAgents).length > 0 ? { acpAgents: previousAcpAgents } : {}),
     [targetRuntime]: nextSession.id,
   };
   options.prepareSwitch?.(nextSession);
@@ -940,6 +1220,7 @@ export function handleRuntimeCommand(options: {
     runtimeBridgeSessionIds,
   });
   scheduleMirrorSubscriptionsBestEffort(options.deps || {}, `runtime ${requested} switch`);
+  const targetLabel = requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : requested === 'doubao' ? 'Doubao' : requested === 'agy' ? 'Antigravity (agy)' : 'Codex';
   return buildCommandFields(
     createdNewSession ? '已创建并切换 Runtime' : '已切换 Runtime',
     [
@@ -948,7 +1229,7 @@ export function handleRuntimeCommand(options: {
       ['新 BridgeSession', nextSession.id],
       ['目录', getSessionWorkingDirectory(nextSession) || '-'],
     ],
-    [`当前聊天已切到独立 ${requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : requested === 'doubao' ? 'Doubao' : 'Codex'} BridgeSession；其它 runtime 会话不会参与后续 turn。再次使用 \`/runtime codex|claude|kimi|cursor|zcode|doubao\` 会切回本聊天记住的对应 BridgeSession。`],
+    [`当前聊天已切到独立 ${targetLabel} BridgeSession；其它 runtime 会话不会参与后续 turn。再次使用 \`/runtime codex|claude|kimi|cursor|zcode|doubao|agy\` 会切回本聊天记住的对应 BridgeSession。`],
     options.markdown,
   );
 }
@@ -966,8 +1247,8 @@ export function handleSandboxCommand(options: {
     return '当前会话不存在。';
   }
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') {
-    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : 'Claude Code';
+  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp') {
+    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : activeRuntime === 'agy' ? 'Antigravity (agy)' : activeRuntime === 'acp' ? 'ACP' : 'Claude Code';
     return buildCommandFields(
       `${label} 不支持 Bridge 沙箱设置`,
       [['Runtime', activeRuntime]],
@@ -1028,8 +1309,8 @@ export function handleNetworkCommand(options: {
     return '当前会话不存在。';
   }
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') {
-    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : 'Claude Code';
+  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp') {
+    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : activeRuntime === 'agy' ? 'Antigravity (agy)' : activeRuntime === 'acp' ? 'ACP' : 'Claude Code';
     return buildCommandFields(
       `${label} 不支持 Bridge 网络开关`,
       [['Runtime', activeRuntime]],
@@ -1087,7 +1368,7 @@ export function handleUiCommand(options: {
   );
 }
 
-const MODEL_COMMAND_RUNTIMES = new Set<RuntimeName>(['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao']);
+const MODEL_COMMAND_RUNTIMES = new Set<RuntimeName>(['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy', 'acp']);
 
 function parseModelRuntimeArg(rawArgs: string): {
   runtime?: RuntimeName;
@@ -1161,7 +1442,7 @@ export function handleModelCommand(options: {
   if (parsedRuntime.invalid) {
     return buildCommandFields(
       '模型命令参数无效',
-      [['用法', '`/model [--runtime codex|claude|kimi|cursor|zcode|doubao] <model|default>`']],
+      [['用法', '`/model [--runtime codex|claude|kimi|cursor|zcode|doubao|agy|acp] <model|default>`']],
       ['请检查 `--runtime` 参数后重试；未修改任何模型配置。'],
       options.markdown,
     );
@@ -1174,6 +1455,63 @@ export function handleModelCommand(options: {
     requestedRuntime: parsedRuntime.runtime,
   });
   const withCrossNote = (notes: string[]): string[] => crossRuntimeNote ? [...notes, crossRuntimeNote] : notes;
+  if (targetRuntime === 'agy') {
+    const currentModel = resolveAgyRuntimeConfig(targetSession, binding).model || targetSession.runtime?.agy?.model || 'default';
+    if (!effectiveArgs) {
+      return buildCommandFields(
+        '当前 Antigravity (agy) 模型',
+        [['模型', currentModel], ['Provider', 'acp']],
+        withCrossNote(['发送 `/model <model-id|名称>` 可切换；发送 `/model default` 回到 Antigravity 默认模型。']),
+        options.markdown,
+      );
+    }
+    const requestedModel = effectiveArgs.trim();
+    if (requestedModel === 'default') {
+      clearSessionAgyModelToml(targetSession.id);
+      return buildCommandFields(
+        '已恢复默认 Antigravity 模型',
+        [['模型', resolveAgyRuntimeConfig(options.store.getSession(targetSession.id), binding).model || 'default'], ['Provider', 'acp']],
+        withCrossNote(['当前会话已清除 Antigravity 模型覆盖值，后续将跟随全局默认或 CLI 默认配置。']),
+        options.markdown,
+      );
+    }
+    setSessionAgyModelToml(targetSession.id, requestedModel);
+    return buildCommandFields(
+      '已更新 Antigravity 模型',
+      [['模型', requestedModel], ['Provider', 'acp']],
+      withCrossNote(['下一轮发消息时 Antigravity ACP 会通过 `session/set_config_option` 自动切换模型。']),
+      options.markdown,
+    );
+  }
+  if (targetRuntime === 'acp') {
+    const acpConfig = resolveAcpRuntimeConfig(targetSession, binding);
+    const currentModel = acpConfig.model || targetSession.runtime?.acp?.model || 'default';
+    if (!effectiveArgs) {
+      return buildCommandFields(
+        '当前 ACP 模型',
+        [['ACP ID', acpConfig.agentId || '-'], ['模型', currentModel], ['Provider', 'acp']],
+        withCrossNote(['发送 `/model <model-id>` 可切换；发送 `/model default` 回到默认模型（若目标框架暴露模型列表将自动同步）。']),
+        options.markdown,
+      );
+    }
+    const requestedModel = effectiveArgs.trim();
+    if (requestedModel === 'default') {
+      clearSessionAcpModelToml(targetSession.id);
+      return buildCommandFields(
+        '已恢复默认 ACP 模型',
+        [['模型', resolveAcpRuntimeConfig(options.store.getSession(targetSession.id), binding).model || 'default'], ['Provider', 'acp']],
+        withCrossNote(['当前会话已清除 ACP 模型覆盖值。']),
+        options.markdown,
+      );
+    }
+    setSessionAcpModelToml(targetSession.id, requestedModel);
+    return buildCommandFields(
+      '已更新 ACP 模型',
+      [['模型', requestedModel], ['Provider', 'acp']],
+      withCrossNote(['下一轮发消息时若目标 ACP 框架暴露模型 `configOption` 将自动同步；未暴露则会提示不支持动态切换。']),
+      options.markdown,
+    );
+  }
   if (targetRuntime === 'doubao') {
     const currentModel = resolveDoubaoRuntimeConfig(targetSession, binding).model || targetSession.runtime?.doubao?.model || 'default';
     if (!effectiveArgs) {
@@ -1411,6 +1749,7 @@ export async function handleModelCommandRequest(options: {
   markdown: boolean;
   listCursorModels?: () => Promise<CursorAvailableModel[]>;
   listDoubaoModels?: (opts?: { forceRefresh?: boolean }) => Promise<DoubaoModelInfo[]>;
+  listAgyModels?: (opts?: { forceRefresh?: boolean }) => Promise<AgyModelInfo[]>;
   desktopModels?: { get: typeof getCursorDesktopModels; set: typeof setCursorDesktopModel };
 }): Promise<{ response: string; richCard?: OutboundRichCard }> {
   const binding = options.currentBinding || router.resolve(options.msg.address);
@@ -1430,6 +1769,106 @@ export async function handleModelCommandRequest(options: {
     requestedRuntime: parsedRuntime.runtime,
   });
   const crossRuntime = targetRuntime !== activeRuntime;
+  if (targetRuntime === 'agy') {
+    const trimmed = effectiveArgs.trim();
+    const isPickerRequest = !trimmed || trimmed === AGY_MODEL_REFRESH_ARG;
+    if (isPickerRequest) {
+      const currentModel = resolveAgyRuntimeConfig(targetSession, binding).model || targetSession.runtime?.agy?.model || 'default';
+      try {
+        const models = await (options.listAgyModels || listAgyModels)(
+          trimmed === AGY_MODEL_REFRESH_ARG ? { forceRefresh: true } : undefined,
+        );
+        const modelSummary = models.length > 0
+          ? `可用模型（${models.length}）：${models.map((m) => `\`${m.id}\` (${m.name})`).join('、')}`
+          : '未能获取到模型列表；仍可发送 `/model <model-id>` 直接指定模型。';
+        const response = buildCommandFields(
+          '当前 Antigravity (agy) 模型',
+          [['模型', formatAgyModelDisplay(currentModel === 'default' ? undefined : currentModel, models)], ['Provider', 'acp']],
+          [
+            modelSummary,
+            '发送 `/model <model-id|名称>` 可切换，发送 `/model default` 恢复默认；Antigravity ACP 下一轮自动热更新。',
+            ...(crossRuntimeNote ? [crossRuntimeNote] : []),
+          ],
+          options.markdown,
+        );
+        if (models.length > 0) {
+          const picker = buildAgyModelPickerCard({
+            session: targetSession,
+            address: options.msg.address,
+            models,
+            effectiveModel: currentModel === 'default' ? undefined : currentModel,
+            scopeSessionId: session.id,
+            ...(crossRuntime ? { targetRuntime: 'agy' as const } : {}),
+          });
+          return { response, richCard: picker.card };
+        }
+        return { response };
+      } catch {
+        return { response: handleModelCommand({ ...options, args: parsedRuntime.runtime ? `--runtime ${parsedRuntime.runtime}` : '' }) };
+      }
+    }
+    if (trimmed !== 'default') {
+      try {
+        const models = await (options.listAgyModels || listAgyModels)();
+        const matched = resolveAgyModelChoice(trimmed, models);
+        if (matched) {
+          setSessionAgyModelToml(targetSession.id, matched.id);
+          return {
+            response: buildCommandFields(
+              '已更新 Antigravity 模型',
+              [['模型', formatAgyModelDisplay(matched.id, models)], ['Provider', 'acp']],
+              [
+                '下一轮发消息时 Antigravity ACP 会通过 `session/set_config_option` 自动切换模型。',
+                ...(crossRuntimeNote ? [crossRuntimeNote] : []),
+              ],
+              options.markdown,
+            ),
+          };
+        }
+      } catch {
+        // Fallback to raw requested model ID.
+      }
+    }
+    return { response: handleModelCommand(options) };
+  }
+  if (targetRuntime === 'acp') {
+    const trimmed = effectiveArgs.trim();
+    const acpConfig = resolveAcpRuntimeConfig(targetSession, binding);
+    const agent = acpConfig.agentId ? getRegisteredAcpAgent(acpConfig.agentId) : undefined;
+    if (!trimmed && agent?.probeSnapshot?.configOptions?.length) {
+      const modelOpt = findAcpConfigOption(agent.probeSnapshot.configOptions, ['model']);
+      const rawChoices = Array.isArray(modelOpt?.options) ? modelOpt.options : [];
+      const choices = rawChoices
+        .map((entry) => {
+          const rec = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+          const id = typeof rec.value === 'string' ? rec.value.trim() : '';
+          const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : id;
+          const description = typeof rec.description === 'string' ? rec.description : undefined;
+          return id ? { id, name, description } : null;
+        })
+        .filter((item): item is { id: string; name: string; description: string | undefined } => Boolean(item));
+      if (choices.length > 0) {
+        return {
+          response: buildCommandFields(
+            `当前 ${agent.name || agent.id} 模型`,
+            [['模型', acpConfig.model || 'default'], ['Provider', 'acp']],
+            [`已从最近一次探测获取 ${choices.length} 个模型选项；发送 \`/model <id>\` 切换，或 \`/acp probe ${agent.id}\` 重新探测。`],
+            options.markdown,
+          ),
+          richCard: buildGenericAcpModelPickerCard({
+            agentId: agent.id,
+            agentName: agent.name || agent.id,
+            session: targetSession,
+            address: options.msg.address,
+            models: choices,
+            effectiveModel: acpConfig.model,
+            scopeSessionId: session.id,
+          }),
+        };
+      }
+    }
+    return { response: handleModelCommand(options) };
+  }
   if (targetRuntime === 'doubao') {
     const trimmed = effectiveArgs.trim();
     const isPickerRequest = !trimmed || trimmed === DOUBAO_MODEL_REFRESH_ARG;

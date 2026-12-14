@@ -7,6 +7,10 @@ export type CursorReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type ZcodeMode = 'build' | 'edit' | 'plan' | 'yolo';
 export type DoubaoMode = 'normal' | 'plan' | 'yolo';
 export type DoubaoReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type AgyMode = 'normal' | 'accept-edits' | 'auto' | 'plan' | 'yolo';
+export type AgyReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type AcpDynamicMode = string;
+export type AcpDynamicReasoningEffort = string;
 export type RuntimeProviderChoice = 'sdk' | 'pty' | 'tmux';
 export type ClaudeProviderChoice = RuntimeProviderChoice;
 export type KimiProviderChoice = 'tmux';
@@ -14,13 +18,17 @@ export type CursorProviderChoice = 'tmux' | 'acp';
 export type CursorTransport = 'cli' | 'desktop';
 export type ZcodeProviderChoice = 'tmux';
 export type DoubaoProviderChoice = 'acp';
-export type RuntimeAgent = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+export type AgyProviderChoice = 'acp';
+export type AcpProviderChoice = 'acp';
+export type RuntimeAgent = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 export type RuntimeProviderIdentity =
   | `${'codex' | 'claude'}:${RuntimeProviderChoice}`
   | `kimi:${KimiProviderChoice}`
   | `cursor:${CursorProviderChoice}`
   | `zcode:${ZcodeProviderChoice}`
-  | `doubao:${DoubaoProviderChoice}`;
+  | `doubao:${DoubaoProviderChoice}`
+  | `agy:${AgyProviderChoice}`
+  | `acp:${AcpProviderChoice}`;
 export type ClaudeExecutable = 'claude' | 'ccr';
 
 export type BridgeSessionHealthStatus =
@@ -125,7 +133,9 @@ export type BridgeSessionRuntimeState =
   | BridgeSessionKimiRuntimeContainer
   | BridgeSessionCursorRuntimeContainer
   | BridgeSessionZcodeRuntimeContainer
-  | BridgeSessionDoubaoRuntimeContainer;
+  | BridgeSessionDoubaoRuntimeContainer
+  | BridgeSessionAgyRuntimeContainer
+  | BridgeSessionAcpRuntimeContainer;
 
 export interface BridgeSessionCodexRuntimeContainer {
   activeRuntime?: 'codex';
@@ -135,6 +145,8 @@ export interface BridgeSessionCodexRuntimeContainer {
   cursor?: never;
   zcode?: never;
   doubao?: never;
+  agy?: never;
+  acp?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -146,6 +158,8 @@ export interface BridgeSessionClaudeRuntimeContainer {
   cursor?: never;
   zcode?: never;
   doubao?: never;
+  agy?: never;
+  acp?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -157,6 +171,8 @@ export interface BridgeSessionKimiRuntimeContainer {
   cursor?: never;
   zcode?: never;
   doubao?: never;
+  agy?: never;
+  acp?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -168,6 +184,8 @@ export interface BridgeSessionCursorRuntimeContainer {
   cursor?: BridgeSessionCursorRuntimeState;
   zcode?: never;
   doubao?: never;
+  agy?: never;
+  acp?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -179,6 +197,8 @@ export interface BridgeSessionZcodeRuntimeContainer {
   cursor?: never;
   zcode?: BridgeSessionZcodeRuntimeState;
   doubao?: never;
+  agy?: never;
+  acp?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -190,6 +210,34 @@ export interface BridgeSessionDoubaoRuntimeContainer {
   cursor?: never;
   zcode?: never;
   doubao?: BridgeSessionDoubaoRuntimeState;
+  agy?: never;
+  acp?: never;
+  general?: BridgeSessionGeneralState;
+}
+
+export interface BridgeSessionAgyRuntimeContainer {
+  activeRuntime: 'agy';
+  codex?: never;
+  claude?: never;
+  kimi?: never;
+  cursor?: never;
+  zcode?: never;
+  doubao?: never;
+  agy?: BridgeSessionAgyRuntimeState;
+  acp?: never;
+  general?: BridgeSessionGeneralState;
+}
+
+export interface BridgeSessionAcpRuntimeContainer {
+  activeRuntime: 'acp';
+  codex?: never;
+  claude?: never;
+  kimi?: never;
+  cursor?: never;
+  zcode?: never;
+  doubao?: never;
+  agy?: never;
+  acp?: BridgeSessionAcpRuntimeState;
   general?: BridgeSessionGeneralState;
 }
 
@@ -262,6 +310,25 @@ export interface BridgeSessionDoubaoRuntimeState {
   deliveredCloudMessages?: { nativeSessionId: string; messages: Record<string, { turnId: string; text?: string; terminal?: boolean }> };
 }
 
+export interface BridgeSessionAgyRuntimeState {
+  sessionId?: string;
+  cwd?: string;
+  model?: string;
+  provider?: AgyProviderChoice;
+  mode?: AgyMode;
+  reasoningEffort?: AgyReasoningEffort;
+}
+
+export interface BridgeSessionAcpRuntimeState {
+  agentId?: string;
+  sessionId?: string;
+  cwd?: string;
+  model?: string;
+  provider?: AcpProviderChoice;
+  mode?: AcpDynamicMode;
+  reasoningEffort?: AcpDynamicReasoningEffort;
+}
+
 export interface BridgeSessionGeneralState {
   workingDirectory?: string;
   systemPrompt?: string;
@@ -280,6 +347,8 @@ export type BridgeSessionUpdate = Omit<Partial<BridgeSession>, 'runtime'> & {
 	    cursor?: Partial<BridgeSessionCursorRuntimeState>;
 	    zcode?: Partial<BridgeSessionZcodeRuntimeState>;
 	    doubao?: Partial<BridgeSessionDoubaoRuntimeState>;
+	    agy?: Partial<BridgeSessionAgyRuntimeState>;
+	    acp?: Partial<BridgeSessionAcpRuntimeState>;
 	    general?: Partial<BridgeSessionGeneralState>;
 	  };
 	};

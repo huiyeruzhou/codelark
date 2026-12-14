@@ -35,6 +35,9 @@ import {
   getSessionKimiSessionId,
   getSessionZcodeSessionId,
   getSessionDoubaoSessionId,
+  getSessionAgySessionId,
+  getSessionAcpAgentId,
+  getSessionAcpSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
 import type { ChannelChat, InboundMessage, OutboundAttachment, OutboundRichCard } from '../../domain/index.js';
@@ -60,6 +63,8 @@ import {
   resolveKimiRuntimeConfig,
   resolveZcodeRuntimeConfig,
   resolveDoubaoRuntimeConfig,
+  resolveAgyRuntimeConfig,
+  resolveAcpRuntimeConfig,
 } from '../session/support.js';
 import type { RuntimeAgent } from '../../domain/session.js';
 import {
@@ -124,6 +129,8 @@ function runtimeLabel(runtime: RuntimeAgent): string {
   if (runtime === 'cursor') return 'Cursor Agent';
   if (runtime === 'zcode') return 'ZCode';
   if (runtime === 'doubao') return 'Doubao';
+  if (runtime === 'agy') return 'Antigravity';
+  if (runtime === 'acp') return 'ACP';
   return 'Codex';
 }
 
@@ -133,11 +140,13 @@ function runtimeIdentityFieldName(runtime: RuntimeAgent): string {
   if (runtime === 'cursor') return 'cursor_session_id';
   if (runtime === 'zcode') return 'zcode_session_id';
   if (runtime === 'doubao') return 'doubao_session_id';
+  if (runtime === 'agy') return 'agy_session_id';
+  if (runtime === 'acp') return 'acp_session_id';
   return 'codex_thread_id';
 }
 
 function runtimeIdentityMissingLabel(runtime: RuntimeAgent): string {
-  if (runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao') return `${runtimeLabel(runtime)} session id 未绑定`;
+  if (runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao' || runtime === 'agy' || runtime === 'acp') return `${runtimeLabel(runtime)} session id 未绑定`;
   return 'Codex thread id 未绑定';
 }
 
@@ -182,6 +191,25 @@ function currentRuntimeFields(
       [currentRuntimeFieldLabel('doubao', 'doubaoProvider'), doubaoConfig.provider],
       [currentRuntimeFieldLabel('doubao', 'doubaoMode'), doubaoConfig.mode],
       [currentRuntimeFieldLabel('doubao', 'doubaoReasoningEffort'), doubaoConfig.reasoningEffort || 'default'],
+    ];
+  }
+  if (runtime === 'agy') {
+    const agyConfig = resolveAgyRuntimeConfig(session, binding);
+    return [
+      [currentRuntimeFieldLabel('agy', 'agyDefaultModel'), agyConfig.model || session.runtime?.agy?.model || 'default'],
+      [currentRuntimeFieldLabel('agy', 'agyProvider'), agyConfig.provider],
+      [currentRuntimeFieldLabel('agy', 'agyMode'), agyConfig.mode],
+      [currentRuntimeFieldLabel('agy', 'agyReasoningEffort'), agyConfig.reasoningEffort || 'default'],
+    ];
+  }
+  if (runtime === 'acp') {
+    const acpConfig = resolveAcpRuntimeConfig(session, binding);
+    return [
+      [currentRuntimeFieldLabel('acp', 'acpAgentId'), acpConfig.agentId || '-'],
+      [currentRuntimeFieldLabel('acp', 'acpDefaultModel'), acpConfig.model || session.runtime?.acp?.model || 'default'],
+      [currentRuntimeFieldLabel('acp', 'acpProvider'), acpConfig.provider],
+      [currentRuntimeFieldLabel('acp', 'acpMode'), acpConfig.mode || 'default'],
+      [currentRuntimeFieldLabel('acp', 'acpReasoningEffort'), acpConfig.reasoningEffort || 'default'],
     ];
   }
   if (runtime === 'claude') {
@@ -287,7 +315,12 @@ function buildHistoryMessagesRichCard(
 function filterHistoryMessagesForRuntime(
   messages: Array<{ role: string; content: string }>,
   runtime: RuntimeAgent | undefined,
+  fromTranscript = true,
 ): Array<{ role: string; content: string }> {
+  if (runtime === 'agy' || runtime === 'acp') {
+    if (!fromTranscript) return messages;
+    return messages.filter((message) => message.role !== 'user');
+  }
   if (runtime !== 'claude' && runtime !== 'kimi' && runtime !== 'cursor' && runtime !== 'zcode' && runtime !== 'doubao') return messages;
   return messages.filter((message) => message.role !== 'user');
 }
@@ -365,6 +398,9 @@ export function handleCurrentCommand(options: {
   const cursorSessionId = getSessionCursorSessionId(session) || '';
   const zcodeSessionId = getSessionZcodeSessionId(session) || '';
   const doubaoSessionId = getSessionDoubaoSessionId(session) || '';
+  const agySessionId = getSessionAgySessionId(session) || '';
+  const acpAgentId = getSessionAcpAgentId(session) || '';
+  const acpSessionId = getSessionAcpSessionId(session) || '';
   const localRuntimeThreadId = activeRuntime === 'kimi'
     ? kimiSessionId
     : activeRuntime === 'claude'
@@ -375,6 +411,10 @@ export function handleCurrentCommand(options: {
           ? zcodeSessionId
           : activeRuntime === 'doubao'
             ? doubaoSessionId
+            : activeRuntime === 'agy'
+              ? agySessionId
+              : activeRuntime === 'acp'
+                ? acpSessionId
         : localCodexThreadId;
   const threadInfo = options.threadDisplay.binding(displayBinding);
   const codexTitle = getSessionCodexTitle(session)
@@ -411,6 +451,15 @@ export function handleCurrentCommand(options: {
         : activeRuntime === 'doubao'
         ? [
           ['doubao_session_id', doubaoSessionId || '-'] as [string, string],
+        ]
+        : activeRuntime === 'agy'
+        ? [
+          ['agy_session_id', agySessionId || '-'] as [string, string],
+        ]
+        : activeRuntime === 'acp'
+        ? [
+          ['acp_agent_id', acpAgentId || '-'] as [string, string],
+          ['acp_session_id', acpSessionId || '-'] as [string, string],
         ]
         : [
           ['codex_title', codexTitle || '-'] as [string, string],
@@ -463,6 +512,9 @@ export function buildCurrentCommandRichCard(options: {
   const cursorSessionId = getSessionCursorSessionId(session) || '';
   const zcodeSessionId = getSessionZcodeSessionId(session) || '';
   const doubaoSessionId = getSessionDoubaoSessionId(session) || '';
+  const agySessionId = getSessionAgySessionId(session) || '';
+  const acpAgentId = getSessionAcpAgentId(session) || '';
+  const acpSessionId = getSessionAcpSessionId(session) || '';
   const runtimeThreadId = activeRuntime === 'kimi'
     ? kimiSessionId
     : activeRuntime === 'claude'
@@ -473,6 +525,10 @@ export function buildCurrentCommandRichCard(options: {
           ? zcodeSessionId
           : activeRuntime === 'doubao'
             ? doubaoSessionId
+            : activeRuntime === 'agy'
+              ? agySessionId
+              : activeRuntime === 'acp'
+                ? acpSessionId
           : codexThreadId;
   const threadInfo = options.threadDisplay.binding(displayBinding);
   const codexTitle = getSessionCodexTitle(session)
@@ -480,7 +536,12 @@ export function buildCurrentCommandRichCard(options: {
     || '';
   const sessionName = session.name?.trim() ? stripLegacySessionPrefix(session.name) : '';
   const configService = createConfigService({ migrate: false });
-  const configScope = { kind: 'session' as const, sessionId: commonSection ? session.id : mappedRuntimeSessionId(options.store, binding, configSection) || session.id };
+  const configScope = {
+    kind: 'session' as const,
+    sessionId: commonSection
+      ? session.id
+      : mappedRuntimeSessionId(options.store, binding, configSection, configSection === 'acp' ? acpAgentId || undefined : undefined) || session.id,
+  };
   const runtimeConfig = configService.snapshot(configScope).config;
   const configDefinitions = commonSection
     ? currentSessionCommonSettingDefinitions().filter((definition) => !binding.feishuTopic || definition.key !== 'requireMention')
@@ -514,6 +575,8 @@ export function buildCurrentCommandRichCard(options: {
       { text: 'Cursor Agent', callbackData: buildCommandCallbackData('/current-runtime cursor') },
       { text: 'ZCode', callbackData: buildCommandCallbackData('/current-runtime zcode') },
       { text: 'Doubao', callbackData: buildCommandCallbackData('/current-runtime doubao') },
+      { text: 'Antigravity (agy)', callbackData: buildCommandCallbackData('/current-runtime agy') },
+      { text: 'ACP 框架', callbackData: buildCommandCallbackData('/current-runtime acp') },
     ],
   };
   return {
@@ -677,6 +740,7 @@ export async function handleHistoryCommand(options: {
   const messages = filterHistoryMessagesForRuntime(
     transcriptMessages.length > 0 ? transcriptMessages : storedMessages,
     sessionTranscript?.transcript.runtime || getSessionActiveRuntime(session),
+    transcriptMessages.length > 0,
   );
   if (messages.length === 0) {
     return '当前会话还没有历史消息。';

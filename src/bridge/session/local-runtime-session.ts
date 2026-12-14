@@ -2,6 +2,7 @@ import type { RuntimeAgent } from '../../domain/session.js';
 
 export interface LocalRuntimeSessionSummary {
   runtime: RuntimeAgent;
+  acpAgentId?: string;
   threadId: string;
   filePath: string;
   cwd: string;

@@ -3,7 +3,7 @@ import { getConfigPath, setConfigPath } from '../../../configuration/path-access
 import { createConfigService } from '../../../configuration/service.js';
 import type { ConfigPatch, ConfigV2 } from '../../../configuration/schema.js';
 import type { BridgeSession, BridgeStore, ChannelChat, RuntimeAgent } from '../../../domain/index.js';
-import { getSessionActiveRuntime, getSessionSystemPrompt } from '../../../domain/session-runtime.js';
+import { getSessionAcpAgentId, getSessionActiveRuntime, getSessionSystemPrompt } from '../../../domain/session-runtime.js';
 import { scopedConfigForRuntime } from '../support.js';
 
 /** 只投影 session 可写配置；不携带 thread、endpoint、任务或健康状态。 */
@@ -47,11 +47,20 @@ export function inheritSessionConfiguration(options: {
     }, { touch: false });
     store.updateSessionProviderId(newSession.id, sourceSession.provider_id || '');
   }
+  const acpAgentId = activeRuntime === 'acp' ? getSessionAcpAgentId(sourceSession || newSession) : undefined;
+  const previousIds = options.preserveOtherRuntimeBindings ? sourceBinding?.runtimeBridgeSessionIds : undefined;
   store.updateChannelChat(newBinding.id, {
-    runtimeBridgeSessionIds: {
-      ...(options.preserveOtherRuntimeBindings ? sourceBinding?.runtimeBridgeSessionIds : {}),
-      [activeRuntime]: newBinding.bridgeSessionId,
-    },
+    runtimeBridgeSessionIds: activeRuntime === 'acp'
+      ? {
+          ...previousIds,
+          ...(acpAgentId
+            ? { acpAgents: { ...(previousIds?.acpAgents || {}), [acpAgentId]: newBinding.bridgeSessionId } }
+            : {}),
+        }
+      : {
+          ...previousIds,
+          [activeRuntime]: newBinding.bridgeSessionId,
+        },
   });
   return store.getChannelChat(newBinding.channelType, newBinding.chatId) || newBinding;
 }

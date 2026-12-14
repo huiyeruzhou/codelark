@@ -10,7 +10,7 @@ export interface MirrorRegistryBinding {
 
 export interface MirrorRegistrySession {
   runtime?: {
-    activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+    activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
     codex?: {
       threadId?: string | null;
     };

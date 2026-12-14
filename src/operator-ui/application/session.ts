@@ -21,6 +21,7 @@ import {
   type SessionTranscriptHistoryEntry,
 } from '../../bridge/session/transcript-source.js';
 import {
+  getSessionAcpAgentId,
   getSessionActiveRuntime,
   getSessionCodexTitle,
   getSessionCursorNativeProvider,
@@ -43,12 +44,14 @@ import {
   defaultUiSessionCursorSource,
   defaultUiSessionZcodeSource,
   defaultUiSessionDoubaoSource,
+  defaultUiSessionAgySource,
   type UiSessionCodexSource,
   type UiSessionClaudeSource,
   type UiSessionKimiSource,
   type UiSessionCursorSource,
   type UiSessionZcodeSource,
   type UiSessionDoubaoSource,
+  type UiSessionAgySource,
   type UiSessionRuntimeSource,
 } from './session-source.js';
 
@@ -68,6 +71,8 @@ export interface UiSessionIdentity {
   zcodeCwd?: string;
   doubaoSessionId?: string;
   doubaoCwd?: string;
+  agySessionId?: string;
+  agyCwd?: string;
 }
 
 export interface UiSessionHistoryMessage {
@@ -183,6 +188,10 @@ function applySessionConfigToml(bridgeSessionId: string, payload: Record<string,
           ? 'zcode'
           : payload.activeRuntime === 'doubao'
             ? 'doubao'
+            : payload.activeRuntime === 'agy'
+              ? 'agy'
+              : payload.activeRuntime === 'acp'
+                ? 'acp'
           : 'codex';
   if (typeof payload.workingDirectory === 'string') {
     const workspace = payload.workingDirectory.trim() || process.cwd();
@@ -376,6 +385,101 @@ function applySessionConfigToml(bridgeSessionId: string, payload: Record<string,
     return;
   }
 
+  if (activeRuntime === 'agy') {
+    if (typeof payload.agyModel === 'string') {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.agy.model',
+        payload.agyModel.trim(),
+        (model) => ({ runtime: { agy: { model } } }),
+      );
+    }
+    if (payload.agyProvider === 'acp' || payload.agyProvider === '') {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.agy.provider',
+        payload.agyProvider,
+        (provider) => ({ runtime: { agy: { provider } } }),
+      );
+    }
+    if (
+      payload.agyMode === 'normal'
+      || payload.agyMode === 'accept-edits'
+      || payload.agyMode === 'auto'
+      || payload.agyMode === 'plan'
+      || payload.agyMode === 'yolo'
+      || payload.agyMode === ''
+    ) {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.agy.mode',
+        payload.agyMode,
+        (mode) => ({ runtime: { agy: { mode } } }),
+      );
+    }
+    if (
+      payload.agyReasoningEffort === 'none'
+      || payload.agyReasoningEffort === 'low'
+      || payload.agyReasoningEffort === 'medium'
+      || payload.agyReasoningEffort === 'high'
+      || payload.agyReasoningEffort === 'xhigh'
+      || payload.agyReasoningEffort === 'max'
+      || payload.agyReasoningEffort === ''
+    ) {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.agy.reasoningEffort',
+        payload.agyReasoningEffort,
+        (reasoningEffort) => ({ runtime: { agy: { reasoningEffort } } }),
+      );
+    }
+    return;
+  }
+
+  if (activeRuntime === 'acp') {
+    if (typeof payload.acpAgentId === 'string') {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.acp.agentId',
+        payload.acpAgentId.trim(),
+        (agentId) => ({ runtime: { acp: { agentId } } }),
+      );
+    }
+    if (typeof payload.acpModel === 'string') {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.acp.model',
+        payload.acpModel.trim(),
+        (model) => ({ runtime: { acp: { model } } }),
+      );
+    }
+    if (payload.acpProvider === 'acp' || payload.acpProvider === '') {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.acp.provider',
+        payload.acpProvider,
+        (provider) => ({ runtime: { acp: { provider } } }),
+      );
+    }
+    if (typeof payload.acpMode === 'string') {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.acp.mode',
+        payload.acpMode.trim(),
+        (mode) => ({ runtime: { acp: { mode } } }),
+      );
+    }
+    if (typeof payload.acpReasoningEffort === 'string') {
+      setOrUnsetSessionConfig(
+        bridgeSessionId,
+        'runtime.acp.reasoningEffort',
+        payload.acpReasoningEffort.trim(),
+        (reasoningEffort) => ({ runtime: { acp: { reasoningEffort } } }),
+      );
+    }
+    return;
+  }
+
   if (typeof payload.model === 'string') {
     setOrUnsetSessionConfig(
       bridgeSessionId,
@@ -485,6 +589,10 @@ function sanitizeSessionConfig(payload: Record<string, unknown>): BridgeSessionU
           ? 'zcode'
           : payload.activeRuntime === 'doubao'
             ? 'doubao'
+            : payload.activeRuntime === 'agy'
+              ? 'agy'
+              : payload.activeRuntime === 'acp'
+                ? 'acp'
         : 'codex';
   if (typeof payload.name === 'string') {
     updates.name = payload.name.trim() || undefined;
@@ -530,6 +638,15 @@ function sessionConfigPayload(session: BridgeSession) {
     doubaoProvider: getSessionConfigTomlOverride<string>(session, 'runtime.doubao.provider') || '',
     doubaoMode: getSessionConfigTomlOverride<string>(session, 'runtime.doubao.mode') || '',
     doubaoReasoningEffort: getSessionConfigTomlOverride<string>(session, 'runtime.doubao.reasoningEffort') || '',
+    agyModel: getSessionConfigTomlOverride<string>(session, 'runtime.agy.model') || '',
+    agyProvider: getSessionConfigTomlOverride<string>(session, 'runtime.agy.provider') || '',
+    agyMode: getSessionConfigTomlOverride<string>(session, 'runtime.agy.mode') || '',
+    agyReasoningEffort: getSessionConfigTomlOverride<string>(session, 'runtime.agy.reasoningEffort') || '',
+    acpAgentId: getSessionConfigTomlOverride<string>(session, 'runtime.acp.agentId') || getSessionAcpAgentId(session) || '',
+    acpModel: getSessionConfigTomlOverride<string>(session, 'runtime.acp.model') || '',
+    acpProvider: getSessionConfigTomlOverride<string>(session, 'runtime.acp.provider') || '',
+    acpMode: getSessionConfigTomlOverride<string>(session, 'runtime.acp.mode') || '',
+    acpReasoningEffort: getSessionConfigTomlOverride<string>(session, 'runtime.acp.reasoningEffort') || '',
   };
 }
 
@@ -542,14 +659,15 @@ export class UiSessionApplication {
     private readonly cursorSource: UiSessionCursorSource = defaultUiSessionCursorSource,
     private readonly zcodeSource: UiSessionZcodeSource = defaultUiSessionZcodeSource,
     private readonly doubaoSource: UiSessionDoubaoSource = defaultUiSessionDoubaoSource,
+    private readonly agySource: UiSessionAgySource = defaultUiSessionAgySource,
   ) {}
 
   private createRuntimeSource(): UiSessionRuntimeSource {
-    return createUiSessionRuntimeSource(this.codexSource, this.claudeSource, this.kimiSource, this.cursorSource, this.zcodeSource, this.doubaoSource);
+    return createUiSessionRuntimeSource(this.codexSource, this.claudeSource, this.kimiSource, this.cursorSource, this.zcodeSource, this.doubaoSource, this.agySource);
   }
 
   private createSessionRegistry() {
-    return createUiSessionRegistry(this.store, this.codexSource, this.claudeSource, this.kimiSource, this.cursorSource, this.zcodeSource, this.doubaoSource);
+    return createUiSessionRegistry(this.store, this.codexSource, this.claudeSource, this.kimiSource, this.cursorSource, this.zcodeSource, this.doubaoSource, this.agySource);
   }
 
   listSessions(limit?: number): UiSessionListPayload {
@@ -678,6 +796,17 @@ export class UiSessionApplication {
       };
     }
 
+    if (identity.agySessionId && identity.agyCwd) {
+      const runtimeSource = this.createRuntimeSource();
+      const summary = runtimeSessionToSummary(runtimeSource, this.store, 'agy', identity.agySessionId, identity.agyCwd);
+      if (!summary) throw new Error('指定的 Antigravity 会话不存在。');
+      return {
+        session: summary,
+        source: 'agy',
+        messages: uiRuntimeHistoryMessages(runtimeSource, 'agy', identity.agySessionId, identity.agyCwd),
+      };
+    }
+
     throw new Error('不支持的会话目标。');
   }
 
@@ -740,6 +869,15 @@ export class UiSessionApplication {
     };
   }
 
+  importAgyThread(agySessionId: string, cwd: string) {
+    const session = this.createSessionRegistry().materializeAgyThread(agySessionId, cwd);
+    return {
+      bridgeSessionId: session.id,
+      session: bridgeSessionToSummary(session),
+      config: sessionConfigPayload(session),
+    };
+  }
+
   renameSession(identity: UiSessionIdentity, name: string | undefined) {
     const registry = this.createSessionRegistry();
     const updated = identity.bridgeSessionId
@@ -754,6 +892,8 @@ export class UiSessionApplication {
               ? registry.renameCursorThread(identity.cursorSessionId, identity.cursorCwd, name)
               : identity.doubaoSessionId && identity.doubaoCwd
                 ? registry.renameDoubaoThread(identity.doubaoSessionId, identity.doubaoCwd, name)
+                : identity.agySessionId && identity.agyCwd
+                  ? registry.renameAgyThread(identity.agySessionId, identity.agyCwd, name)
               : registry.renameZcodeThread(identity.zcodeSessionId!, identity.zcodeCwd!, name);
     return sessionConfigPayload(updated);
   }
@@ -852,6 +992,14 @@ export class UiSessionApplication {
       const summary = runtimeSessionToSummary(runtimeSource, this.store, 'doubao', identity.doubaoSessionId, identity.doubaoCwd);
       if (!summary) throw new Error('指定的 Doubao 会话不存在。');
       const result = this.createSessionRegistry().archiveDoubaoThread(identity.doubaoSessionId, identity.doubaoCwd);
+      return { deleted: summary, deletedBridgeSessionIds: result.deletedBridgeSessionIds };
+    }
+
+    if (identity.agySessionId && identity.agyCwd) {
+      const runtimeSource = this.createRuntimeSource();
+      const summary = runtimeSessionToSummary(runtimeSource, this.store, 'agy', identity.agySessionId, identity.agyCwd);
+      if (!summary) throw new Error('指定的 Antigravity 会话不存在。');
+      const result = this.createSessionRegistry().archiveAgyThread(identity.agySessionId, identity.agyCwd);
       return { deleted: summary, deletedBridgeSessionIds: result.deletedBridgeSessionIds };
     }
 

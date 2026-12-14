@@ -26,7 +26,15 @@ export function classifyInteractiveTurn(
 ): BridgeTurnClassification {
   const sessionId = session?.id || binding.bridgeSessionId;
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') {
+  if (
+    activeRuntime === 'claude'
+    || activeRuntime === 'kimi'
+    || activeRuntime === 'cursor'
+    || activeRuntime === 'zcode'
+    || activeRuntime === 'doubao'
+    || activeRuntime === 'agy'
+    || activeRuntime === 'acp'
+  ) {
     return {
       kind: 'im_sdk',
       sessionId,
@@ -40,7 +48,11 @@ export function classifyInteractiveTurn(
             ? 'runtime_zcode'
             : activeRuntime === 'doubao'
               ? 'runtime_doubao'
-              : 'runtime_claude',
+              : activeRuntime === 'agy'
+                ? 'runtime_agy'
+                : activeRuntime === 'acp'
+                  ? 'runtime_acp'
+                  : 'runtime_claude',
     };
   }
   const codexThreadId = getCodexThreadId(session, binding);

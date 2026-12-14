@@ -8,7 +8,7 @@ export type BridgeTurnKind =
 export type BridgeTurnOrigin = 'im' | 'codex';
 export type BridgeTurnProgressSource = 'sdk_stream' | 'codex_jsonl' | 'claude_jsonl' | 'kimi_jsonl' | 'cursor_jsonl' | 'zcode_sqlite';
 export type BridgeTurnFinalSource = 'sdk_result' | 'codex_task_complete' | 'claude_task_complete' | 'kimi_task_complete' | 'cursor_task_complete' | 'zcode_task_complete';
-export type BridgeTurnRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+export type BridgeTurnRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 
 export interface ActiveBridgeTurn {
   id: string;
@@ -38,6 +38,8 @@ export interface BridgeTurnClassification {
     | 'runtime_cursor'
     | 'runtime_zcode'
     | 'runtime_doubao'
+    | 'runtime_agy'
+    | 'runtime_acp'
     | 'bridge_thread'
     | 'new_bridge_thread';
 }

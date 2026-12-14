@@ -73,6 +73,17 @@
             "doubao": {
               "type": "string",
               "minLength": 1
+            },
+            "agy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "acpAgents": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           },
           "additionalProperties": false

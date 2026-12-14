@@ -103,6 +103,8 @@ function buildRuntimeSelect(
       { text: 'Cursor', callbackData: buildCommandCallbackData(`/t cursor${suffix}`) },
       { text: 'ZCode', callbackData: buildCommandCallbackData(`/t zcode${suffix}`) },
       { text: 'Doubao', callbackData: buildCommandCallbackData(`/t doubao${suffix}`) },
+      { text: 'Antigravity', callbackData: buildCommandCallbackData(`/t agy${suffix}`) },
+      { text: 'ACP', callbackData: buildCommandCallbackData(`/t acp${suffix}`) },
     ],
   };
 }
@@ -113,6 +115,8 @@ function localRuntimeOf(session: LocalRuntimeSessionSummary): LocalSessionListRu
   if (session.runtime === 'cursor') return 'cursor';
   if (session.runtime === 'zcode') return 'zcode';
   if (session.runtime === 'doubao') return 'doubao';
+  if (session.runtime === 'agy') return 'agy';
+  if (session.runtime === 'acp') return 'acp';
   return 'codex';
 }
 
@@ -122,19 +126,33 @@ function formatLocalRuntimeCreator(session: LocalRuntimeSessionSummary): string 
   if (localRuntimeOf(session) === 'cursor') return 'Cursor Agent';
   if (localRuntimeOf(session) === 'zcode') return 'ZCode';
   if (localRuntimeOf(session) === 'doubao') return 'Doubao';
+  if (localRuntimeOf(session) === 'agy') return 'Antigravity CLI';
+  if (localRuntimeOf(session) === 'acp') return session.originator || session.acpAgentId || 'ACP';
   return formatCreatorBadge(resolveCreatorKind({
     source: session.source,
     originator: session.originator,
   })).label;
 }
 
-function formatLocalThreadListTitle(codexCount: number, claudeCount: number, kimiCount: number, cursorCount: number, zcodeCount: number, doubaoCount: number, bridgeCount: number): string {
+function formatLocalThreadListTitle(
+  codexCount: number,
+  claudeCount: number,
+  kimiCount: number,
+  cursorCount: number,
+  zcodeCount: number,
+  doubaoCount: number,
+  bridgeCount: number,
+  agyCount = 0,
+  acpCount = 0,
+): string {
   const parts = [`Codex${codexCount}`];
   if (claudeCount > 0) parts.push(`Claude${claudeCount}`);
   if (kimiCount > 0) parts.push(`Kimi${kimiCount}`);
   if (cursorCount > 0) parts.push(`Cursor${cursorCount}`);
   if (zcodeCount > 0) parts.push(`ZCode${zcodeCount}`);
   if (doubaoCount > 0) parts.push(`Doubao${doubaoCount}`);
+  if (agyCount > 0) parts.push(`Antigravity${agyCount}`);
+  if (acpCount > 0) parts.push(`ACP${acpCount}`);
   if (bridgeCount > 0) parts.push(`Bridge${bridgeCount}`);
   return `本地会话（${parts.join(' + ')}）`;
 }
@@ -554,7 +572,7 @@ function buildRuntimeThreadSelect(
       };
     });
   if (options.length === 0) return null;
-  const runtimeLabel = runtime === 'claude' ? 'Claude Code' : runtime === 'kimi' ? 'Kimi Code' : runtime === 'cursor' ? 'Cursor Agent' : runtime === 'zcode' ? 'ZCode' : runtime === 'doubao' ? 'Doubao' : 'Codex';
+  const runtimeLabel = runtime === 'claude' ? 'Claude Code' : runtime === 'kimi' ? 'Kimi Code' : runtime === 'cursor' ? 'Cursor Agent' : runtime === 'zcode' ? 'ZCode' : runtime === 'doubao' ? 'Doubao' : runtime === 'agy' ? 'Antigravity' : runtime === 'acp' ? 'ACP' : 'Codex';
   return {
     id: `${runtime}_select`,
     placeholder: `选择 ${runtimeLabel} 会话`,
@@ -576,7 +594,7 @@ function buildRuntimeThreadTableBlock(
     .filter(({ item }) => item.kind === 'local' && localRuntimeOf(item.local) === runtime)
     .map(({ row }) => row);
   const select = buildRuntimeThreadSelect(runtime, items, selectedCallbackData);
-  const label = runtime === 'claude' ? 'Claude Code' : runtime === 'kimi' ? 'Kimi Code' : runtime === 'cursor' ? 'Cursor Agent' : runtime === 'zcode' ? 'ZCode' : runtime === 'doubao' ? 'Doubao' : 'Codex';
+  const label = runtime === 'claude' ? 'Claude Code' : runtime === 'kimi' ? 'Kimi Code' : runtime === 'cursor' ? 'Cursor Agent' : runtime === 'zcode' ? 'ZCode' : runtime === 'doubao' ? 'Doubao' : runtime === 'agy' ? 'Antigravity' : runtime === 'acp' ? 'ACP' : 'Codex';
   const refreshCommand = showAll
     ? `/t ${runtime} n ${limit || MAX_LOCAL_SESSION_LIST_LIMIT}`
     : limit && limit !== DEFAULT_LOCAL_SESSION_LIST_LIMIT
@@ -667,7 +685,9 @@ export function buildLocalRuntimeSessionsCommandResponse(
   const cursorCount = localSessions.filter((session) => localRuntimeOf(session) === 'cursor').length;
   const zcodeCount = localSessions.filter((session) => localRuntimeOf(session) === 'zcode').length;
   const doubaoCount = localSessions.filter((session) => localRuntimeOf(session) === 'doubao').length;
-  const title = formatLocalThreadListTitle(codexCount, claudeCount, kimiCount, cursorCount, zcodeCount, doubaoCount, 0);
+  const agyCount = localSessions.filter((session) => localRuntimeOf(session) === 'agy').length;
+  const acpCount = localSessions.filter((session) => localRuntimeOf(session) === 'acp').length;
+  const title = formatLocalThreadListTitle(codexCount, claudeCount, kimiCount, cursorCount, zcodeCount, doubaoCount, 0, agyCount, acpCount);
   const limitNotice = buildLocalRuntimeSessionLimitNotice(actualCount, limit);
   const globalItems = buildGlobalThreadList(localSessions, []);
   return buildThreadCommandTableResponse(
@@ -721,6 +741,10 @@ export function buildLocalRuntimeSessionsCommandCard(
           ? 'zcode'
           : options.activeRuntime === 'doubao'
             ? 'doubao'
+            : options.activeRuntime === 'agy'
+              ? 'agy'
+              : options.activeRuntime === 'acp'
+                ? 'acp'
       : 'codex';
   const card: OutboundRichCard = {
     title: '',

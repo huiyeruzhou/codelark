@@ -81,11 +81,14 @@ import { mergePatch } from '../../configuration/merge.js';
 import type { ConfigPatch } from '../../configuration/schema.js';
 import type { ConfigPath } from '../../configuration/fields.js';
 import { resolveCursorRuntimeConfig, resolveEffectiveRuntimeProvider, resolveSessionWorkingDirectoryPath, scopedConfigForRuntime } from '../session/support.js';
-import { getSessionActiveRuntime, getSessionCursorNativeProvider, getSessionWorkingDirectory, setSessionCursorProviderUpdate } from '../../domain/session-runtime.js';
+import { getSessionActiveRuntime, getSessionAcpAgentId, getSessionCursorNativeProvider, getSessionWorkingDirectory, setSessionCursorProviderUpdate } from '../../domain/session-runtime.js';
 import { listCursorAvailableModels } from '../../runtime/cursor/models.js';
 import { syncCursorAcpForce } from '../../runtime/cursor/acp-provider.js';
 import { listDoubaoModels } from '../../runtime/doubao/models.js';
 import { syncDoubaoAcpMode } from '../../runtime/doubao/acp-provider.js';
+import { listAgyModels } from '../../runtime/agy/models.js';
+import { syncAgyAcpMode } from '../../runtime/agy/acp-provider.js';
+import { syncGenericAcpApprovalPolicy } from '../../runtime/acp/generic-provider.js';
 import {
   attachCursorDesktopModelNotice,
   attachCursorModelPickerControls,
@@ -97,6 +100,11 @@ import {
   attachDoubaoModelPickerControls,
   sessionDoubaoModelOverride,
 } from './doubao-model-picker.js';
+import {
+  attachAgyModelPickerControls,
+  sessionAgyModelOverride,
+} from './agy-model-picker.js';
+import { handleAcpCommand } from './acp.js';
 import { resolveCursorCapabilities } from '../session/cursor-transport.js';
 import {
   handleEveryCommand,
@@ -284,6 +292,25 @@ async function buildCurrentCommandRichCardWithCursorModels(
   const session = options.store.getSession(options.binding.bridgeSessionId);
   if (!session) return card;
   const section = options.configSection || options.previewRuntime || getSessionActiveRuntime(session) || 'codex';
+  if (section === 'agy') {
+    const targetId = mappedRuntimeSessionId(options.store, options.binding, 'agy') || session.id;
+    try {
+      const models = await listAgyModels();
+      if (models.length === 0) return card;
+      return attachAgyModelPickerControls({
+        card,
+        models,
+        target: 'session',
+        selectedModelId: sessionAgyModelOverride(targetId),
+        scopeSessionId: session.id,
+        configuredLabel: '当前会话配置',
+        controlIdPrefix: 'current_agy',
+        targetRuntime: 'agy',
+      }).card;
+    } catch {
+      return card;
+    }
+  }
   if (section === 'doubao') {
     const targetId = mappedRuntimeSessionId(options.store, options.binding, 'doubao') || session.id;
     try {
@@ -338,6 +365,23 @@ async function buildSetCommandRichCardWithCursorModels(
   requestedPage?: number,
 ): Promise<OutboundRichCard> {
   const card = buildSetCommandRichCard(selectedGroup, address);
+  if (selectedGroup === 'runtime.agy') {
+    try {
+      const models = await listAgyModels();
+      if (models.length === 0) return card;
+      const configured = createConfigService({ migrate: false }).snapshot({ kind: 'global' }).config.runtime.agy.model.trim() || undefined;
+      return attachAgyModelPickerControls({
+        card,
+        models,
+        target: 'global',
+        selectedModelId: configured,
+        configuredLabel: '全局默认配置',
+        controlIdPrefix: 'set_agy',
+      }).card;
+    } catch {
+      return card;
+    }
+  }
   if (selectedGroup === 'runtime.doubao') {
     try {
       const models = await listDoubaoModels();
@@ -593,6 +637,24 @@ async function handleCurrentConfigFormCommand(options: {
   }
   const refreshedBinding = options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId) || binding;
   const savedSession = options.store.getSession(refreshedBinding.bridgeSessionId) || session;
+  const savedRuntime = getSessionActiveRuntime(savedSession);
+  if (savedRuntime === 'agy' && (updatedSettings.some((d) => d.key === 'agyMode') || fallbackSettings.some((d) => d.key === 'agyMode'))) {
+    const nextAgyMode = currentConfig.runtime.agy.mode;
+    await syncAgyAcpMode(savedSession.id, nextAgyMode).catch(() => {});
+  } else if (savedRuntime === 'acp' && (updatedSettings.some((d) => d.key === 'acpMode') || fallbackSettings.some((d) => d.key === 'acpMode'))) {
+    const acpAgentId = getSessionAcpAgentId(savedSession);
+    if (acpAgentId) {
+      const nextAcpMode = (currentConfig.runtime.acp.mode || '').trim().toLowerCase();
+      const nextPolicy = nextAcpMode === 'yolo' || nextAcpMode === 'auto_allow' || nextAcpMode === 'bypass_permissions'
+        ? 'auto_allow'
+        : nextAcpMode === 'normal' || nextAcpMode === 'prompt'
+          ? 'prompt'
+          : undefined;
+      if (nextPolicy) {
+        await syncGenericAcpApprovalPolicy(acpAgentId, savedSession.id, nextPolicy).catch(() => {});
+      }
+    }
+  }
   return {
     response: responses.length > 0 || updatedSettings.length > 0 || fallbackSettings.length > 0
       ? [
@@ -633,7 +695,7 @@ async function handleCurrentRuntimeCommand(options: {
   if (cursorPage.invalid) return { response: 'Cursor 模型分页参数无效，请重新打开配置卡。' };
   const section = parseCurrentConfigSectionArg(cursorPage.args);
   if (!section) {
-    return { response: '请选择有效配置分栏：common、codex、claude、kimi、cursor、zcode 或 doubao。' };
+    return { response: '请选择有效配置分栏：common、codex、claude、kimi、cursor、zcode、doubao、agy 或 acp。' };
   }
 
   const session = options.store.getSession(binding.bridgeSessionId);
@@ -648,7 +710,7 @@ async function handleCurrentRuntimeCommand(options: {
   };
 }
 
-function parseCurrentRuntimeArg(args: string): 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | undefined {
+function parseCurrentRuntimeArg(args: string): 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp' | undefined {
   const section = parseCurrentConfigSectionArg(args);
   return section === 'common' ? undefined : section;
 }
@@ -656,7 +718,7 @@ function parseCurrentRuntimeArg(args: string): 'codex' | 'claude' | 'kimi' | 'cu
 function parseCurrentConfigSectionArg(args: string): CurrentSessionConfigSection | undefined {
   const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const runtime = parts[0] === 'runtime' ? parts[1] : parts[0];
-  return runtime === 'common' || runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao'
+  return runtime === 'common' || runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao' || runtime === 'agy' || runtime === 'acp'
     ? runtime
     : undefined;
 }
@@ -938,17 +1000,40 @@ export async function handleBridgeCommand(
       const modeToken = args.trim().toLowerCase();
       const requestedMode = command === '/yolo'
         ? modeToken === '' || modeToken === 'on' ? 'yolo' : modeToken === 'off' ? 'normal' : undefined
-        : ['normal', 'plan', 'yolo'].includes(modeToken) ? modeToken as 'normal' | 'plan' | 'yolo' : undefined;
+        : ['normal', 'plan', 'yolo', 'accept-edits', 'auto'].includes(modeToken) ? modeToken as 'normal' | 'plan' | 'yolo' | 'accept-edits' | 'auto' : undefined;
       const binding = currentBinding || router.resolve(msg.address);
       const liveSession = store.getSession(binding.bridgeSessionId);
       const activeRuntime = getSessionActiveRuntime(liveSession);
-      if (requestedMode && activeRuntime === 'doubao') {
+      if (requestedMode && activeRuntime === 'doubao' && (requestedMode === 'normal' || requestedMode === 'plan' || requestedMode === 'yolo')) {
         try {
           const applied = await syncDoubaoAcpMode(binding.bridgeSessionId, requestedMode);
           if (applied === 'active') response += '\n\n当前轮权限策略已同步，原任务继续执行；已有审批随 yolo 放行，无需重启。';
           else if (applied === 'idle') response += '\n\n当前原生会话权限已同步。';
         } catch (error) {
           response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
+        }
+      } else if (requestedMode && activeRuntime === 'agy') {
+        try {
+          const applied = await syncAgyAcpMode(binding.bridgeSessionId, requestedMode);
+          if (applied === 'active') response += '\n\n当前轮权限策略已同步，原任务继续执行；已有审批随 yolo 放行，无需重启。';
+          else if (applied === 'idle') response += '\n\n当前原生会话模式已同步。';
+        } catch (error) {
+          response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
+        }
+      } else if ((requestedMode === 'yolo' || requestedMode === 'normal' || modeToken === 'auto_allow') && activeRuntime === 'acp') {
+        const agentId = getSessionAcpAgentId(liveSession);
+        if (agentId) {
+          const isYolo = requestedMode === 'yolo' || modeToken === 'auto_allow';
+          try {
+            const applied = await syncGenericAcpApprovalPolicy(agentId, binding.bridgeSessionId, isYolo ? 'auto_allow' : 'prompt');
+            if (applied === 'active') {
+              response += isYolo
+                ? '\n\n当前轮 ACP 已同步为 yolo：已自动放行当前挂起的审批请求，后续请求也将自动放行，原任务继续执行。'
+                : '\n\n当前轮 ACP 已同步为 normal：后续权限请求将恢复飞书审批卡片确认，原任务继续执行。';
+            }
+          } catch (error) {
+            response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。`;
+          }
         }
       } else if (requestedMode === 'yolo' && activeRuntime === 'cursor' && resolveCursorRuntimeConfig(liveSession, binding).provider === 'acp') {
         try {
@@ -973,6 +1058,22 @@ export async function handleBridgeCommand(
         deps,
         markdown: responseParseMode === 'Markdown',
       });
+      break;
+    }
+
+    case '/acp': {
+      const formValue = extractCardActionFormValue(msg.raw);
+      const result = await handleAcpCommand({
+        msg,
+        args,
+        currentBinding,
+        store,
+        deps,
+        markdown: responseParseMode === 'Markdown',
+        formValue,
+      });
+      response = result.response;
+      responseRichCard = result.richCard;
       break;
     }
 

@@ -24,6 +24,7 @@ import { handleUiConfigRoute } from './routes/config.js';
 import { handleUiBindingRoute } from './routes/binding.js';
 import { handleUiSessionRoute } from './routes/session.js';
 import { handleUiServiceRoute } from './routes/service.js';
+import { handleUiAcpAgentsRoute } from './routes/acp-agents.js';
 import { buildUiBindingsPayload } from './application/chat-display.js';
 import { readUiHomeConfig } from './application/config.js';
 import { resolveSystemTimeZone } from '../shared/time-zone.js';
@@ -147,6 +148,13 @@ const server = http.createServer(async (request, response) => {
     })) return;
 
     if (await handleUiConfigRoute({ request, response, url })) return;
+
+    if (await handleUiAcpAgentsRoute({
+      request,
+      response,
+      url,
+      home: CODELARK_HOME,
+    })) return;
 
     if (await handleUiChannelRoute({
       request,

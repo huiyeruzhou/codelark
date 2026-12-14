@@ -22,7 +22,12 @@ import type { BridgeStore } from '../../domain/audit.js';
 import type { LocalRuntimeSessionSummary } from './local-runtime-session.js';
 import type { ChannelChat } from '../../domain/channel.js';
 import {
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionActiveRuntime,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
   getSessionClaudeCwd,
   getSessionClaudeSessionId,
   getSessionCodexTitle,
@@ -36,6 +41,7 @@ import {
   getSessionDoubaoSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
+import { getRegisteredAcpAgent } from '../../runtime/acp/registry.js';
 import { getCodexThreadId } from '../turn/turn-classifier.js';
 
 export interface ThreadDisplayInfo {
@@ -74,17 +80,12 @@ export class ThreadDisplayService {
 
   private runtimeMetadata(
     session: ReturnType<BridgeStore['getSession']>,
-    runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' = getSessionActiveRuntime(session) === 'claude'
-      ? 'claude'
-      : getSessionActiveRuntime(session) === 'kimi'
-        ? 'kimi'
-        : getSessionActiveRuntime(session) === 'cursor'
-          ? 'cursor'
-          : getSessionActiveRuntime(session) === 'zcode'
-            ? 'zcode'
-            : getSessionActiveRuntime(session) === 'doubao'
-              ? 'doubao'
-        : 'codex',
+    runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp' = (() => {
+      const active = getSessionActiveRuntime(session);
+      return active === 'claude' || active === 'kimi' || active === 'cursor' || active === 'zcode' || active === 'doubao' || active === 'agy' || active === 'acp'
+        ? active
+        : 'codex';
+    })(),
     binding?: ChannelChat | null,
   ): Pick<ThreadDisplayInfo, 'reasoningEffort' | 'model'> {
     return resolveRuntimeMetadataConfig(session, runtime, binding);
@@ -98,6 +99,8 @@ export class ThreadDisplayService {
     if (activeRuntime === 'cursor') return getSessionCursorSessionId(session) || '';
     if (activeRuntime === 'zcode') return getSessionZcodeSessionId(session) || '';
     if (activeRuntime === 'doubao') return getSessionDoubaoSessionId(session) || '';
+    if (activeRuntime === 'agy') return getSessionAgySessionId(session) || '';
+    if (activeRuntime === 'acp') return getSessionAcpSessionId(session) || '';
     return getCodexThreadId(session, binding) || '';
   }
 
@@ -114,7 +117,11 @@ export class ThreadDisplayService {
     const isCursor = activeRuntime === 'cursor';
     const isZcode = activeRuntime === 'zcode';
     const isDoubao = activeRuntime === 'doubao';
-    const codexSession = !isClaude && !isKimi && !isCursor && !isZcode && !isDoubao && threadId ? getCodexSessionByThreadIdSafe(threadId, 'thread display binding') : null;
+    const isAgy = activeRuntime === 'agy';
+    const isAcp = activeRuntime === 'acp';
+    const acpAgentId = isAcp ? getSessionAcpAgentId(session) : undefined;
+    const acpAgentName = acpAgentId ? (getRegisteredAcpAgent(acpAgentId)?.name || acpAgentId) : 'ACP';
+    const codexSession = !isClaude && !isKimi && !isCursor && !isZcode && !isDoubao && !isAgy && !isAcp && threadId ? getCodexSessionByThreadIdSafe(threadId, 'thread display binding') : null;
     const sessionCodexTitle = getSessionCodexTitle(session);
     const sessionWorkingDirectory = getSessionWorkingDirectory(session);
     const title = this.resolveTitle({
@@ -125,15 +132,16 @@ export class ThreadDisplayService {
       fallback: getSessionDisplayName(session, sessionWorkingDirectory) || binding.bridgeSessionId.slice(0, 8),
     });
     const codexSource = codexSession ? codexSessionSource(codexSession) : undefined;
-    const runtimeMetadata = this.runtimeMetadata(session, isClaude ? 'claude' : isKimi ? 'kimi' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : 'codex', binding);
+    const resolvedRuntime = isClaude ? 'claude' : isKimi ? 'kimi' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : isAgy ? 'agy' : isAcp ? 'acp' : 'codex';
+    const runtimeMetadata = this.runtimeMetadata(session, resolvedRuntime, binding);
     return {
       title: formatResolvedThreadTitle(title, options),
       threadId,
-      cwd: sessionWorkingDirectory || (isKimi ? getSessionKimiCwd(session) : isCursor ? getSessionCursorCwd(session) : isZcode ? getSessionZcodeCwd(session) : isDoubao ? getSessionDoubaoCwd(session) : undefined) || codexSession?.cwd || '',
+      cwd: sessionWorkingDirectory || (isKimi ? getSessionKimiCwd(session) : isCursor ? getSessionCursorCwd(session) : isZcode ? getSessionZcodeCwd(session) : isDoubao ? getSessionDoubaoCwd(session) : isAgy ? getSessionAgyCwd(session) : isAcp ? getSessionAcpCwd(session) : undefined) || codexSession?.cwd || '',
       lastActiveAt: codexSession?.lastEventAt || session?.last_progress_at || session?.updated_at || binding.updatedAt,
-      originator: isClaude ? 'Claude Code' : isKimi ? 'Kimi Code' : isCursor ? 'Cursor Agent' : isZcode ? 'ZCode' : isDoubao ? 'Doubao' : codexSession?.originator || '当前聊天',
+      originator: isClaude ? 'Claude Code' : isKimi ? 'Kimi Code' : isCursor ? 'Cursor Agent' : isZcode ? 'ZCode' : isDoubao ? 'Doubao' : isAgy ? 'Antigravity CLI' : isAcp ? acpAgentName : codexSession?.originator || '当前聊天',
       bridgeSessionId: session?.id || binding.bridgeSessionId,
-      creatorKind: isClaude || isKimi || isCursor || isZcode || isDoubao ? 'tui_cli' : codexSession ? resolveCreatorKind(codexSource || {}) : 'bridge',
+      creatorKind: isClaude || isKimi || isCursor || isZcode || isDoubao || isAgy || isAcp ? 'tui_cli' : codexSession ? resolveCreatorKind(codexSource || {}) : 'bridge',
       codexSource,
       executionProvider: bridgeSessionExecutionProvider(session),
       ...runtimeMetadata,
@@ -271,6 +279,58 @@ export class ThreadDisplayService {
         ...this.runtimeMetadata(linkedBridgeSession || null, 'doubao'),
       };
     }
+    if (session.runtime === 'agy') {
+      const bindingDisplay = binding ? this.binding(binding, options) : null;
+      const linkedBridgeSession = this.store.listSessions().find((candidate) => (
+        getSessionActiveRuntime(candidate) === 'agy'
+        && getSessionAgySessionId(candidate) === session.threadId
+        && (!session.cwd || getSessionAgyCwd(candidate) === session.cwd)
+      ));
+      const title = this.resolveTitle({
+        sessionName: linkedBridgeSession ? getBridgeSessionDisplayTitle(linkedBridgeSession) : undefined,
+        sessionId: linkedBridgeSession?.id || binding?.bridgeSessionId,
+        threadId: session.threadId,
+        codexTitle: session.title,
+        fallback: session.cwd || session.threadId.slice(0, 8),
+      });
+      return {
+        title: formatResolvedThreadTitle(title, options),
+        threadId: session.threadId,
+        cwd: session.cwd || bindingDisplay?.cwd || '',
+        lastActiveAt: session.lastEventAt || bindingDisplay?.lastActiveAt,
+        originator: session.originator || bindingDisplay?.originator || 'Antigravity CLI',
+        bridgeSessionId: bindingDisplay?.bridgeSessionId || linkedBridgeSession?.id,
+        creatorKind: 'tui_cli',
+        executionProvider: bindingDisplay?.executionProvider || bridgeSessionExecutionProvider(linkedBridgeSession),
+        ...this.runtimeMetadata(linkedBridgeSession || null, 'agy'),
+      };
+    }
+    if (session.runtime === 'acp') {
+      const bindingDisplay = binding ? this.binding(binding, options) : null;
+      const linkedBridgeSession = this.store.listSessions().find((candidate) => (
+        getSessionActiveRuntime(candidate) === 'acp'
+        && (!session.acpAgentId || getSessionAcpAgentId(candidate) === session.acpAgentId)
+        && (getSessionAcpSessionId(candidate) === session.threadId || candidate.id === session.threadId)
+      ));
+      const title = this.resolveTitle({
+        sessionName: linkedBridgeSession ? getBridgeSessionDisplayTitle(linkedBridgeSession) : undefined,
+        sessionId: linkedBridgeSession?.id || binding?.bridgeSessionId,
+        threadId: session.threadId,
+        codexTitle: session.title,
+        fallback: session.cwd || session.threadId.slice(0, 8),
+      });
+      return {
+        title: formatResolvedThreadTitle(title, options),
+        threadId: session.threadId,
+        cwd: session.cwd || bindingDisplay?.cwd || '',
+        lastActiveAt: session.lastEventAt || bindingDisplay?.lastActiveAt,
+        originator: session.originator || bindingDisplay?.originator || session.acpAgentId || 'ACP',
+        bridgeSessionId: bindingDisplay?.bridgeSessionId || linkedBridgeSession?.id,
+        creatorKind: 'tui_cli',
+        executionProvider: bindingDisplay?.executionProvider || bridgeSessionExecutionProvider(linkedBridgeSession),
+        ...this.runtimeMetadata(linkedBridgeSession || null, 'acp'),
+      };
+    }
     const bindingDisplay = binding ? this.binding(binding, options) : null;
     const linkedBridgeSession = binding
       ? this.store.getSession(binding.bridgeSessionId) || undefined
@@ -304,7 +364,8 @@ export class ThreadDisplayService {
       : findVisibleBridgeSessionByCodexThread(this.store, threadId) || null;
     const activeRuntime = getSessionActiveRuntime(session);
     const isLocalRuntime = activeRuntime === 'claude' || activeRuntime === 'kimi'
-      || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao';
+      || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao'
+      || activeRuntime === 'agy' || activeRuntime === 'acp';
     const codexSession = isLocalRuntime
       ? null
       : getCodexSessionByThreadIdSafe(threadId, 'thread display thread') || null;
@@ -319,6 +380,8 @@ export class ThreadDisplayService {
     });
     const codexSource = codexSession ? codexSessionSource(codexSession) : undefined;
     const runtimeMetadata = this.runtimeMetadata(session, activeRuntime || 'codex');
+    const acpAgentId = activeRuntime === 'acp' ? getSessionAcpAgentId(session) : undefined;
+    const acpLabel = acpAgentId ? (getRegisteredAcpAgent(acpAgentId)?.name || acpAgentId) : 'ACP';
     return {
       title: formatResolvedThreadTitle(title, options),
       threadId,
@@ -329,7 +392,9 @@ export class ThreadDisplayService {
           : activeRuntime === 'cursor' ? 'Cursor Agent'
             : activeRuntime === 'zcode' ? 'ZCode'
               : activeRuntime === 'doubao' ? 'Doubao'
-              : codexSession?.originator || 'Codex Native',
+                : activeRuntime === 'agy' ? 'Antigravity CLI'
+                  : activeRuntime === 'acp' ? acpLabel
+                  : codexSession?.originator || 'Codex Native',
       bridgeSessionId: session?.id,
       creatorKind: isLocalRuntime ? 'tui_cli'
         : codexSession ? resolveCreatorKind(codexSource || {}) : (session ? 'bridge' : 'native'),

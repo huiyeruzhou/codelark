@@ -22,6 +22,12 @@ import {
   type AcpTurnSnapshot,
 } from '../acp/host-protocol.js';
 import { consumeHostedAcpTurn } from '../acp/hosted-session.js';
+import {
+  buildAcpCompletedPatchInput,
+  buildAcpInitialToolInput,
+  extractAcpToolOutput,
+  mapAcpToolName,
+} from '../acp/tool-mapper.js';
 import { resolveDoubaoExecutable } from './models.js';
 import { doubaoAcpSteeringOptions } from './acp-steering-patch.js';
 import { reclaimBrokenDoubaoSharedProcesses } from './service-recovery.js';
@@ -658,94 +664,19 @@ async function syncSessionRuntimeOptions(
 }
 
 function toolName(update: Record<string, any>): string {
-  const byKind = ({
-    execute: 'Shell',
-    read: 'Read',
-    edit: 'apply_patch',
-    delete: 'apply_patch',
-    search: 'Search',
-    fetch: 'WebFetch',
-  } as Record<string, string>)[update.kind];
-  if (byKind) return byKind;
-  if (typeof update.title === 'string' && update.title.trim()) return update.title.trim();
-  return 'Doubao Tool';
-}
-
-function textLines(text: string): string[] {
-  if (!text) return [];
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  return lines;
-}
-
-function patchDiffLines(beforeText: string, afterText: string): string[] {
-  if (beforeText === afterText) return [];
-  const before = textLines(beforeText);
-  const after = textLines(afterText);
-  let prefix = 0;
-  let suffix = 0;
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++;
-  while (
-    suffix < before.length - prefix
-    && suffix < after.length - prefix
-    && before[before.length - suffix - 1] === after[after.length - suffix - 1]
-  ) suffix++;
-  if (prefix === before.length && prefix === after.length) prefix = Math.max(0, prefix - 1);
-  const start = Math.max(0, prefix - 3);
-  const tail = Math.min(3, suffix);
-  const removed = before.slice(prefix, before.length - suffix).map(line => `-${line}`);
-  const added = after.slice(prefix, after.length - suffix).map(line => `+${line}`);
-  return [
-    `@@ -${start + 1},${before.length - suffix + tail - start} +${start + 1},${after.length - suffix + tail - start} @@`,
-    ...before.slice(start, prefix).map(line => ` ${line}`),
-    ...removed,
-    ...added,
-    ...before.slice(before.length - suffix, before.length - suffix + tail).map(line => ` ${line}`),
-  ];
+  return mapAcpToolName(update, 'Doubao Tool');
 }
 
 function completedPatchInput(update: Record<string, any>, kind: string | undefined, cwd: string): { patch: string; workdir: string } | undefined {
-  const diffs = (Array.isArray(update.content) ? update.content : []).map(record).filter(block =>
-    block.type === 'diff' && typeof block.path === 'string' && typeof block.newText === 'string'
-    && (block.oldText === null || typeof block.oldText === 'string'));
-  if (!diffs.length) return undefined;
-  const lines = ['*** Begin Patch'];
-  for (const diff of diffs) {
-    const action = kind === 'delete' ? 'Delete' : diff.oldText === null ? 'Add' : 'Update';
-    lines.push(`*** ${action} File: ${diff.path}`);
-    if (action === 'Update') lines.push(...patchDiffLines(diff.oldText, diff.newText));
-    else lines.push(...textLines(action === 'Delete' ? diff.oldText || '' : diff.newText).map(line => `${action === 'Delete' ? '-' : '+'}${line}`));
-  }
-  lines.push('*** End Patch');
-  return { patch: lines.join('\n'), workdir: cwd };
+  return buildAcpCompletedPatchInput(update, kind, cwd);
 }
 
 function initialToolInput(update: Record<string, any>, cwd: string): unknown {
-  const input = record(update.rawInput);
-  if (['edit', 'delete'].includes(update.kind) && typeof input.path === 'string') {
-    return { ...input, patch: `*** Begin Patch\n*** ${update.kind === 'delete' ? 'Delete' : 'Update'} File: ${input.path}\n*** End Patch`, workdir: cwd };
-  }
-  if (update.rawInput !== undefined) return update.rawInput;
-  if (typeof update.title === 'string' && update.title.trim()) return { description: update.title.trim() };
-  return {};
+  return buildAcpInitialToolInput(update, cwd);
 }
 
 function toolOutput(update: Record<string, any>, name: string): string {
-  const content = Array.isArray(update.content) ? update.content.map((item: unknown) => {
-    const block = record(item);
-    return block.type === 'content' ? record(block.content).text || '' : block.type === 'diff' ? block.newText || '' : '';
-  }).filter(Boolean).join('\n') : '';
-  const raw = record(update.rawOutput);
-  if (name === 'Shell' && (typeof raw.stdout === 'string' || typeof raw.stderr === 'string' || Number.isInteger(raw.exitCode))) {
-    const output = [raw.stdout, raw.stderr].filter(value => typeof value === 'string' && value.length > 0).join('\n') || content;
-    return `${Number.isInteger(raw.exitCode) ? `Process exited with code ${raw.exitCode}\n` : ''}Output:\n${output}`;
-  }
-  if (content) return content;
-  for (const key of ['output', 'content', 'markdown', 'text']) {
-    if (typeof raw[key] === 'string') return raw[key];
-  }
-  if (typeof update.rawOutput === 'string') return update.rawOutput;
-  return update.rawOutput === undefined ? '' : JSON.stringify(update.rawOutput, null, 2);
+  return extractAcpToolOutput(update, name);
 }
 
 /** Direct ACP v1 provider for Doubao CLI (`doubao acp serve`). */

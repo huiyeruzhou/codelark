@@ -143,6 +143,12 @@
         },
         {
           "$ref": "#/$defs/doubaoSessionRuntime"
+        },
+        {
+          "$ref": "#/$defs/agySessionRuntime"
+        },
+        {
+          "$ref": "#/$defs/acpSessionRuntime"
         }
       ]
     },
@@ -195,6 +201,12 @@
           "not": {}
         },
         "doubao": {
+          "not": {}
+        },
+        "agy": {
+          "not": {}
+        },
+        "acp": {
           "not": {}
         },
         "general": {
@@ -253,6 +265,12 @@
         "doubao": {
           "not": {}
         },
+        "agy": {
+          "not": {}
+        },
+        "acp": {
+          "not": {}
+        },
         "general": {
           "$ref": "#/$defs/sessionRuntimeGeneral"
         }
@@ -300,6 +318,12 @@
           "not": {}
         },
         "doubao": {
+          "not": {}
+        },
+        "agy": {
+          "not": {}
+        },
+        "acp": {
           "not": {}
         },
         "general": {
@@ -372,6 +396,12 @@
         "doubao": {
           "not": {}
         },
+        "agy": {
+          "not": {}
+        },
+        "acp": {
+          "not": {}
+        },
         "general": {
           "$ref": "#/$defs/sessionRuntimeGeneral"
         }
@@ -419,6 +449,12 @@
           "additionalProperties": true
         },
         "doubao": {
+          "not": {}
+        },
+        "agy": {
+          "not": {}
+        },
+        "acp": {
           "not": {}
         },
         "general": {
@@ -470,6 +506,77 @@
             "reasoningEffort": {
               "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
             }
+          },
+          "additionalProperties": true
+        },
+        "agy": {
+          "not": {}
+        },
+        "acp": {
+          "not": {}
+        },
+        "general": {
+          "$ref": "#/$defs/sessionRuntimeGeneral"
+        }
+      },
+      "additionalProperties": true
+    },
+    "agySessionRuntime": {
+      "type": "object",
+      "required": ["activeRuntime"],
+      "properties": {
+        "activeRuntime": {
+          "const": "agy"
+        },
+        "codex": { "not": {} },
+        "claude": { "not": {} },
+        "kimi": { "not": {} },
+        "cursor": { "not": {} },
+        "zcode": { "not": {} },
+        "doubao": { "not": {} },
+        "agy": {
+          "type": "object",
+          "properties": {
+            "sessionId": { "type": "string" },
+            "cwd": { "type": "string" },
+            "model": { "type": "string" },
+            "provider": { "const": "acp" },
+            "mode": { "enum": ["normal", "accept-edits", "auto", "plan", "yolo"] },
+            "reasoningEffort": { "enum": ["none", "low", "medium", "high", "xhigh", "max"] }
+          },
+          "additionalProperties": true
+        },
+        "acp": { "not": {} },
+        "general": {
+          "$ref": "#/$defs/sessionRuntimeGeneral"
+        }
+      },
+      "additionalProperties": true
+    },
+    "acpSessionRuntime": {
+      "type": "object",
+      "required": ["activeRuntime"],
+      "properties": {
+        "activeRuntime": {
+          "const": "acp"
+        },
+        "codex": { "not": {} },
+        "claude": { "not": {} },
+        "kimi": { "not": {} },
+        "cursor": { "not": {} },
+        "zcode": { "not": {} },
+        "doubao": { "not": {} },
+        "agy": { "not": {} },
+        "acp": {
+          "type": "object",
+          "properties": {
+            "agentId": { "type": "string" },
+            "sessionId": { "type": "string" },
+            "cwd": { "type": "string" },
+            "model": { "type": "string" },
+            "provider": { "const": "acp" },
+            "mode": { "type": "string" },
+            "reasoningEffort": { "type": "string" }
           },
           "additionalProperties": true
         },

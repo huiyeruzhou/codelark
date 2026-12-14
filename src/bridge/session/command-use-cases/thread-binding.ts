@@ -2,6 +2,7 @@ import type { BaseChannelAdapter } from '../../../channels/contracts.js';
 import type { BridgeSession, BridgeStore, ChannelChat, InboundMessage } from '../../../domain/index.js';
 import type { RuntimeAgent } from '../../../domain/session.js';
 import {
+  getSessionAcpAgentId,
   getSessionActiveRuntime,
   getSessionRuntimeTmuxSessionName,
   getSessionWorkingDirectory,
@@ -13,6 +14,8 @@ import { kimiTmuxSessionName } from '../../../runtime/kimi/tmux-provider.js';
 import { cursorTmuxSessionName } from '../../../runtime/cursor/tmux-provider.js';
 import { zcodeTmuxSessionName } from '../../../runtime/zcode/tmux-provider.js';
 import { closeDoubaoAcpSession } from '../../../runtime/doubao/acp-provider.js';
+import { closeAgyAcpSession } from '../../../runtime/agy/acp-provider.js';
+import { closeGenericAcpSession } from '../../../runtime/acp/generic-provider.js';
 import * as router from '../channel-router.js';
 import { getCodexAppServerSession, releaseCodexAppServerSession } from '../../../runtime/codex/app-server-registry.js';
 import { releaseAppServerRequestObserver } from '../../permission/app-server.js';
@@ -30,10 +33,13 @@ import type { CommandThreadDisplay } from '../../command/thread-display.js';
 import { validateThreadName } from './args.js';
 import {
   listCommandLocalRuntimeSessions,
+  refreshCommandAgySessions,
   refreshCommandDoubaoSessions,
+  refreshCommandGenericAcpSessions,
 } from './source.js';
 import {
   handleLocalRuntimeSessionsCommand,
+  mergeAcpBridgeFallbackSessions,
 } from './local-runtime-list.js';
 import {
   auditCommandBindingChange,
@@ -46,6 +52,8 @@ import {
   findBridgeSessionByCursorIdentity,
   findBridgeSessionByZcodeIdentity,
   findBridgeSessionByDoubaoIdentity,
+  findBridgeSessionByAgyIdentity,
+  findBridgeSessionByAcpIdentity,
   resolveCurrentCodexThreadTarget,
   selectDirectThreadTarget,
 } from './thread-targets.js';
@@ -68,6 +76,17 @@ async function cleanupBridgeSessionRuntimeTmuxBestEffort(session: BridgeSession 
     await closeDoubaoAcpSession(session.id).catch(() => {});
     return;
   }
+  if (runtime === 'agy' && session) {
+    await closeAgyAcpSession(session.id).catch(() => {});
+    return;
+  }
+  if (runtime === 'acp' && session) {
+    const agentId = getSessionAcpAgentId(session);
+    if (agentId) {
+      await closeGenericAcpSession(agentId, session.id).catch(() => {});
+    }
+    return;
+  }
   const sessionName = getSessionRuntimeTmuxSessionName(session)
     || (runtime === 'kimi' && session
       ? kimiTmuxSessionName(session.id)
@@ -76,7 +95,7 @@ async function cleanupBridgeSessionRuntimeTmuxBestEffort(session: BridgeSession 
         : runtime === 'zcode' && session
           ? zcodeTmuxSessionName(session.id)
         : undefined);
-  if (!sessionName || runtime === 'doubao') return;
+  if (!sessionName || runtime === 'doubao' || runtime === 'agy' || runtime === 'acp') return;
   const cleanup = await cleanupRuntimeTmuxSession({
     runtime,
     sessionName,
@@ -97,6 +116,8 @@ function bindingRuntimeIdentityFieldName(display: ReturnType<CommandThreadDispla
     || display.originator === 'Cursor Agent'
     || display.originator === 'ZCode'
     || display.originator === 'Doubao'
+    || display.originator === 'Antigravity CLI'
+    || display.creatorKind === 'tui_cli'
     ? 'session_id'
     : 'thread_id';
 }
@@ -206,10 +227,18 @@ export async function handleThreadBindingCommand(options: {
 
     if (targetToken) {
       const runtime = options.threadDisplay.activeRuntimeForChat(options.msg.address.channelType, options.msg.address.chatId);
+      const acpAgentId = options.threadDisplay.activeAcpAgentIdForChat(options.msg.address.channelType, options.msg.address.chatId);
       if (runtime === 'doubao') {
         await refreshCommandDoubaoSessions();
+      } else if (runtime === 'agy') {
+        await refreshCommandAgySessions();
+      } else if (runtime === 'acp') {
+        await refreshCommandGenericAcpSessions(acpAgentId);
       }
-      const displayedThreads = listCommandLocalRuntimeSessions(MAX_LOCAL_SESSION_LIST_LIMIT, runtime);
+      let displayedThreads = listCommandLocalRuntimeSessions(MAX_LOCAL_SESSION_LIST_LIMIT, runtime, runtime === 'acp' ? acpAgentId : undefined);
+      if (runtime === 'acp' && displayedThreads) {
+        displayedThreads = mergeAcpBridgeFallbackSessions(displayedThreads, options.threadDisplay, acpAgentId, MAX_LOCAL_SESSION_LIST_LIMIT);
+      }
       if (!displayedThreads) {
         return { response: '读取本地会话列表失败，请稍后重试。' };
       }
@@ -264,7 +293,7 @@ export async function handleThreadBindingCommand(options: {
         const activeRuntime = getSessionActiveRuntime(session) || 'codex';
         target = {
           threadId,
-          runtime: activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' ? activeRuntime : 'codex',
+          runtime: activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp' ? activeRuntime : 'codex',
           title: options.threadDisplay.binding(selected.binding).title,
           cwd: getSessionWorkingDirectory(session),
           bridgeSessionId: selected.binding.bridgeSessionId,
@@ -341,7 +370,7 @@ export async function handleThreadBindingCommand(options: {
         if (selected.index !== undefined) {
           return { response: `会话列表没有第 ${selected.index} 条。先发送 \`/t\` 查看列表，或直接使用 thread/session id / bridge_id / 名称。` };
         }
-        return { response: `没有找到对应会话：${targetToken}。/t 列表按“序号 > thread/session id > bridge_id > 名称”解析；先发送 \`/t\` 刷新列表后优先用序号归档，或用 \`/t codex\`、\`/t claude\`、\`/t kimi\`、\`/t cursor\`、\`/t zcode\`、\`/t doubao\` 切换 runtime 列表。` };
+        return { response: `没有找到对应会话：${targetToken}。/t 列表按“序号 > thread/session id > bridge_id > 名称”解析；先发送 \`/t\` 刷新列表后优先用序号归档，或用 \`/t codex\`、\`/t claude\`、\`/t kimi\`、\`/t cursor\`、\`/t zcode\`、\`/t doubao\`、\`/t agy\`、\`/t acp\` 切换 runtime 列表。` };
       } else {
         target = {
           threadId: selected.threadId,
@@ -471,6 +500,78 @@ export async function handleThreadBindingCommand(options: {
           activeAfterArchive
             ? ['当前聊天仍绑定到上面显示的会话。']
             : ['当前聊天已解除该 Doubao 会话绑定；之后直接发送文本会自动进入临时 BridgeSession。'],
+          options.markdown,
+        ),
+        richCard,
+      };
+    }
+    if (target.runtime === 'agy') {
+      const cwd = target.cwd || '';
+      const bridgeSessionBeforeArchive = findBridgeSessionByAgyIdentity(options.store, threadId, cwd);
+      const bindingsBeforeArchive = options.store.listChannelChats()
+        .filter((binding) => binding.bridgeSessionId === bridgeSessionBeforeArchive?.id);
+      let result: ReturnType<SessionRegistryService['archiveAgyThread']>;
+      try {
+        await cleanupBridgeSessionRuntimeTmuxBestEffort(bridgeSessionBeforeArchive, 'agy archive');
+        result = createCommandSessionRegistry(options.store).archiveAgyThread(threadId, cwd);
+      } catch (error) {
+        return { response: toUserVisibleBindingError(error, '归档 Antigravity 会话失败。') };
+      }
+      for (const binding of bindingsBeforeArchive) options.deps.onBindingRemoved?.(binding);
+      scheduleMirrorSubscriptionsBestEffort(options.deps, 'agy archive');
+      const activeAfterArchive = options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId);
+      const richCard = buildThreadCardRefresh(options.threadDisplay, options.deps.threadCardRefreshScope, options.msg.address, options.deps.threadCardSelectedId);
+      return {
+        response: buildCommandFields(
+          '已归档 Antigravity 会话',
+          [
+            ['标题', target.title || threadId.slice(0, 8)],
+            ['session_id', threadId],
+            ['目录', formatCommandPath(result.cwd)],
+            ['解除绑定', `${bindingsBeforeArchive.length}`],
+            ['清理 Bridge 会话', `${result.deletedBridgeSessionIds.length}`],
+            ['当前', activeAfterArchive ? options.threadDisplay.binding(activeAfterArchive).title : '未绑定'],
+          ],
+          activeAfterArchive
+            ? ['当前聊天仍绑定到上面显示的会话。']
+            : ['当前聊天已解除该 Antigravity 会话绑定；之后直接发送文本会自动进入临时 BridgeSession。'],
+          options.markdown,
+        ),
+        richCard,
+      };
+    }
+    if (target.runtime === 'acp') {
+      const cwd = target.cwd || '';
+      const bridgeSessionBeforeArchive = (target.bridgeSessionId ? options.store.getSession(target.bridgeSessionId) : null)
+        || findBridgeSessionByAcpIdentity(options.store, threadId, undefined, cwd);
+      if (!bridgeSessionBeforeArchive) {
+        return { response: '没有找到可归档的 ACP Bridge 会话（本地外部 ACP 会话暂不支持从桥接侧删除）。' };
+      }
+      const bindingsBeforeArchive = options.store.listChannelChats()
+        .filter((binding) => binding.bridgeSessionId === bridgeSessionBeforeArchive.id);
+      try {
+        await cleanupBridgeSessionRuntimeTmuxBestEffort(bridgeSessionBeforeArchive, 'acp archive');
+        createCommandSessionRegistry(options.store).deleteBridgeSession(bridgeSessionBeforeArchive.id);
+      } catch (error) {
+        return { response: toUserVisibleBindingError(error, '归档 ACP 会话失败。') };
+      }
+      for (const binding of bindingsBeforeArchive) options.deps.onBindingRemoved?.(binding);
+      scheduleMirrorSubscriptionsBestEffort(options.deps, 'acp archive');
+      const activeAfterArchive = options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId);
+      const richCard = buildThreadCardRefresh(options.threadDisplay, options.deps.threadCardRefreshScope, options.msg.address, options.deps.threadCardSelectedId);
+      return {
+        response: buildCommandFields(
+          '已归档 ACP 会话',
+          [
+            ['标题', target.title || getBridgeSessionDisplayTitle(bridgeSessionBeforeArchive)],
+            ['session_id', threadId],
+            ['目录', formatCommandPath(getSessionWorkingDirectory(bridgeSessionBeforeArchive))],
+            ['解除绑定', `${bindingsBeforeArchive.length}`],
+            ['当前', activeAfterArchive ? options.threadDisplay.binding(activeAfterArchive).title : '未绑定'],
+          ],
+          activeAfterArchive
+            ? ['当前聊天仍绑定到上面显示的会话。']
+            : ['当前聊天已解除该 ACP 会话绑定；之后直接发送文本会自动进入临时 BridgeSession。'],
           options.markdown,
         ),
         richCard,
@@ -634,5 +735,5 @@ export async function handleThreadBindingCommand(options: {
     };
   }
 
-  return { response: '用法：/t、/t codex、/t claude、/t kimi、/t cursor、/t zcode、/t doubao、/t <序号|thread/session-id|bridge-id|名称>、/t archive [序号|thread/session-id|bridge-id|名称]、/t rename <名称>' };
+  return { response: '用法：/t、/t codex、/t claude、/t kimi、/t cursor、/t zcode、/t doubao、/t agy、/t acp、/t <序号|thread/session-id|bridge-id|名称>、/t archive [序号|thread/session-id|bridge-id|名称]、/t rename <名称>' };
 }

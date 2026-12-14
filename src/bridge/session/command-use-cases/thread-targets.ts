@@ -10,7 +10,12 @@ import {
 } from '../registry.js';
 import * as router from '../channel-router.js';
 import {
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionActiveRuntime,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
   getSessionClaudeCwd,
   getSessionClaudeSessionId,
   getSessionKimiCwd,
@@ -49,6 +54,7 @@ import {
   archiveCommandCursorThread,
   archiveCommandZcodeThread,
   archiveCommandDoubaoThread,
+  archiveCommandAgyThread,
   getCommandLocalRuntimeThreadByIdSafe,
   getCommandCodexThreadByIdSafe,
   listCommandLocalRuntimeSessions,
@@ -233,6 +239,15 @@ export function createCommandSessionRegistry(store: BridgeStore): SessionRegistr
       },
       archiveThread: (doubaoSessionId, cwd) => Boolean(archiveCommandDoubaoThread(doubaoSessionId, cwd)),
     },
+    agyThreads: {
+      getThread: (agySessionId, cwd) => {
+        const thread = getCommandLocalRuntimeThreadByIdSafe(agySessionId, cwd, 'agy registry lookup').thread;
+        return thread?.runtime === 'agy'
+          ? { agySessionId: thread.threadId, title: thread.title, cwd: thread.cwd }
+          : null;
+      },
+      archiveThread: (agySessionId, cwd) => Boolean(archiveCommandAgyThread(agySessionId, cwd)),
+    },
     readDefaultModel: () => readConfiguredCodexModel(),
     defaultWorkingDirectory: () => DEFAULT_WORKSPACE_ROOT,
   });
@@ -347,6 +362,43 @@ export function findBridgeSessionByDoubaoIdentity(
   return findBridgeSessionByDoubaoThread(store, { threadId: sessionId, cwd });
 }
 
+function findBridgeSessionByAgyThread(
+  store: BridgeStore,
+  thread: Pick<LocalRuntimeSessionSummary, 'threadId' | 'cwd'>,
+): BridgeSession | null {
+  return store.listSessions().find((session) => (
+    session.hidden !== true
+    && session.session_type !== 'draft'
+    && session.runtime?.activeRuntime === 'agy'
+    && session.runtime?.agy?.sessionId === thread.threadId
+    && (!thread.cwd || session.runtime?.agy?.cwd === thread.cwd)
+  )) || null;
+}
+
+export function findBridgeSessionByAgyIdentity(
+  store: BridgeStore,
+  sessionId: string,
+  cwd: string,
+): BridgeSession | null {
+  return findBridgeSessionByAgyThread(store, { threadId: sessionId, cwd });
+}
+
+export function findBridgeSessionByAcpIdentity(
+  store: BridgeStore,
+  sessionId: string,
+  acpAgentId?: string,
+  cwd?: string,
+): BridgeSession | null {
+  return store.listSessions().find((session) => (
+    session.hidden !== true
+    && session.session_type !== 'draft'
+    && session.runtime?.activeRuntime === 'acp'
+    && (!acpAgentId || session.runtime?.acp?.agentId === acpAgentId)
+    && (session.runtime?.acp?.sessionId === sessionId || session.id === sessionId)
+    && (!cwd || !session.runtime?.acp?.cwd || session.runtime?.acp?.cwd === cwd)
+  )) || null;
+}
+
 function materializeClaudeThread(store: BridgeStore, thread: LocalRuntimeSessionSummary): BridgeSession {
   const existing = findBridgeSessionByClaudeThread(store, thread);
   if (existing) return existing;
@@ -448,8 +500,53 @@ function materializeDoubaoThread(store: BridgeStore, thread: LocalRuntimeSession
   return store.getSession(session.id) || session;
 }
 
+function materializeAgyThread(store: BridgeStore, thread: LocalRuntimeSessionSummary): BridgeSession {
+  const existing = findBridgeSessionByAgyThread(store, thread);
+  if (existing) return existing;
+  const session = store.createSession(
+    thread.title || thread.threadId.slice(0, 8),
+    'default',
+    undefined,
+    thread.cwd || DEFAULT_WORKSPACE_ROOT,
+    'normal',
+  );
+  store.updateSession(session.id, mergeSessionRuntimeUpdates(
+    {},
+    setSessionActiveRuntimeUpdate('agy'),
+    { runtime: { agy: { sessionId: thread.threadId, cwd: thread.cwd, provider: 'acp' } } },
+  ));
+  return store.getSession(session.id) || session;
+}
+
+function materializeAcpThread(store: BridgeStore, thread: LocalRuntimeSessionSummary): BridgeSession {
+  const existing = findBridgeSessionByAcpIdentity(store, thread.threadId, thread.acpAgentId, thread.cwd);
+  if (existing) return existing;
+  const session = store.createSession(
+    thread.title || thread.threadId.slice(0, 8),
+    'default',
+    undefined,
+    thread.cwd || DEFAULT_WORKSPACE_ROOT,
+    'normal',
+  );
+  store.updateSession(session.id, mergeSessionRuntimeUpdates(
+    {},
+    setSessionActiveRuntimeUpdate('acp'),
+    {
+      runtime: {
+        acp: {
+          agentId: thread.acpAgentId,
+          sessionId: thread.threadId === session.id ? undefined : thread.threadId,
+          cwd: thread.cwd,
+          provider: 'acp',
+        },
+      },
+    },
+  ));
+  return store.getSession(session.id) || session;
+}
+
 export function localRuntimeOf(thread: LocalRuntimeSessionSummary | undefined): RuntimeAgent {
-  return thread?.runtime === 'claude' || thread?.runtime === 'kimi' || thread?.runtime === 'cursor' || thread?.runtime === 'zcode' || thread?.runtime === 'doubao'
+  return thread?.runtime === 'claude' || thread?.runtime === 'kimi' || thread?.runtime === 'cursor' || thread?.runtime === 'zcode' || thread?.runtime === 'doubao' || thread?.runtime === 'agy' || thread?.runtime === 'acp'
     ? thread.runtime
     : 'codex';
 }
@@ -460,6 +557,18 @@ export function bindToLocalRuntimeThread(
   thread: LocalRuntimeSessionSummary,
   opts?: { codexTitle?: string },
 ): ChannelChat {
+  if (localRuntimeOf(thread) === 'acp') {
+    const session = materializeAcpThread(store, thread);
+    const binding = router.attachToSession(address, session.id);
+    if (!binding) throw new Error('指定的 ACP 会话无法绑定。');
+    return binding;
+  }
+  if (localRuntimeOf(thread) === 'agy') {
+    const session = materializeAgyThread(store, thread);
+    const binding = router.attachToSession(address, session.id);
+    if (!binding) throw new Error('指定的 Antigravity 会话无法绑定。');
+    return binding;
+  }
   if (localRuntimeOf(thread) === 'doubao') {
     const session = materializeDoubaoThread(store, thread);
     const binding = router.attachToSession(address, session.id);
@@ -553,6 +662,32 @@ export function resolveCurrentCodexThreadTarget(
       binding,
       bridgeSessionId: binding.bridgeSessionId,
       runtime: 'doubao',
+    };
+  }
+  if (activeRuntime === 'agy') {
+    const sessionId = getSessionAgySessionId(session);
+    const cwd = getSessionAgyCwd(session) || getSessionWorkingDirectory(session);
+    if (!sessionId) return { binding, bridgeSessionId: binding.bridgeSessionId };
+    return {
+      threadId: sessionId,
+      title: session ? getBridgeSessionDisplayTitle(session) : threadDisplay.binding(binding).title,
+      cwd,
+      binding,
+      bridgeSessionId: binding.bridgeSessionId,
+      runtime: 'agy',
+    };
+  }
+  if (activeRuntime === 'acp') {
+    const sessionId = getSessionAcpSessionId(session);
+    const cwd = getSessionAcpCwd(session) || getSessionWorkingDirectory(session);
+    if (!sessionId) return { binding, bridgeSessionId: binding.bridgeSessionId };
+    return {
+      threadId: sessionId,
+      title: session ? getBridgeSessionDisplayTitle(session) : threadDisplay.binding(binding).title,
+      cwd,
+      binding,
+      bridgeSessionId: binding.bridgeSessionId,
+      runtime: 'acp',
     };
   }
   if (activeRuntime === 'zcode') {

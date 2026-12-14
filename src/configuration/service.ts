@@ -116,6 +116,12 @@ function patchPaths(patch: ConfigPatch): ConfigPath[] {
   if (patch.runtime?.doubao) {
     for (const key of Object.keys(patch.runtime.doubao)) paths.push(`runtime.doubao.${key}`);
   }
+  if (patch.runtime?.agy) {
+    for (const key of Object.keys(patch.runtime.agy)) paths.push(`runtime.agy.${key}`);
+  }
+  if (patch.runtime?.acp) {
+    for (const key of Object.keys(patch.runtime.acp)) paths.push(`runtime.acp.${key}`);
+  }
   for (const channel of patch.channels || []) {
     if (channel.enabled !== undefined) paths.push('channels[].enabled');
     if (channel.config) {

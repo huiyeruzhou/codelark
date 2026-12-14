@@ -19,6 +19,9 @@ import {
   getSessionCursorSessionIdForProvider,
   setSessionCursorProviderUpdate,
   getSessionDoubaoSessionId,
+  getSessionAgySessionId,
+  getSessionAcpAgentId,
+  getSessionAcpSessionId,
   getSessionZcodeSessionId,
   getSessionWorkingDirectory,
   mergeSessionRuntimeUpdates,
@@ -35,6 +38,9 @@ import {
 } from '../../runtime/cursor/tmux-provider.js';
 import { closeCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import { restartDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
+import { closeAgyAcpSession } from '../../runtime/agy/acp-provider.js';
+import { closeGenericAcpSession } from '../../runtime/acp/generic-provider.js';
+import { getRegisteredAcpAgent } from '../../runtime/acp/registry.js';
 import {
   restartZcodeTmuxInputSession,
   zcodeTmuxSessionName,
@@ -58,6 +64,8 @@ import {
   resolveCursorRuntimeConfig,
   resolveCursorInvocationModel,
   resolveDoubaoRuntimeConfig,
+  resolveAgyRuntimeConfig,
+  resolveAcpRuntimeConfig,
   resolveZcodeRuntimeConfig,
   resolveCodexInvocationModel,
   resolveSessionRuntimeConfig,
@@ -155,6 +163,34 @@ function clearSessionDoubaoProviderToml(sessionId: string): void {
   createConfigService({ migrate: false }).unset(
     { kind: 'session', sessionId },
     'runtime.doubao.provider',
+  );
+}
+
+function setSessionAgyProviderToml(sessionId: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { agy: { provider: 'acp' } } },
+  );
+}
+
+function clearSessionAgyProviderToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.agy.provider',
+  );
+}
+
+function setSessionAcpProviderToml(sessionId: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { acp: { provider: 'acp' } } },
+  );
+}
+
+function clearSessionAcpProviderToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.acp.provider',
   );
 }
 function claudeProviderSwitchNote(provider: RuntimeProviderChoice): string {
@@ -788,6 +824,104 @@ async function applyProviderCommand(options: ProviderCommandOptions, confirmedCu
         ...(restartResult.nativeSessionId ? [['原生会话', restartResult.nativeSessionId] as [string, string]] : []),
       ],
       notes,
+      options.markdown,
+    );
+  }
+  if (getSessionActiveRuntime(session) === 'agy') {
+    const rawRequested = options.args.trim().toLowerCase();
+    const aliasedFromTmux = rawRequested === 'tmux';
+    const requested = aliasedFromTmux ? 'acp' : rawRequested;
+    if (!requested) {
+      return buildCommandFields(
+        '当前 Antigravity (agy) Provider',
+        [['Runtime', 'agy'], ['Provider', 'acp']],
+        ['Antigravity (agy) 使用原生 ACP 实时事件路径（不支持 tmux，`/p tmux` 会自动按 `/p acp` 处理）；发送 `/p acp` 可重置当前会话的 agy ACP 连接。'],
+        options.markdown,
+      );
+    }
+    if (requested === 'default') {
+      clearSessionAgyProviderToml(session.id);
+      return buildCommandFields(
+        '已恢复默认 Antigravity Provider',
+        [['Runtime', 'agy'], ['Provider', 'acp']],
+        ['Antigravity (agy) 当前固定使用 `acp` Provider。'],
+        options.markdown,
+      );
+    }
+    if (requested !== 'acp') {
+      return buildCommandFields(
+        'Antigravity Provider 用法',
+        [['命令', '`/provider acp|default` 或 `/p acp|default`']],
+        ['Antigravity (agy) 当前只支持 `acp` Provider。'],
+        options.markdown,
+      );
+    }
+    setSessionAgyProviderToml(session.id);
+    await closeAgyAcpSession(session.id).catch(() => {});
+    const agySessionId = getSessionAgySessionId(session);
+    return buildCommandFields(
+      '已重置 Antigravity ACP 连接',
+      [
+        ['Runtime', 'agy'],
+        ['Provider', 'acp'],
+        ...(agySessionId ? [['原生会话', agySessionId] as [string, string]] : []),
+      ],
+      [
+        ...(aliasedFromTmux ? ['Antigravity 不支持 tmux，已将 `/p tmux` 解释为 `/p acp`。'] : []),
+        '已关闭旧的 Antigravity ACP 连接，下一条消息将重新拉起 `agy acp` 并加载最新认证状态与配置。',
+      ],
+      options.markdown,
+    );
+  }
+  if (getSessionActiveRuntime(session) === 'acp') {
+    const rawRequested = options.args.trim().toLowerCase();
+    const aliasedFromTmux = rawRequested === 'tmux';
+    const requested = aliasedFromTmux ? 'acp' : rawRequested;
+    const acpConfig = resolveAcpRuntimeConfig(session, binding);
+    const agentId = getSessionAcpAgentId(session) || acpConfig.agentId || '';
+    const agent = agentId ? getRegisteredAcpAgent(agentId) : undefined;
+    const label = agent?.name || agentId || 'ACP';
+    if (!requested) {
+      return buildCommandFields(
+        `当前 ${label} Provider`,
+        [['Runtime', agentId ? `acp (${agentId})` : 'acp'], ['Provider', 'acp']],
+        [`${label} 使用统一 ACP 实时事件路径；发送 \`/p acp\` 可重置当前会话的 ACP 连接。`],
+        options.markdown,
+      );
+    }
+    if (requested === 'default') {
+      clearSessionAcpProviderToml(session.id);
+      return buildCommandFields(
+        `已恢复默认 ${label} Provider`,
+        [['Runtime', agentId ? `acp (${agentId})` : 'acp'], ['Provider', 'acp']],
+        [`${label} 当前固定使用 \`acp\` Provider。`],
+        options.markdown,
+      );
+    }
+    if (requested !== 'acp') {
+      return buildCommandFields(
+        `${label} Provider 用法`,
+        [['命令', '`/provider acp|default` 或 `/p acp|default`']],
+        ['动态 ACP 框架只支持 `acp` Provider。'],
+        options.markdown,
+      );
+    }
+    setSessionAcpProviderToml(session.id);
+    if (agentId) {
+      await closeGenericAcpSession(agentId, session.id).catch(() => {});
+    }
+    const acpSessionId = getSessionAcpSessionId(session);
+    return buildCommandFields(
+      `已重置 ${label} ACP 连接`,
+      [
+        ['Runtime', agentId ? `acp (${agentId})` : 'acp'],
+        ['Provider', 'acp'],
+        ...(acpSessionId ? [['原生会话', acpSessionId] as [string, string]] : []),
+      ],
+      [
+        ...(aliasedFromTmux ? [`${label} 不支持 tmux，已将 \`/p tmux\` 解释为 \`/p acp\`。`] : []),
+        '已关闭旧的 ACP 连接，下一条消息将重新拉起进程并加载最新配置。',
+      ],
       options.markdown,
     );
   }

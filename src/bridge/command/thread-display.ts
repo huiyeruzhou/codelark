@@ -6,7 +6,12 @@ import {
   type ThreadTitleOptions,
 } from '../session/thread-display-resolver.js';
 import {
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionActiveRuntime,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
   getSessionClaudeSessionId,
   getSessionCursorSessionId,
   getSessionKimiSessionId,
@@ -14,6 +19,7 @@ import {
   getSessionDoubaoSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
+import { getRegisteredAcpAgent } from '../../runtime/acp/registry.js';
 import type { RuntimeAgent } from '../../domain/session.js';
 import type { ChannelChat, OutboundRichCard } from '../../domain/index.js';
 import {
@@ -71,6 +77,41 @@ export class CommandThreadDisplay {
   activeRuntimeForChat(channelType: string, chatId: string): RuntimeAgent {
     const currentBinding = this.store.getChannelChat(channelType, chatId);
     return getSessionActiveRuntime(this.store.getSession(currentBinding?.bridgeSessionId || '')) || 'codex';
+  }
+
+  activeAcpAgentIdForChat(channelType: string, chatId: string): string | undefined {
+    const currentBinding = this.store.getChannelChat(channelType, chatId);
+    const session = this.store.getSession(currentBinding?.bridgeSessionId || '');
+    return getSessionActiveRuntime(session) === 'acp' ? getSessionAcpAgentId(session) : undefined;
+  }
+
+  bridgeAcpLocalRuntimeSessions(acpAgentId?: string): LocalRuntimeSessionSummary[] {
+    return this.store.listSessions()
+      .filter((session) => (
+        session.hidden !== true
+        && session.session_type !== 'draft'
+        && getSessionActiveRuntime(session) === 'acp'
+        && (!acpAgentId || getSessionAcpAgentId(session) === acpAgentId)
+      ))
+      .map((session) => {
+        const agentId = getSessionAcpAgentId(session) || acpAgentId || '';
+        const agent = agentId ? getRegisteredAcpAgent(agentId) : undefined;
+        const threadId = getSessionAcpSessionId(session) || session.id;
+        return {
+          runtime: 'acp' as const,
+          acpAgentId: agentId || undefined,
+          threadId,
+          filePath: '',
+          cwd: getSessionAcpCwd(session) || getSessionWorkingDirectory(session) || '',
+          originator: agent?.name || agentId || 'ACP',
+          source: agentId ? `acp:${agentId}` : 'acp',
+          firstSeenAt: session.created_at || new Date(0).toISOString(),
+          lastEventAt: session.updated_at || session.last_progress_at || session.created_at || new Date(0).toISOString(),
+          title: this.display.thread('', session.id).title,
+          activeEstimate: false,
+        };
+      })
+      .sort((a, b) => b.lastEventAt.localeCompare(a.lastEventAt));
   }
 
   refreshedBoundThreadsCard(
@@ -146,6 +187,10 @@ export class CommandThreadDisplay {
               ? getSessionZcodeSessionId(session)
               : activeRuntime === 'doubao'
                 ? getSessionDoubaoSessionId(session)
+                : activeRuntime === 'agy'
+                  ? getSessionAgySessionId(session)
+                  : activeRuntime === 'acp'
+                    ? (getSessionAcpSessionId(session) || session.id)
           : getBridgeSessionCodexThreadId(session);
       if (!threadId) continue;
       statesByThreadId.set(threadId, {
@@ -229,7 +274,13 @@ export class CommandThreadDisplay {
                 ? getSessionZcodeSessionId(session) || ''
                 : activeRuntime === 'doubao'
                   ? getSessionDoubaoSessionId(session) || ''
+                  : activeRuntime === 'agy'
+                    ? getSessionAgySessionId(session) || ''
+                    : activeRuntime === 'acp'
+                      ? getSessionAcpSessionId(session) || ''
             : '';
+        const acpAgentId = activeRuntime === 'acp' ? getSessionAcpAgentId(session) : undefined;
+        const acpAgentName = acpAgentId ? (getRegisteredAcpAgent(acpAgentId)?.name || acpAgentId) : 'ACP';
         return {
           title: display.title,
           cwd: display.cwd || getSessionWorkingDirectory(session) || '',
@@ -239,7 +290,7 @@ export class CommandThreadDisplay {
           bindingId: anyBinding ? anyBinding.id : '',
           active: Boolean(binding),
           originator: runtimeSessionId
-            ? activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : 'Claude Code'
+            ? activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : activeRuntime === 'agy' ? 'Antigravity CLI' : activeRuntime === 'acp' ? acpAgentName : 'Claude Code'
             : binding ? display.originator : 'Bridge',
         };
       })

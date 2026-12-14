@@ -95,7 +95,7 @@ describe('published JSON schemas', () => {
 
     const schema = readJson(path.join(schemasDir, 'config.v2.schema.json')) as any;
     assert.equal(schema.properties.schema_version.const, 2);
-    assert.deepEqual(schema.$defs.runtime.properties.agent.enum, ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao']);
+    assert.deepEqual(schema.$defs.runtime.properties.agent.enum, ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy', 'acp']);
     assert.deepEqual(schema.$defs.codex.properties.provider.enum, ['', 'tmux']);
     assert.deepEqual(schema.$defs.codex.properties.reasoning_effort.enum, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     assert.deepEqual(schema.$defs.claude.properties.provider.enum, ['sdk', 'pty', 'tmux']);
@@ -182,7 +182,7 @@ describe('published JSON schemas', () => {
     assert.equal(bridgeSession.properties.codex_thread_id, undefined);
     assert.equal(bridgeSession.properties.model, undefined);
     assert.equal(bridgeSession.properties.runtime.$ref, '#/$defs/sessionRuntime');
-    assert.equal(sessionsSchema.$defs.sessionRuntime.oneOf.length, 6);
+    assert.equal(sessionsSchema.$defs.sessionRuntime.oneOf.length, 8);
     assert.equal(sessionsSchema.$defs.codexSessionRuntime.properties.codex.properties.threadId.type, 'string');
     assert.equal(sessionsSchema.$defs.codexSessionRuntime.properties.codex.properties.model.type, 'string');
     assert.deepEqual(sessionsSchema.$defs.claudeSessionRuntime.required, ['activeRuntime']);
@@ -211,5 +211,7 @@ describe('published JSON schemas', () => {
     assert.equal(channelChatsSchema.$defs.channelChat.properties.runtimeBridgeSessionIds.properties.cursor.type, 'string');
     assert.equal(channelChatsSchema.$defs.channelChat.properties.runtimeBridgeSessionIds.properties.zcode.type, 'string');
     assert.equal(channelChatsSchema.$defs.channelChat.properties.runtimeBridgeSessionIds.properties.doubao.type, 'string');
+    assert.equal(channelChatsSchema.$defs.channelChat.properties.runtimeBridgeSessionIds.properties.agy.type, 'string');
+    assert.equal(channelChatsSchema.$defs.channelChat.properties.runtimeBridgeSessionIds.properties.acpAgents.type, 'object');
   });
 });

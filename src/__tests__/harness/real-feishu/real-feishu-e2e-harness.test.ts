@@ -20,6 +20,8 @@ const RUNTIME_PROVIDER_MATRIX_SUFFIXES = [
   'cursor-tmux',
   'zcode-tmux',
   'doubao-acp',
+  'agy-acp',
+  'acp-acp',
 ];
 
 it('rejects a copied keychain reference before initializing or overwriting app credentials', () => {
@@ -913,6 +915,16 @@ describe('unit::real-feishu-e2e-harness::scenario-coverage-metadata', () => {
         1,
         `${scenario.scenario} should include Doubao ACP exactly once through the shared matrix`,
       );
+      assert.equal(
+        scenario.providerMatrix.filter((name) => name.endsWith('::agy-acp')).length,
+        1,
+        `${scenario.scenario} should include Agy ACP exactly once through the shared matrix`,
+      );
+      assert.equal(
+        scenario.providerMatrix.filter((name) => name.endsWith('::acp-acp')).length,
+        1,
+        `${scenario.scenario} should include generic ACP exactly once through the shared matrix`,
+      );
     }
 
     const basicDialogue = parsed.scenarios.find((item) => item.scenario === 'basic-dialogue-suite');
@@ -926,7 +938,7 @@ describe('unit::real-feishu-e2e-harness::scenario-coverage-metadata', () => {
     ]);
 
     const helpText = runHarness(['--help']);
-    assert.match(helpText, /--runtime <claude\|codex\|kimi\|cursor\|zcode\|doubao>/);
+    assert.match(helpText, /--runtime <claude\|codex\|kimi\|cursor\|zcode\|doubao\|agy\|acp>/);
     assert.doesNotMatch(helpText, /--kimi[\w-]*/);
   });
 
@@ -1378,16 +1390,16 @@ describe('unit::real-feishu-e2e-harness::scenario-coverage-metadata', () => {
       executedPercent: 28.6,
     });
     assert.deepEqual(parsed.coverageRates.cardFrontend, {
-      total: 34,
+      total: 42,
       canonicalPass: 1,
       legacyPass: 0,
       diagnosticPass: 0,
       diagnosticFailure: 0,
       dryRun: 1,
-      plannedOnly: 32,
+      plannedOnly: 40,
       executed: 2,
-      canonicalPercent: 2.9,
-      executedPercent: 5.9,
+      canonicalPercent: 2.4,
+      executedPercent: 4.8,
     });
     assert.deepEqual(parsed.coverageRates.cardFrontendTmux, {
       total: 21,

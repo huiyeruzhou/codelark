@@ -12,8 +12,8 @@ import type { OutboundRichCard } from '../../domain/index.js';
 import type { ChannelAddress } from '../../domain/index.js';
 import { configFields, type ConfigPath } from '../../configuration/fields.js';
 
-export type SettingGroupKey = 'runtime' | 'runtime.codex' | 'runtime.claude' | 'runtime.kimi' | 'runtime.cursor' | 'runtime.zcode' | 'runtime.doubao' | 'bridge' | 'channels.feishu';
-export type CurrentSessionConfigSection = 'common' | 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+export type SettingGroupKey = 'runtime' | 'runtime.codex' | 'runtime.claude' | 'runtime.kimi' | 'runtime.cursor' | 'runtime.zcode' | 'runtime.doubao' | 'runtime.agy' | 'runtime.acp' | 'bridge' | 'channels.feishu';
+export type CurrentSessionConfigSection = 'common' | 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 export const SESSION_CONFIG_INHERIT_VALUE = 'clk:config:inherit';
 type SettingControl = 'select' | 'input';
 
@@ -75,6 +75,15 @@ const SETTING_DISPLAY_LABELS: Record<string, string> = {
   doubaoProvider: 'Provider（运行方式）',
   doubaoMode: '模式',
   doubaoReasoningEffort: '思考级别',
+  agyDefaultModel: '模型',
+  agyProvider: 'Provider（运行方式）',
+  agyMode: '模式',
+  agyReasoningEffort: '思考级别',
+  acpAgentId: 'ACP 框架 ID',
+  acpDefaultModel: '模型',
+  acpProvider: 'Provider（运行方式）',
+  acpMode: '模式',
+  acpReasoningEffort: '思考级别',
   defaultWorkspaceRoot: '默认工作目录',
   tmuxCaptureLines: 'tmux 输出行数',
   tmuxEchoInput: '回显 tmux 输入',
@@ -121,6 +130,15 @@ const SETTING_FORM_NAMES: Record<string, string> = {
   doubaoProvider: 'doubao_provider',
   doubaoMode: 'doubao_mode',
   doubaoReasoningEffort: 'doubao_reasoning',
+  agyDefaultModel: 'agy_model',
+  agyProvider: 'agy_provider',
+  agyMode: 'agy_mode',
+  agyReasoningEffort: 'agy_reasoning',
+  acpAgentId: 'acp_agent_id',
+  acpDefaultModel: 'acp_model',
+  acpProvider: 'acp_provider',
+  acpMode: 'acp_mode',
+  acpReasoningEffort: 'acp_reasoning',
   uiAllowLan: 'ui_lan',
   uiAccessToken: 'ui_token',
   historyMessageLimit: 'hist_limit',
@@ -174,6 +192,18 @@ const SETTING_GROUPS: SettingGroupDefinition[] = [
     title: 'Doubao',
     subtitle: 'Doubao CLI (ACP) runtime 的 TOML 默认值。',
     aliases: ['doubao', '[runtime.doubao]'],
+  },
+  {
+    key: 'runtime.agy',
+    title: 'Antigravity (agy)',
+    subtitle: 'Google Antigravity CLI (agy acp) runtime 的 TOML 默认值。',
+    aliases: ['agy', '[runtime.agy]'],
+  },
+  {
+    key: 'runtime.acp',
+    title: '通用 ACP 框架',
+    subtitle: '动态注册 ACP 框架（~/.codelark/acp-agents.json）的 TOML 默认值。',
+    aliases: ['acp', '[runtime.acp]'],
   },
   {
     key: 'bridge',
@@ -300,14 +330,14 @@ const SETTING_DEFINITIONS: SettingDefinition[] = [
     group: 'runtime',
     aliases: ['defaultRuntime', 'agent'],
     label: 'agent',
-    usage: '/set runtime codex|claude|kimi|cursor|zcode|doubao',
+    usage: '/set runtime codex|claude|kimi|cursor|zcode|doubao|agy|acp',
     control: 'select',
-    options: [selectOption('codex'), selectOption('claude'), selectOption('kimi'), selectOption('cursor'), selectOption('zcode'), selectOption('doubao')],
+    options: [selectOption('codex'), selectOption('claude'), selectOption('kimi'), selectOption('cursor'), selectOption('zcode'), selectOption('doubao'), selectOption('agy'), selectOption('acp')],
     read: (config) => config.runtime.agent,
     write(rawValue) {
       const token = rawValue.trim().toLowerCase();
-      if (token === 'codex' || token === 'claude' || token === 'kimi' || token === 'cursor' || token === 'zcode' || token === 'doubao') return patch({ runtime: { agent: token } });
-      return { ok: false, message: 'Runtime 必须是 codex、claude、kimi、cursor、zcode 或 doubao。' };
+      if (token === 'codex' || token === 'claude' || token === 'kimi' || token === 'cursor' || token === 'zcode' || token === 'doubao' || token === 'agy' || token === 'acp') return patch({ runtime: { agent: token } });
+      return { ok: false, message: 'Runtime 必须是 codex、claude、kimi、cursor、zcode、doubao、agy 或 acp。' };
     },
   },
   {
@@ -759,6 +789,141 @@ const SETTING_DEFINITIONS: SettingDefinition[] = [
     },
   },
   {
+    key: 'agyDefaultModel',
+    tomlPath: 'runtime.agy.model',
+    group: 'runtime.agy',
+    aliases: ['agyModel'],
+    label: 'model',
+    usage: '/set agyDefaultModel <model> 或 /set agyDefaultModel default',
+    control: 'input',
+    placeholder: '留空则跟随 Antigravity CLI 默认模型',
+    read: (config) => config.runtime.agy.model || '-',
+    write: writeStringPatch((value) => ({ runtime: { agy: { model: value } } })),
+  },
+  {
+    key: 'agyProvider',
+    tomlPath: 'runtime.agy.provider',
+    group: 'runtime.agy',
+    aliases: ['agyDefaultProvider'],
+    label: 'provider',
+    usage: '/set agyProvider acp',
+    control: 'select',
+    options: [selectOption('acp')],
+    read: (config) => config.runtime.agy.provider || 'acp',
+    write(rawValue) {
+      if (rawValue.trim().toLowerCase() === 'acp') return patch({ runtime: { agy: { provider: 'acp' } } });
+      return { ok: false, message: 'Antigravity (agy) Provider 当前只支持 acp。' };
+    },
+  },
+  {
+    key: 'agyMode',
+    tomlPath: 'runtime.agy.mode',
+    group: 'runtime.agy',
+    aliases: ['agyDefaultMode'],
+    label: 'mode',
+    usage: '/set agyMode normal|plan|accept-edits|auto|yolo',
+    control: 'select',
+    options: [selectOption('normal'), selectOption('plan'), selectOption('accept-edits'), selectOption('auto'), selectOption('yolo')],
+    read: (config) => config.runtime.agy.mode,
+    write(rawValue) {
+      const token = rawValue.trim().toLowerCase();
+      if (token === 'normal' || token === 'plan' || token === 'accept-edits' || token === 'auto' || token === 'yolo') {
+        return patch({ runtime: { agy: { mode: token } } });
+      }
+      return { ok: false, message: 'Antigravity 模式必须是 normal、plan、accept-edits、auto 或 yolo。' };
+    },
+  },
+  {
+    key: 'agyReasoningEffort',
+    tomlPath: 'runtime.agy.reasoning_effort',
+    group: 'runtime.agy',
+    aliases: ['agyReasoning', 'agyEffort'],
+    label: 'reasoning_effort',
+    usage: '/set agyReasoningEffort default|none|low|medium|high|xhigh|max',
+    control: 'select',
+    options: [
+      selectOption('default'),
+      selectOption('none'),
+      selectOption('low'),
+      selectOption('medium'),
+      selectOption('high'),
+      selectOption('xhigh'),
+      selectOption('max'),
+    ],
+    read: (config) => config.runtime.agy.reasoningEffort || 'default',
+    write(rawValue) {
+      const token = rawValue.trim().toLowerCase();
+      if (token === 'default') return patch({ runtime: { agy: { reasoningEffort: '' } } });
+      if (['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(token)) {
+        return patch({ runtime: { agy: { reasoningEffort: token as 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' } } });
+      }
+      return { ok: false, message: 'Antigravity reasoning 必须是 default、none、low、medium、high、xhigh 或 max。' };
+    },
+  },
+  {
+    key: 'acpAgentId',
+    tomlPath: 'runtime.acp.agent_id',
+    group: 'runtime.acp',
+    aliases: ['acpDefaultAgentId'],
+    label: 'agent_id',
+    usage: '/set acpAgentId <id> 或 /set acpAgentId default',
+    control: 'input',
+    placeholder: '~/.codelark/acp-agents.json 中的框架 ID',
+    read: (config) => config.runtime.acp.agentId || '-',
+    write: writeStringPatch((value) => ({ runtime: { acp: { agentId: value.toLowerCase() } } })),
+  },
+  {
+    key: 'acpDefaultModel',
+    tomlPath: 'runtime.acp.model',
+    group: 'runtime.acp',
+    aliases: ['acpModel'],
+    label: 'model',
+    usage: '/set acpDefaultModel <model> 或 /set acpDefaultModel default',
+    control: 'input',
+    placeholder: '留空则跟随已注册 ACP 框架默认模型',
+    read: (config) => config.runtime.acp.model || '-',
+    write: writeStringPatch((value) => ({ runtime: { acp: { model: value } } })),
+  },
+  {
+    key: 'acpProvider',
+    tomlPath: 'runtime.acp.provider',
+    group: 'runtime.acp',
+    aliases: ['acpDefaultProvider'],
+    label: 'provider',
+    usage: '/set acpProvider acp',
+    control: 'select',
+    options: [selectOption('acp')],
+    read: (config) => config.runtime.acp.provider || 'acp',
+    write(rawValue) {
+      if (rawValue.trim().toLowerCase() === 'acp') return patch({ runtime: { acp: { provider: 'acp' } } });
+      return { ok: false, message: '通用 ACP Provider 当前只支持 acp。' };
+    },
+  },
+  {
+    key: 'acpMode',
+    tomlPath: 'runtime.acp.mode',
+    group: 'runtime.acp',
+    aliases: ['acpDefaultMode'],
+    label: 'mode',
+    usage: '/set acpMode normal|yolo|default',
+    control: 'input',
+    placeholder: 'normal、yolo 或框架原生模式 ID（留空跟随框架默认）',
+    read: (config) => config.runtime.acp.mode || '-',
+    write: writeStringPatch((value) => ({ runtime: { acp: { mode: value } } })),
+  },
+  {
+    key: 'acpReasoningEffort',
+    tomlPath: 'runtime.acp.reasoning_effort',
+    group: 'runtime.acp',
+    aliases: ['acpReasoning', 'acpEffort'],
+    label: 'reasoning_effort',
+    usage: '/set acpReasoningEffort default|low|medium|high',
+    control: 'input',
+    placeholder: '思考强度（留空跟随默认）',
+    read: (config) => config.runtime.acp.reasoningEffort || '-',
+    write: writeStringPatch((value) => ({ runtime: { acp: { reasoningEffort: value } } })),
+  },
+  {
     key: 'uiAllowLan',
     tomlPath: 'bridge.ui_allow_lan',
     group: 'bridge',
@@ -914,7 +1079,7 @@ function findGroup(raw: string): SettingGroupDefinition | undefined {
   ));
 }
 
-const CURRENT_RUNTIME_SETTING_KEYS: Record<'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao', string[]> = {
+const CURRENT_RUNTIME_SETTING_KEYS: Record<'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp', string[]> = {
   codex: [
     'defaultModel',
     'defaultMode',
@@ -943,6 +1108,8 @@ const CURRENT_RUNTIME_SETTING_KEYS: Record<'codex' | 'claude' | 'kimi' | 'cursor
   ],
   zcode: ['zcodeDefaultModel', 'zcodeProvider', 'zcodeMode'],
   doubao: ['doubaoDefaultModel', 'doubaoProvider', 'doubaoMode', 'doubaoReasoningEffort'],
+  agy: ['agyDefaultModel', 'agyProvider', 'agyMode', 'agyReasoningEffort'],
+  acp: ['acpAgentId', 'acpDefaultModel', 'acpProvider', 'acpMode', 'acpReasoningEffort'],
 };
 
 const SETTING_GROUP_ORDERS: Partial<Record<SettingGroupKey, string[]>> = {
@@ -982,6 +1149,8 @@ const SETTING_GROUP_ORDERS: Partial<Record<SettingGroupKey, string[]>> = {
   ],
   'runtime.zcode': ['zcodeDefaultModel', 'zcodeProvider', 'zcodeMode'],
   'runtime.doubao': ['doubaoDefaultModel', 'doubaoProvider', 'doubaoMode', 'doubaoReasoningEffort'],
+  'runtime.agy': ['agyDefaultModel', 'agyProvider', 'agyMode', 'agyReasoningEffort'],
+  'runtime.acp': ['acpAgentId', 'acpDefaultModel', 'acpProvider', 'acpMode', 'acpReasoningEffort'],
 };
 
 function groupDefinitions(groupKey: SettingGroupKey): SettingDefinition[] {
@@ -993,10 +1162,14 @@ function groupDefinitions(groupKey: SettingGroupKey): SettingDefinition[] {
 }
 
 export function runtimeSettingDefinitions(
-  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao',
+  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp',
   options: { sessionWritableOnly?: boolean } = {},
 ): SettingDefinition[] {
-  const definitions = groupDefinitions(runtime === 'doubao'
+  const definitions = groupDefinitions(runtime === 'acp'
+    ? 'runtime.acp'
+    : runtime === 'agy'
+    ? 'runtime.agy'
+    : runtime === 'doubao'
     ? 'runtime.doubao'
     : runtime === 'zcode'
     ? 'runtime.zcode'
@@ -1017,7 +1190,7 @@ export function settingConfigPath(definition: Pick<SettingDefinition, 'tomlPath'
 }
 
 export function currentSessionSettingDefinitions(
-  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao',
+  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp',
 ): SettingDefinition[] {
   return runtimeSettingDefinitions(runtime, { sessionWritableOnly: true });
 }

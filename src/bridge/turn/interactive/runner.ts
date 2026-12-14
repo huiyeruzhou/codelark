@@ -52,6 +52,8 @@ import {
   getSessionCursorSessionId,
   getSessionZcodeSessionId,
   getSessionDoubaoSessionId,
+  getSessionAgySessionId,
+  getSessionAcpSessionId,
   getSessionRuntimeTmuxSessionName,
   getSessionWorkingDirectory,
 } from '../../../domain/session-runtime.js';
@@ -63,6 +65,8 @@ import {
   resolveCursorRuntimeConfig,
   resolveZcodeRuntimeConfig,
   resolveDoubaoRuntimeConfig,
+  resolveAgyRuntimeConfig,
+  resolveAcpRuntimeConfig,
   resolveRuntimeMetadataConfig,
 } from '../../session/support.js';
 import { maskSecrets } from '../../../shared/logger.js';
@@ -282,7 +286,11 @@ export async function runInteractiveMessage(
     if (targetBinding.id === binding.id && initialSession) {
       const displayRuntime = getSessionActiveRuntime(initialSession) || 'codex';
       const metadata = resolveRuntimeMetadataConfig(initialSession, displayRuntime, binding);
-      const threadId = displayRuntime === 'doubao'
+      const threadId = displayRuntime === 'acp'
+        ? getSessionAcpSessionId(initialSession) || ''
+        : displayRuntime === 'agy'
+        ? getSessionAgySessionId(initialSession) || ''
+        : displayRuntime === 'doubao'
         ? getSessionDoubaoSessionId(initialSession) || ''
         : displayRuntime === 'zcode'
         ? getSessionZcodeSessionId(initialSession) || ''
@@ -293,7 +301,11 @@ export async function runInteractiveMessage(
         : displayRuntime === 'claude'
           ? getSessionClaudeSessionId(initialSession) || ''
           : getSessionCodexThreadId(initialSession) || '';
-      const executionProvider = displayRuntime === 'doubao'
+      const executionProvider = displayRuntime === 'acp'
+        ? resolveAcpRuntimeConfig(initialSession, binding).provider
+        : displayRuntime === 'agy'
+        ? resolveAgyRuntimeConfig(initialSession, binding).provider
+        : displayRuntime === 'doubao'
         ? resolveDoubaoRuntimeConfig(initialSession, binding).provider
         : displayRuntime === 'zcode'
         ? resolveZcodeRuntimeConfig(initialSession, binding).provider
@@ -328,6 +340,9 @@ export async function runInteractiveMessage(
   const isKimiMirrorTurn = activeRuntime === 'kimi';
   const isCursorAcpTurn = activeRuntime === 'cursor' && resolveCursorRuntimeConfig(initialSession, binding).provider === 'acp';
   const isDoubaoAcpTurn = activeRuntime === 'doubao';
+  const isAgyAcpTurn = activeRuntime === 'agy';
+  const isGenericAcpTurn = activeRuntime === 'acp';
+  const isAnyAcpTurn = isCursorAcpTurn || isDoubaoAcpTurn || isAgyAcpTurn || isGenericAcpTurn;
   const isCursorTranscriptTurn = activeRuntime === 'cursor' && !isCursorAcpTurn;
   const isZcodeTranscriptTurn = activeRuntime === 'zcode';
   const isRuntimeMirrorTurn = isClaudeMirrorTurn || isCodexMirrorTurn || isKimiMirrorTurn;
@@ -418,6 +433,10 @@ export async function runInteractiveMessage(
           ? getSessionZcodeSessionId(initialSession)
           : activeRuntime === 'doubao'
             ? getSessionDoubaoSessionId(initialSession)
+          : activeRuntime === 'agy'
+            ? getSessionAgySessionId(initialSession)
+          : activeRuntime === 'acp'
+            ? getSessionAcpSessionId(initialSession)
         : turnClassification.codexThreadId,
     requestMessageId,
     streamKey,
@@ -660,7 +679,7 @@ export async function runInteractiveMessage(
     }
   };
 
-  if (deps.onHostedAcpCardCheckpoint && (isCursorAcpTurn || isDoubaoAcpTurn)) {
+  if (deps.onHostedAcpCardCheckpoint && isAnyAcpTurn) {
     cardCheckpointTimer = setInterval(() => {
       void syncHostedCardCheckpoint(false);
     }, 2_000);
@@ -761,7 +780,7 @@ export async function runInteractiveMessage(
             const tags = (metadata.tags || []).filter((tag) => !tag.toLowerCase().startsWith('model:'));
             streamUi.pushMetadata({ ...metadata, tags: [...tags, `model:${identity.model}`] });
           }
-          if (isCursorAcpTurn || isDoubaoAcpTurn) return;
+          if (isAnyAcpTurn) return;
           if (identity.runtime === 'claude' || identity.runtime === 'kimi' || identity.runtime === 'cursor' || identity.runtime === 'zcode') {
             ensureMirrorSuppression(preparedPromptText);
             runtimeMirrorActivated = true;

@@ -17,7 +17,12 @@ import {
 } from '../../turn/turn-classifier.js';
 import { getBridgeSessionDisplayTitle } from '../display/session-display-query.js';
 import {
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionActiveRuntime,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
   getSessionClaudeCwd,
   getSessionClaudeSessionId,
   getSessionCodexTitle,
@@ -70,7 +75,8 @@ export interface BindingSummary {
   currentTargetLabel: string;
   currentSessionId: string;
   currentSessionName: string;
-  currentRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+  currentRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
+  currentAcpAgentId?: string;
   currentThreadId?: string;
   currentRuntimeThreadId?: string;
   currentClaudeCwd?: string;
@@ -78,6 +84,8 @@ export interface BindingSummary {
   currentCursorCwd?: string;
   currentZcodeCwd?: string;
   currentDoubaoCwd?: string;
+  currentAgyCwd?: string;
+  currentAcpCwd?: string;
   runtimeStatus?: BridgeSession['runtime_status'];
   queuedCount?: number;
   mirrorStatus?: BridgeSession['mirror_status'];
@@ -207,7 +215,7 @@ function describeBridgeSessionTarget(
 ): {
   targetLabel: string;
   targetSessionId: string;
-  targetRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+  targetRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
   targetThreadId?: string;
   targetRuntimeThreadId?: string;
   targetClaudeCwd?: string;
@@ -231,6 +239,10 @@ function describeBridgeSessionTarget(
           ? 'zcode'
           : rawRuntime === 'doubao'
             ? 'doubao'
+            : rawRuntime === 'agy'
+              ? 'agy'
+              : rawRuntime === 'acp'
+                ? 'acp'
         : 'codex';
   const codexThreadId = getCodexThreadId(session) || undefined;
   const claudeSessionId = getSessionClaudeSessionId(session) || undefined;
@@ -238,6 +250,8 @@ function describeBridgeSessionTarget(
   const cursorSessionId = getSessionCursorSessionId(session) || undefined;
   const zcodeSessionId = getSessionZcodeSessionId(session) || undefined;
   const doubaoSessionId = getSessionDoubaoSessionId(session) || undefined;
+  const agySessionId = getSessionAgySessionId(session) || undefined;
+  const acpSessionId = getSessionAcpSessionId(session) || undefined;
 
   return {
     targetLabel: getSessionName(session),
@@ -254,6 +268,10 @@ function describeBridgeSessionTarget(
             ? zcodeSessionId
             : activeRuntime === 'doubao'
               ? doubaoSessionId
+              : activeRuntime === 'agy'
+                ? agySessionId
+                : activeRuntime === 'acp'
+                  ? acpSessionId
           : codexThreadId,
     targetClaudeCwd: activeRuntime === 'claude' ? getSessionClaudeCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
     targetKimiCwd: activeRuntime === 'kimi' ? getSessionKimiCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
@@ -456,7 +474,7 @@ export function listBindingSummaries(store: BridgeStore): BindingSummary[] {
     const session = store.getSession(binding.bridgeSessionId);
     const currentThreadId = getCodexThreadId(session) || undefined;
     const rawRuntime = getSessionActiveRuntime(session);
-    const currentRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' = rawRuntime === 'claude'
+    const currentRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp' = rawRuntime === 'claude'
       ? 'claude'
       : rawRuntime === 'kimi'
         ? 'kimi'
@@ -466,7 +484,12 @@ export function listBindingSummaries(store: BridgeStore): BindingSummary[] {
             ? 'zcode'
             : rawRuntime === 'doubao'
               ? 'doubao'
+              : rawRuntime === 'agy'
+                ? 'agy'
+                : rawRuntime === 'acp'
+                  ? 'acp'
           : 'codex';
+    const currentAcpAgentId = currentRuntime === 'acp' ? getSessionAcpAgentId(session) || undefined : undefined;
     const currentRuntimeThreadId = currentRuntime === 'claude'
       ? getSessionClaudeSessionId(session) || undefined
       : currentRuntime === 'kimi'
@@ -477,6 +500,10 @@ export function listBindingSummaries(store: BridgeStore): BindingSummary[] {
             ? getSessionZcodeSessionId(session) || undefined
             : currentRuntime === 'doubao'
               ? getSessionDoubaoSessionId(session) || undefined
+              : currentRuntime === 'agy'
+                ? getSessionAgySessionId(session) || undefined
+                : currentRuntime === 'acp'
+                  ? getSessionAcpSessionId(session) || undefined
           : currentThreadId;
     const fallbackSession = { id: binding.bridgeSessionId } as BridgeSession;
     const currentTargetLabel = getSessionName(session || fallbackSession);
@@ -499,6 +526,7 @@ export function listBindingSummaries(store: BridgeStore): BindingSummary[] {
       currentSessionId: binding.bridgeSessionId,
       currentSessionName: session ? getSessionName(session) : binding.bridgeSessionId.slice(0, 8),
       currentRuntime,
+      currentAcpAgentId,
       currentThreadId,
       currentRuntimeThreadId,
       currentClaudeCwd: currentRuntime === 'claude' ? getSessionClaudeCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
@@ -506,6 +534,8 @@ export function listBindingSummaries(store: BridgeStore): BindingSummary[] {
       currentCursorCwd: currentRuntime === 'cursor' ? getSessionCursorCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
       currentZcodeCwd: currentRuntime === 'zcode' ? getSessionZcodeCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
       currentDoubaoCwd: currentRuntime === 'doubao' ? getSessionDoubaoCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
+      currentAgyCwd: currentRuntime === 'agy' ? getSessionAgyCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
+      currentAcpCwd: currentRuntime === 'acp' ? getSessionAcpCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined,
       runtimeStatus: session?.runtime_status,
       queuedCount: session?.queued_count,
       mirrorStatus: session?.mirror_status,

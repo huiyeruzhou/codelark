@@ -27,6 +27,9 @@ export function uiClientScript(runtimeStatusSource: string): string {
         sessionHistoryMessageModes: {},
         activeChannelId: '',
         channelDraft: null,
+        acpAgents: [],
+        acpPresets: [],
+        activeAcpAgentId: '',
         activeSessionRenameRef: '',
         activeSessionConfigBridgeSessionId: '',
         activeSessionConfigRuntime: 'codex',
@@ -156,7 +159,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
       }
 
       function sessionCodexThreadId(session) {
-        if (!session || session.runtime === 'claude' || session.kind === 'claude' || session.runtime === 'kimi' || session.kind === 'kimi' || session.runtime === 'cursor' || session.kind === 'cursor' || session.runtime === 'zcode' || session.kind === 'zcode' || session.runtime === 'doubao' || session.kind === 'doubao') return '';
+        if (!session || session.runtime === 'claude' || session.kind === 'claude' || session.runtime === 'kimi' || session.kind === 'kimi' || session.runtime === 'cursor' || session.kind === 'cursor' || session.runtime === 'zcode' || session.kind === 'zcode' || session.runtime === 'doubao' || session.kind === 'doubao' || session.runtime === 'agy' || session.kind === 'agy' || session.runtime === 'acp' || session.kind === 'acp') return '';
         return (session.codexThreadId || session.threadId) || '';
       }
 
@@ -210,8 +213,18 @@ export function uiClientScript(runtimeStatusSource: string): string {
         return session.doubaoCwd || session.cwd || '';
       }
 
+      function sessionAgySessionId(session) {
+        if (!session || (session.runtime !== 'agy' && session.kind !== 'agy')) return '';
+        return session.agySessionId || session.threadId || '';
+      }
+
+      function sessionAgyCwd(session) {
+        if (!session || (session.runtime !== 'agy' && session.kind !== 'agy')) return '';
+        return session.agyCwd || session.cwd || '';
+      }
+
       function sessionRuntimeThreadId(session) {
-        return sessionClaudeSessionId(session) || sessionKimiSessionId(session) || sessionCursorSessionId(session) || sessionZcodeSessionId(session) || sessionDoubaoSessionId(session) || sessionCodexThreadId(session);
+        return sessionClaudeSessionId(session) || sessionKimiSessionId(session) || sessionCursorSessionId(session) || sessionZcodeSessionId(session) || sessionDoubaoSessionId(session) || sessionAgySessionId(session) || sessionCodexThreadId(session);
       }
 
       function sessionMatchesFilter(session) {
@@ -236,6 +249,9 @@ export function uiClientScript(runtimeStatusSource: string): string {
           session.cursorSessionId,
           session.zcodeSessionId,
           session.doubaoSessionId,
+          session.agySessionId,
+          session.acpAgentId,
+          session.acpSessionId,
           session.executionProvider,
           session.codexProvider,
           session.creatorLabel,
@@ -257,6 +273,8 @@ export function uiClientScript(runtimeStatusSource: string): string {
         if (zcodeSessionId) return 'zcode:' + encodeURIComponent(zcodeSessionId) + ':' + encodeURIComponent(sessionZcodeCwd(session));
         const doubaoSessionId = sessionDoubaoSessionId(session);
         if (doubaoSessionId) return 'doubao:' + encodeURIComponent(doubaoSessionId) + ':' + encodeURIComponent(sessionDoubaoCwd(session));
+        const agySessionId = sessionAgySessionId(session);
+        if (agySessionId) return 'agy:' + encodeURIComponent(agySessionId) + ':' + encodeURIComponent(sessionAgyCwd(session));
         const codexThreadId = sessionCodexThreadId(session);
         return codexThreadId ? 'codex:' + codexThreadId : '';
       }
@@ -274,6 +292,8 @@ export function uiClientScript(runtimeStatusSource: string): string {
         const zcodeCwd = sessionZcodeCwd(session);
         const doubaoSessionId = sessionDoubaoSessionId(session);
         const doubaoCwd = sessionDoubaoCwd(session);
+        const agySessionId = sessionAgySessionId(session);
+        const agyCwd = sessionAgyCwd(session);
         return 'data-session-ref="' + escapeHtml(sessionRef(session)) + '"'
           + (bridgeSessionId ? ' data-bridge-session-id="' + escapeHtml(bridgeSessionId) + '"' : '')
           + (codexThreadId ? ' data-codex-thread-id="' + escapeHtml(codexThreadId) + '"' : '')
@@ -286,7 +306,9 @@ export function uiClientScript(runtimeStatusSource: string): string {
           + (zcodeSessionId ? ' data-zcode-session-id="' + escapeHtml(zcodeSessionId) + '"' : '')
           + (zcodeCwd ? ' data-zcode-cwd="' + escapeHtml(zcodeCwd) + '"' : '')
           + (doubaoSessionId ? ' data-doubao-session-id="' + escapeHtml(doubaoSessionId) + '"' : '')
-          + (doubaoCwd ? ' data-doubao-cwd="' + escapeHtml(doubaoCwd) + '"' : '');
+          + (doubaoCwd ? ' data-doubao-cwd="' + escapeHtml(doubaoCwd) + '"' : '')
+          + (agySessionId ? ' data-agy-session-id="' + escapeHtml(agySessionId) + '"' : '')
+          + (agyCwd ? ' data-agy-cwd="' + escapeHtml(agyCwd) + '"' : '');
       }
 
       function sessionIdentityPayload(ref) {
@@ -338,6 +360,15 @@ export function uiClientScript(runtimeStatusSource: string): string {
             doubaoCwd: decodeURIComponent(raw.slice(separator + 1)),
           };
         }
+        if (value.startsWith('agy:')) {
+          const raw = value.slice('agy:'.length);
+          const separator = raw.indexOf(':');
+          if (separator < 0) return {};
+          return {
+            agySessionId: decodeURIComponent(raw.slice(0, separator)),
+            agyCwd: decodeURIComponent(raw.slice(separator + 1)),
+          };
+        }
         return {};
       }
 
@@ -356,6 +387,8 @@ export function uiClientScript(runtimeStatusSource: string): string {
         if (identity.zcodeCwd) params.set('zcodeCwd', identity.zcodeCwd);
         if (identity.doubaoSessionId) params.set('doubaoSessionId', identity.doubaoSessionId);
         if (identity.doubaoCwd) params.set('doubaoCwd', identity.doubaoCwd);
+        if (identity.agySessionId) params.set('agySessionId', identity.agySessionId);
+        if (identity.agyCwd) params.set('agyCwd', identity.agyCwd);
         return params.toString();
       }
 
@@ -384,6 +417,10 @@ export function uiClientScript(runtimeStatusSource: string): string {
             && binding.currentRuntime === 'doubao'
             && binding.currentRuntimeThreadId === identity.doubaoSessionId
             && (!identity.doubaoCwd || binding.currentDoubaoCwd === identity.doubaoCwd))
+          || (identity.agySessionId
+            && binding.currentRuntime === 'agy'
+            && binding.currentRuntimeThreadId === identity.agySessionId
+            && (!identity.agyCwd || binding.currentAgyCwd === identity.agyCwd))
         );
       }
 
@@ -487,11 +524,12 @@ export function uiClientScript(runtimeStatusSource: string): string {
         const isCursor = option.runtime === 'cursor' || option.kind === 'cursor';
         const isZcode = option.runtime === 'zcode' || option.kind === 'zcode';
         const isDoubao = option.runtime === 'doubao' || option.kind === 'doubao';
+        const isAgy = option.runtime === 'agy' || option.kind === 'agy';
         return {
-          kind: isBridge ? 'bridge' : (isKimi ? 'kimi' : isClaude ? 'claude' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : 'codex'),
-          runtime: option.runtime || (isKimi ? 'kimi' : isClaude ? 'claude' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : 'codex'),
+          kind: isBridge ? 'bridge' : (isKimi ? 'kimi' : isClaude ? 'claude' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : isAgy ? 'agy' : 'codex'),
+          runtime: option.runtime || (isKimi ? 'kimi' : isClaude ? 'claude' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : isAgy ? 'agy' : 'codex'),
           bridgeSessionId: option.bridgeSessionId || option.sessionId || (isBridge ? option.id : ''),
-          codexThreadId: isClaude || isKimi || isCursor || isZcode || isDoubao ? '' : option.codexThreadId || option.threadId || (isBridge ? '' : option.id),
+          codexThreadId: isClaude || isKimi || isCursor || isZcode || isDoubao || isAgy ? '' : option.codexThreadId || option.threadId || (isBridge ? '' : option.id),
           claudeSessionId: option.claudeSessionId || (isClaude ? option.threadId || option.id : ''),
           claudeCwd: option.claudeCwd || (isClaude ? option.cwd || '' : ''),
           kimiSessionId: option.kimiSessionId || (isKimi ? option.threadId || option.id : ''),
@@ -502,12 +540,14 @@ export function uiClientScript(runtimeStatusSource: string): string {
           zcodeCwd: option.zcodeCwd || (isZcode ? option.cwd || '' : ''),
           doubaoSessionId: option.doubaoSessionId || (isDoubao ? option.threadId || option.id : ''),
           doubaoCwd: option.doubaoCwd || (isDoubao ? option.cwd || '' : ''),
+          agySessionId: option.agySessionId || (isAgy ? option.threadId || option.id : ''),
+          agyCwd: option.agyCwd || (isAgy ? option.cwd || '' : ''),
           sessionId: option.sessionId || (isBridge ? option.id : ''),
           threadId: option.threadId || (isBridge ? '' : option.id),
           title: option.label,
           cwd: option.cwd || '',
-          originator: isBridge ? 'Bridge / IM' : isKimi ? 'Kimi Code' : isClaude ? 'Claude Code' : isCursor ? 'Cursor Agent' : isZcode ? 'ZCode' : isDoubao ? 'Doubao' : 'Codex Native',
-          source: isBridge ? 'bridge' : isKimi ? 'kimi' : isClaude ? 'claude' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : 'codex',
+          originator: isBridge ? 'Bridge / IM' : isKimi ? 'Kimi Code' : isClaude ? 'Claude Code' : isCursor ? 'Cursor Agent' : isZcode ? 'ZCode' : isDoubao ? 'Doubao' : isAgy ? 'Antigravity CLI' : 'Codex Native',
+          source: isBridge ? 'bridge' : isKimi ? 'kimi' : isClaude ? 'claude' : isCursor ? 'cursor' : isZcode ? 'zcode' : isDoubao ? 'doubao' : isAgy ? 'agy' : 'codex',
           creatorKind: isBridge ? 'bridge' : 'native',
           creatorLabel: isBridge ? 'Bridge' : 'Native',
           creatorClass: isBridge ? 'bridge' : 'native',
@@ -620,6 +660,15 @@ export function uiClientScript(runtimeStatusSource: string): string {
           doubaoDefaultModel: document.getElementById('doubaoDefaultModel').value,
           doubaoMode: document.getElementById('doubaoMode').value,
           doubaoReasoningEffort: document.getElementById('doubaoReasoningEffort').value,
+          agyProvider: document.getElementById('agyProvider').value,
+          agyDefaultModel: document.getElementById('agyDefaultModel').value,
+          agyMode: document.getElementById('agyMode').value,
+          agyReasoningEffort: document.getElementById('agyReasoningEffort').value,
+          acpAgentId: document.getElementById('acpAgentId').value,
+          acpProvider: document.getElementById('acpProvider').value,
+          acpDefaultModel: document.getElementById('acpDefaultModel').value,
+          acpMode: document.getElementById('acpMode').value,
+          acpReasoningEffort: document.getElementById('acpReasoningEffort').value,
           uiAllowLan: document.getElementById('uiAllowLan').checked,
           uiAccessToken: document.getElementById('uiAccessToken').value,
         };
@@ -701,6 +750,10 @@ export function uiClientScript(runtimeStatusSource: string): string {
             await loadBindings();
             return;
           }
+          if (page === 'acp-agents') {
+            await loadAcpAgents();
+            return;
+          }
           if (page === 'logs') {
             await loadLogs();
           }
@@ -725,7 +778,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
       }
 
       function setActivePage(page, syncHash) {
-        const nextPage = ['overview', 'app-server', 'sessions', 'session-history', 'config', 'commands', 'channels', 'logs'].includes(page) ? page : 'overview';
+        const nextPage = ['overview', 'app-server', 'sessions', 'session-history', 'config', 'acp-agents', 'commands', 'channels', 'logs'].includes(page) ? page : 'overview';
         state.activePage = nextPage;
 
         document.querySelectorAll('.nav-link').forEach((element) => {
@@ -753,7 +806,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
       }
 
       function setActiveConfigTab(tab) {
-        const nextTab = ['common', 'codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'web'].includes(tab) ? tab : 'common';
+        const nextTab = ['common', 'codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy', 'acp', 'web'].includes(tab) ? tab : 'common';
         state.activeConfigTab = nextTab;
         document.querySelectorAll('[data-config-tab]').forEach((element) => {
           const active = element.dataset.configTab === nextTab;
@@ -962,7 +1015,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
       }
 
       function renderRuntimeStatuses() {
-        for (const runtime of ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao']) {
+        for (const runtime of ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy', 'acp']) {
           const projection = runtimeStatusProjection(runtime);
           const item = document.querySelector('.runtime-status-item[data-runtime="' + runtime + '"]');
           if (item) {
@@ -1018,6 +1071,15 @@ export function uiClientScript(runtimeStatusSource: string): string {
         doubaoDefaultModel: 'Doubao 默认模型',
         doubaoMode: 'Doubao 默认模式',
         doubaoReasoningEffort: 'Doubao 思考级别',
+        agyProvider: '默认 Antigravity Provider',
+        agyDefaultModel: 'Antigravity 默认模型',
+        agyMode: 'Antigravity 默认模式',
+        agyReasoningEffort: 'Antigravity 思考级别',
+        acpAgentId: '默认 ACP 框架 ID',
+        acpProvider: '默认 ACP Provider',
+        acpDefaultModel: 'ACP 默认模型',
+        acpMode: 'ACP 默认模式',
+        acpReasoningEffort: 'ACP 思考级别',
         uiAllowLan: '允许局域网访问 Web 控制台',
         uiAccessToken: '局域网访问 token',
       };
@@ -1059,6 +1121,15 @@ export function uiClientScript(runtimeStatusSource: string): string {
         'doubaoDefaultModel',
         'doubaoMode',
         'doubaoReasoningEffort',
+        'agyProvider',
+        'agyDefaultModel',
+        'agyMode',
+        'agyReasoningEffort',
+        'acpAgentId',
+        'acpProvider',
+        'acpDefaultModel',
+        'acpMode',
+        'acpReasoningEffort',
         'uiAllowLan',
         'uiAccessToken',
       ]);
@@ -1398,6 +1469,12 @@ export function uiClientScript(runtimeStatusSource: string): string {
         const doubaoPhysical = Number.isFinite(Number(counts.doubaoPhysical))
           ? Number(counts.doubaoPhysical)
           : allSessions.filter((session) => session.kind === 'doubao').length;
+        const agyPhysical = Number.isFinite(Number(counts.agyPhysical))
+          ? Number(counts.agyPhysical)
+          : allSessions.filter((session) => session.kind === 'agy').length;
+        const acpPhysical = Number.isFinite(Number(counts.acpPhysical))
+          ? Number(counts.acpPhysical)
+          : allSessions.filter((session) => session.kind === 'acp').length;
         const bridgeStored = Number.isFinite(Number(counts.bridgeStored))
           ? Number(counts.bridgeStored)
           : allSessions.filter((session) => session.kind === 'bridge').length;
@@ -1416,8 +1493,10 @@ export function uiClientScript(runtimeStatusSource: string): string {
           + ' · Cursor ' + cursorPhysical + ' 条'
           + ' · ZCode ' + zcodePhysical + ' 条'
           + ' · Doubao ' + doubaoPhysical + ' 条'
+          + ' · Antigravity ' + agyPhysical + ' 条'
+          + (acpPhysical > 0 ? ' · ACP ' + acpPhysical + ' 条' : '')
           + ' · Bridge 存储 ' + bridgeStored + ' 条'
-          + (bridgeWithoutCodexThread > 0 ? '（' + bridgeWithoutCodexThread + ' 条没有 Codex thread；可能是 Claude、Kimi、Cursor、ZCode、Doubao 或纯 Bridge 会话）' : '')
+          + (bridgeWithoutCodexThread > 0 ? '（' + bridgeWithoutCodexThread + ' 条没有 Codex thread；可能是 Claude、Kimi、Cursor、ZCode、Doubao、Antigravity、ACP 或纯 Bridge 会话）' : '')
           + (dedupedBridgeRows > 0 ? ' · 已按 runtime identity 合并 ' + dedupedBridgeRows + ' 条重复映射' : '');
         setText('runtimeSessionsRootStatus', state.codexRoot);
 
@@ -1762,6 +1841,15 @@ export function uiClientScript(runtimeStatusSource: string): string {
         document.getElementById('doubaoDefaultModel').value = config.doubaoDefaultModel || '';
         document.getElementById('doubaoMode').value = config.doubaoMode || 'normal';
         document.getElementById('doubaoReasoningEffort').value = config.doubaoReasoningEffort || '';
+        document.getElementById('agyProvider').value = config.agyProvider || 'acp';
+        document.getElementById('agyDefaultModel').value = config.agyDefaultModel || '';
+        document.getElementById('agyMode').value = config.agyMode || 'normal';
+        document.getElementById('agyReasoningEffort').value = config.agyReasoningEffort || '';
+        document.getElementById('acpAgentId').value = config.acpAgentId || '';
+        document.getElementById('acpProvider').value = config.acpProvider || 'acp';
+        document.getElementById('acpDefaultModel').value = config.acpDefaultModel || '';
+        document.getElementById('acpMode').value = config.acpMode || '';
+        document.getElementById('acpReasoningEffort').value = config.acpReasoningEffort || '';
         document.getElementById('uiAllowLan').checked = config.uiAllowLan === true;
         document.getElementById('uiAccessToken').value = config.uiAccessToken || '';
         renderUiAccess();
@@ -1935,6 +2023,8 @@ export function uiClientScript(runtimeStatusSource: string): string {
         if (source === 'cursor') return 'Cursor Agent';
         if (source === 'zcode') return 'ZCode';
         if (source === 'doubao') return 'Doubao';
+        if (source === 'agy') return 'Antigravity CLI';
+        if (source === 'acp') return '通用 ACP';
         return source === 'bridge' ? 'Bridge / IM' : 'Codex Native';
       }
 
@@ -2204,6 +2294,10 @@ export function uiClientScript(runtimeStatusSource: string): string {
                 ? 'zcode'
                 : config.activeRuntime === 'doubao'
                   ? 'doubao'
+                  : config.activeRuntime === 'agy'
+                    ? 'agy'
+                    : config.activeRuntime === 'acp'
+                      ? 'acp'
               : 'codex';
         state.activeSessionConfigRuntime = activeRuntime;
         const isClaude = activeRuntime === 'claude';
@@ -2211,13 +2305,17 @@ export function uiClientScript(runtimeStatusSource: string): string {
         const isCursor = activeRuntime === 'cursor';
         const isZcode = activeRuntime === 'zcode';
         const isDoubao = activeRuntime === 'doubao';
-        document.getElementById('sessionConfigCodexBlock').hidden = isClaude || isKimi || isCursor || isZcode || isDoubao;
-        document.getElementById('sessionConfigCodexSandboxBlock').hidden = isClaude || isKimi || isCursor || isZcode || isDoubao;
+        const isAgy = activeRuntime === 'agy';
+        const isAcp = activeRuntime === 'acp';
+        document.getElementById('sessionConfigCodexBlock').hidden = isClaude || isKimi || isCursor || isZcode || isDoubao || isAgy || isAcp;
+        document.getElementById('sessionConfigCodexSandboxBlock').hidden = isClaude || isKimi || isCursor || isZcode || isDoubao || isAgy || isAcp;
         document.getElementById('sessionConfigClaudeBlock').hidden = !isClaude;
         document.getElementById('sessionConfigKimiBlock').hidden = !isKimi;
         document.getElementById('sessionConfigCursorBlock').hidden = !isCursor;
         document.getElementById('sessionConfigZcodeBlock').hidden = !isZcode;
         document.getElementById('sessionConfigDoubaoBlock').hidden = !isDoubao;
+        document.getElementById('sessionConfigAgyBlock').hidden = !isAgy;
+        document.getElementById('sessionConfigAcpBlock').hidden = !isAcp;
         document.getElementById('sessionConfigName').value = config.name || config.title || '';
         document.getElementById('sessionConfigCwd').value = config.workingDirectory || '';
         renderModelOptionsForSelect(document.getElementById('sessionConfigModel'), config.model || '', '跟随全局 / Codex 默认模型');
@@ -2246,6 +2344,15 @@ export function uiClientScript(runtimeStatusSource: string): string {
         document.getElementById('sessionConfigDoubaoProvider').value = config.doubaoProvider || '';
         document.getElementById('sessionConfigDoubaoMode').value = config.doubaoMode || '';
         document.getElementById('sessionConfigDoubaoReasoning').value = config.doubaoReasoningEffort || '';
+        document.getElementById('sessionConfigAgyModel').value = config.agyModel || '';
+        document.getElementById('sessionConfigAgyProvider').value = config.agyProvider || '';
+        document.getElementById('sessionConfigAgyMode').value = config.agyMode || '';
+        document.getElementById('sessionConfigAgyReasoning').value = config.agyReasoningEffort || '';
+        document.getElementById('sessionConfigAcpAgentId').value = config.acpAgentId || '';
+        document.getElementById('sessionConfigAcpModel').value = config.acpModel || '';
+        document.getElementById('sessionConfigAcpProvider').value = config.acpProvider || '';
+        document.getElementById('sessionConfigAcpMode').value = config.acpMode || '';
+        document.getElementById('sessionConfigAcpReasoning').value = config.acpReasoningEffort || '';
         document.getElementById('sessionConfigPrompt').value = config.systemPrompt || '';
       }
 
@@ -2281,6 +2388,15 @@ export function uiClientScript(runtimeStatusSource: string): string {
           doubaoProvider: document.getElementById('sessionConfigDoubaoProvider').value,
           doubaoMode: document.getElementById('sessionConfigDoubaoMode').value,
           doubaoReasoningEffort: document.getElementById('sessionConfigDoubaoReasoning').value,
+          agyModel: document.getElementById('sessionConfigAgyModel').value,
+          agyProvider: document.getElementById('sessionConfigAgyProvider').value,
+          agyMode: document.getElementById('sessionConfigAgyMode').value,
+          agyReasoningEffort: document.getElementById('sessionConfigAgyReasoning').value,
+          acpAgentId: document.getElementById('sessionConfigAcpAgentId').value,
+          acpModel: document.getElementById('sessionConfigAcpModel').value,
+          acpProvider: document.getElementById('sessionConfigAcpProvider').value,
+          acpMode: document.getElementById('sessionConfigAcpMode').value,
+          acpReasoningEffort: document.getElementById('sessionConfigAcpReasoning').value,
           systemPrompt: document.getElementById('sessionConfigPrompt').value,
         };
       }
@@ -2930,9 +3046,335 @@ export function uiClientScript(runtimeStatusSource: string): string {
         }
       });
 
+      function splitAcpArgsText(raw) {
+        const text = String(raw || '').trim();
+        if (!text) return [];
+        const tokens = [];
+        let current = '';
+        let quote = '';
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          if (quote) {
+            if (ch === quote) {
+              quote = '';
+            } else if (ch === '\\\\' && i + 1 < text.length) {
+              current += text[++i];
+            } else {
+              current += ch;
+            }
+          } else if (ch === '"' || ch === "'") {
+            quote = ch;
+          } else if (/\\s/.test(ch)) {
+            if (current) {
+              tokens.push(current);
+              current = '';
+            }
+          } else {
+            current += ch;
+          }
+        }
+        if (current) tokens.push(current);
+        return tokens;
+      }
+
+      function formatAcpEnvLines(env) {
+        if (!env || typeof env !== 'object') return '';
+        return Object.keys(env).sort().map((key) => key + '=' + String(env[key] || '')).join('\\n');
+      }
+
+      function parseAcpEnvLines(raw) {
+        const result = {};
+        const lines = String(raw || '').split(/\\r?\\n/);
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith('#')) continue;
+          const idx = line.indexOf('=');
+          if (idx <= 0) continue;
+          const key = line.slice(0, idx).trim();
+          const val = line.slice(idx + 1).trim();
+          if (key) result[key] = val;
+        }
+        return result;
+      }
+
+      function renderAcpProbeBox(probe, summary) {
+        const statusEl = document.getElementById('acpProbeStatusLabel');
+        const detailsEl = document.getElementById('acpProbeDetails');
+        if (!statusEl || !detailsEl) return;
+        if (!probe) {
+          statusEl.className = 'small';
+          statusEl.textContent = '尚未探测';
+          detailsEl.innerHTML = '点击“保存并探测”或“探测当前填写”，将实际拉起子进程执行 ACP <code>initialize</code> + <code>session/new</code> 并回显模型/模式选项。';
+          return;
+        }
+        if (probe.ok) {
+          statusEl.className = 'acp-badge-ok';
+          statusEl.textContent = '探测通过' + (probe.agentInfo && probe.agentInfo.name ? ' · ' + probe.agentInfo.name : '');
+          const parts = [];
+          if (summary) parts.push('<div><strong>摘要：</strong>' + escapeHtml(summary) + '</div>');
+          if (probe.protocolVersion) parts.push('<div><strong>协议版本：</strong>v' + escapeHtml(String(probe.protocolVersion)) + '</div>');
+          if (Array.isArray(probe.modes) && probe.modes.length) {
+            parts.push('<div><strong>Modes：</strong><code>' + escapeHtml(probe.modes.map((m) => m.id || m.name).join(', ')) + '</code></div>');
+          }
+          if (Array.isArray(probe.models) && probe.models.length) {
+            parts.push('<div><strong>Models：</strong><code>' + escapeHtml(probe.models.map((m) => m.id || m.name).join(', ')) + '</code></div>');
+          }
+          if (Array.isArray(probe.configOptions) && probe.configOptions.length) {
+            parts.push('<div><strong>ConfigOptions：</strong><code>' + escapeHtml(probe.configOptions.map((c) => c.id || c.name).join(', ')) + '</code></div>');
+          }
+          if (probe.probedAt) {
+            parts.push('<div class="small">探测时间：' + escapeHtml(formatTime(probe.probedAt)) + '</div>');
+          }
+          detailsEl.innerHTML = parts.join('') || '握手成功。';
+        } else {
+          statusEl.className = 'acp-badge-warn';
+          statusEl.textContent = '探测失败';
+          detailsEl.innerHTML = '<div style="color:var(--danger);">' + escapeHtml(probe.error || summary || '无法启动或完成 ACP 握手') + '</div>';
+        }
+      }
+
+      function fillAcpAgentForm(agent, isPreset) {
+        const idInput = document.getElementById('acpFormId');
+        const editingExisting = !isPreset && Boolean(agent && agent.id && state.acpAgents.some((item) => item.id === agent.id));
+        state.activeAcpAgentId = editingExisting ? agent.id : '';
+        idInput.value = (agent && agent.id) || '';
+        idInput.readOnly = editingExisting;
+        document.getElementById('acpFormName').value = (agent && agent.name) || '';
+        document.getElementById('acpFormEnabled').checked = !agent || agent.enabled !== false;
+        document.getElementById('acpFormCommand').value = (agent && agent.command) || '';
+        document.getElementById('acpFormArgs').value = Array.isArray(agent && agent.args) ? agent.args.join(' ') : '';
+        document.getElementById('acpFormCwd').value = (agent && agent.cwd) || '';
+        document.getElementById('acpFormDescription').value = (agent && agent.description) || '';
+        document.getElementById('acpFormApprovalPolicy').value = (agent && agent.approvalPolicy) || 'prompt';
+        document.getElementById('acpFormSteerStrategy').value = (agent && agent.steerStrategy) || 'queue';
+        document.getElementById('acpFormTimeoutMs').value = String((agent && agent.requestTimeoutMs) || 120000);
+        document.getElementById('acpFormAuthMethodId').value = (agent && agent.authenticateMethodId) || '';
+        document.getElementById('acpFormStdinPipe').checked = Boolean(agent && agent.stdinPipe);
+        document.getElementById('acpFormEnv').value = formatAcpEnvLines(agent && agent.env);
+        document.getElementById('acpDeleteAgentBtn').disabled = !editingExisting;
+        renderAcpProbeBox(agent && agent.probeSnapshot ? agent.probeSnapshot : null, '');
+        renderAcpAgentsSidebar();
+      }
+
+      function readAcpAgentFormPayload(probeOnSave) {
+        return {
+          id: document.getElementById('acpFormId').value.trim(),
+          name: document.getElementById('acpFormName').value.trim() || undefined,
+          description: document.getElementById('acpFormDescription').value.trim() || undefined,
+          enabled: document.getElementById('acpFormEnabled').checked,
+          command: document.getElementById('acpFormCommand').value.trim(),
+          args: splitAcpArgsText(document.getElementById('acpFormArgs').value),
+          cwd: document.getElementById('acpFormCwd').value.trim() || undefined,
+          env: parseAcpEnvLines(document.getElementById('acpFormEnv').value),
+          stdinPipe: document.getElementById('acpFormStdinPipe').checked,
+          requestTimeoutMs: Number(document.getElementById('acpFormTimeoutMs').value || '120000') || 120000,
+          approvalPolicy: document.getElementById('acpFormApprovalPolicy').value || 'prompt',
+          steerStrategy: document.getElementById('acpFormSteerStrategy').value || 'queue',
+          authenticateMethodId: document.getElementById('acpFormAuthMethodId').value.trim() || undefined,
+          probeOnSave: Boolean(probeOnSave),
+        };
+      }
+
+      function renderAcpPresetsBar() {
+        const bar = document.getElementById('acpPresetBar');
+        if (!bar) return;
+        const presets = Array.isArray(state.acpPresets) ? state.acpPresets : [];
+        bar.innerHTML = '<span class="small">预设模板：</span>' + presets.map((preset) => (
+          '<button type="button" class="acp-preset-btn" data-acp-preset="' + escapeHtml(preset.id) + '">'
+          + escapeHtml(preset.name || preset.id)
+          + '</button>'
+        )).join('');
+      }
+
+      function renderAcpAgentsSidebar() {
+        const listEl = document.getElementById('acpAgentList');
+        const metaEl = document.getElementById('acpAgentListMeta');
+        const newBtnEl = document.getElementById('acpNewAgentBtn');
+        if (!listEl || !metaEl) return;
+        const agents = Array.isArray(state.acpAgents) ? state.acpAgents : [];
+        if (newBtnEl) {
+          newBtnEl.classList.toggle('active', !state.activeAcpAgentId);
+        }
+        metaEl.textContent = agents.length > 0
+          ? '共 ' + agents.length + ' 个已注册 ACP 框架（点击查看或编辑）'
+          : '暂未注册自定义 ACP 框架，点击下方“+”或右侧预设模板快速添加。';
+        if (agents.length === 0) {
+          listEl.innerHTML = '';
+          return;
+        }
+        listEl.innerHTML = agents.map((agent) => {
+          const active = agent.id === state.activeAcpAgentId;
+          const probe = agent.probeSnapshot;
+          const statusLabel = agent.enabled === false
+            ? '已停用'
+            : probe
+              ? (probe.ok ? '已探测' : '探测失败')
+              : '未探测';
+          const cmdText = [agent.command].concat(agent.args || []).join(' ');
+          return '<button type="button" class="channel-list-item' + (active ? ' active' : '') + '" data-acp-agent-id="' + escapeHtml(agent.id) + '">'
+            + '<span class="channel-list-item-head">'
+            +   '<span class="channel-list-item-title">' + escapeHtml(agent.name || agent.id) + '</span>'
+            +   '<span class="channel-list-item-status">' + escapeHtml(statusLabel) + '</span>'
+            + '</span>'
+            + '<span class="small"><code>' + escapeHtml(agent.id) + '</code> · ' + escapeHtml(agent.steerStrategy || 'queue') + '</span>'
+            + '<span class="small mono">' + escapeHtml(cmdText) + '</span>'
+            + '</button>';
+        }).join('');
+      }
+
+      async function loadAcpAgents(preferredId) {
+        const result = await api('/api/acp-agents');
+        state.acpAgents = Array.isArray(result.agents) ? result.agents : [];
+        state.acpPresets = Array.isArray(result.presets) ? result.presets : [];
+        renderAcpPresetsBar();
+        const targetId = preferredId || state.activeAcpAgentId;
+        const matched = targetId ? state.acpAgents.find((a) => a.id === targetId) : state.acpAgents[0];
+        if (matched) {
+          fillAcpAgentForm(matched, false);
+        } else {
+          renderAcpAgentsSidebar();
+          if (!state.activeAcpAgentId && document.getElementById('acpDeleteAgentBtn')) {
+            document.getElementById('acpDeleteAgentBtn').disabled = true;
+          }
+        }
+      }
+
+      document.getElementById('acpNewAgentBtn').addEventListener('click', () => {
+        fillAcpAgentForm({ enabled: true, approvalPolicy: 'prompt', steerStrategy: 'queue', requestTimeoutMs: 120000 }, true);
+        document.getElementById('acpFormId').focus();
+      });
+
+      document.getElementById('acpRefreshAgentsBtn').addEventListener('click', async () => {
+        try {
+          await loadAcpAgents();
+          showMessage('acpAgentMessage', 'success', 'ACP 框架列表已刷新。');
+        } catch (error) {
+          showMessage('acpAgentMessage', 'error', error.message);
+        }
+      });
+
+      document.getElementById('acpPresetBar').addEventListener('click', (event) => {
+        const source = event.target instanceof Element ? event.target : null;
+        const btn = source ? source.closest('button[data-acp-preset]') : null;
+        if (!btn) return;
+        const presetId = btn.dataset.acpPreset;
+        const preset = (state.acpPresets || []).find((item) => item.id === presetId);
+        if (!preset) return;
+        fillAcpAgentForm({
+          id: preset.id,
+          name: preset.name,
+          description: preset.description,
+          enabled: true,
+          command: preset.command,
+          args: preset.args || [],
+          stdinPipe: Boolean(preset.stdinPipe),
+          approvalPolicy: preset.approvalPolicy || 'prompt',
+          steerStrategy: preset.steerStrategy || 'queue',
+          requestTimeoutMs: 120000,
+          env: preset.env || {},
+        }, true);
+        showMessage('acpAgentMessage', 'success', '已填充预设模板「' + (preset.name || preset.id) + '」，核对后点击保存即可。');
+      });
+
+      document.getElementById('acpAgentList').addEventListener('click', (event) => {
+        const source = event.target instanceof Element ? event.target : null;
+        const btn = source ? source.closest('button[data-acp-agent-id]') : null;
+        if (!btn) return;
+        const agent = (state.acpAgents || []).find((item) => item.id === btn.dataset.acpAgentId);
+        if (agent) fillAcpAgentForm(agent, false);
+      });
+
+      async function saveAcpAgentForm(probeOnSave) {
+        const payload = readAcpAgentFormPayload(probeOnSave);
+        if (!payload.id) throw new Error('框架 ID 不能为空。');
+        if (!payload.command) throw new Error('启动命令不能为空。');
+        const editingExisting = state.activeAcpAgentId === payload.id;
+        const result = await api(editingExisting ? '/api/acp-agents/' + encodeURIComponent(payload.id) : '/api/acp-agents', {
+          method: editingExisting ? 'PUT' : 'POST',
+          body: JSON.stringify(payload),
+        });
+        state.acpAgents = Array.isArray(result.agents) ? result.agents : [];
+        state.acpPresets = Array.isArray(result.presets) ? result.presets : state.acpPresets;
+        renderAcpPresetsBar();
+        const saved = (result.agent && state.acpAgents.find((a) => a.id === result.agent.id)) || result.agent;
+        if (saved) {
+          fillAcpAgentForm(saved, false);
+        } else {
+          renderAcpAgentsSidebar();
+        }
+        if (result.probe) {
+          renderAcpProbeBox(result.probe, result.probeSummary || '');
+        }
+        showMessage('acpAgentMessage', 'success', '已保存框架「' + payload.id + '」，飞书发送 /runtime ' + payload.id + ' 即可切换使用。');
+      }
+
+      document.getElementById('acpSaveAndProbeBtn').addEventListener('click', async () => {
+        try {
+          showMessage('acpAgentMessage', 'success', '正在保存并启动子进程探测 ACP 能力…');
+          await saveAcpAgentForm(true);
+        } catch (error) {
+          showMessage('acpAgentMessage', 'error', error.message);
+        }
+      });
+
+      document.getElementById('acpSaveOnlyBtn').addEventListener('click', async () => {
+        try {
+          await saveAcpAgentForm(false);
+        } catch (error) {
+          showMessage('acpAgentMessage', 'error', error.message);
+        }
+      });
+
+      document.getElementById('acpProbeOnlyBtn').addEventListener('click', async () => {
+        try {
+          const payload = readAcpAgentFormPayload(false);
+          if (!payload.command && !payload.id) throw new Error('请先填写启动命令或选择已注册的框架。');
+          showMessage('acpAgentMessage', 'success', '正在探测 ACP 能力…');
+          const result = await api('/api/acp-agents/probe', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: payload.id || undefined,
+              command: payload.command || undefined,
+              args: payload.args,
+              cwd: payload.cwd,
+              env: payload.env,
+              stdinPipe: payload.stdinPipe,
+              requestTimeoutMs: payload.requestTimeoutMs,
+              authenticateMethodId: payload.authenticateMethodId,
+              saveProbe: true,
+            }),
+          });
+          renderAcpProbeBox(result.probe, result.summary || '');
+          if (result.agent) {
+            await loadAcpAgents(result.agent.id);
+          }
+          showMessage('acpAgentMessage', result.probe && result.probe.ok ? 'success' : 'error', result.summary || '探测完成。');
+        } catch (error) {
+          showMessage('acpAgentMessage', 'error', error.message);
+        }
+      });
+
+      document.getElementById('acpDeleteAgentBtn').addEventListener('click', async () => {
+        const id = state.activeAcpAgentId || document.getElementById('acpFormId').value.trim();
+        if (!id) return;
+        try {
+          const result = await api('/api/acp-agents/' + encodeURIComponent(id), { method: 'DELETE' });
+          state.acpAgents = Array.isArray(result.agents) ? result.agents : [];
+          state.activeAcpAgentId = '';
+          if (state.acpAgents.length > 0) {
+            fillAcpAgentForm(state.acpAgents[0], false);
+          } else {
+            fillAcpAgentForm({ enabled: true, approvalPolicy: 'prompt', steerStrategy: 'queue', requestTimeoutMs: 120000 }, true);
+          }
+          showMessage('acpAgentMessage', 'success', '已删除框架「' + id + '」。');
+        } catch (error) {
+          showMessage('acpAgentMessage', 'error', error.message);
+        }
+      });
+
       syncPageFromHash();
 
-      Promise.all([loadStatus(), loadBindings(), loadCodexSessions(), loadLogs()]).catch((error) => {
+      Promise.all([loadStatus(), loadBindings(), loadCodexSessions(), loadLogs(), loadAcpAgents().catch(() => {})]).catch((error) => {
         showMessage('opsMessage', 'error', error.message);
       });
 

@@ -19,30 +19,23 @@ Codex thread
 flowchart TB
   codexJsonl["~/.codex/sessions/**/*.jsonl"]
   claudeJsonl["~/.claude/projects/*/*.jsonl"]
-  runtimeCfg["RuntimeConfig"]
-
-  codexState["BridgeSessionCodexRuntimeState"]
-  claudeState["BridgeSessionClaudeRuntimeState"]
-  generalState["BridgeSessionGeneralState"]
-
   kimiWire["~/.kimi-code/sessions/**/wire.jsonl"]
-  kimiState["BridgeSessionKimiRuntimeState"]
+  zcodeDb["ZCode SQLite/WAL"]
+  acpRuntimes["Cursor / Doubao ACP (acp-host)"]
+  runtimeCfg["RuntimeConfig (Scoped TOML)"]
 
-  runtimeState["BridgeSessionRuntimeState<br/>(one of Codex/Claude/Kimi)"]
+  runtimeState["BridgeSessionRuntimeState<br/>(Codex / Claude / Kimi / Cursor / ZCode / Doubao)"]
   bridgeSession["BridgeSession"]
   channelChat["ChannelChat.bridgeSessionId"]
   feishuChat["飞书里的某个聊天"]
 
-  codexJsonl -->|"thread id"| codexState
-  claudeJsonl -->|"thread id"| claudeState
-  kimiWire -->|"session id"| kimiState
-  runtimeCfg --> generalState
-
-  codexState --> runtimeState
-  claudeState --> runtimeState
-  kimiState --> runtimeState
+  codexJsonl -->|"thread id"| runtimeState
+  claudeJsonl -->|"session id + cwd"| runtimeState
+  kimiWire -->|"session id + cwd"| runtimeState
+  zcodeDb -->|"sess_* + cwd"| runtimeState
+  acpRuntimes -->|"ACP sessionId + cwd"| runtimeState
+  runtimeCfg --> bridgeSession
   runtimeState --> bridgeSession
-  generalState --> bridgeSession
 
   bridgeSession -->|"BridgeSession.id"| channelChat
   channelChat -->|"channelType + chatId"| feishuChat
@@ -69,11 +62,11 @@ Codex thread 可以来自不同入口：
 - 会话名、工作目录、模型、默认模式、reasoning 设置。
 - 运行态：running/queued/idle、health、mirror 状态、stream UI 状态。
 - 消息缓存：`messages/<sessionId>.json`。
-- 当前 runtime 身份：Codex `threadId`、Claude `sessionId/cwd` 或 Kimi `sessionId/cwd`。
+- 当前 runtime 身份：Codex `threadId`、Claude `sessionId/cwd`、Kimi `sessionId/cwd`、Cursor `sessionId/cwd/transport`、ZCode `sessionId/cwd` 或 Doubao `sessionId/cwd`。
 语义规则：
 - Codex session 没有 `threadId`：这是一个尚未创建 Codex thread 的本地 session。
 - Codex session 有 `threadId`：这是一个已经关联 Codex thread 的本地 session。
-- Claude/Kimi session 的 `sessionId/cwd` 来自对应 CLI 写出的本地会话文件，可能来自普通 IM 对话，也可能来自用户接管已有本机会话。
+- Claude/Kimi/Cursor/ZCode/Doubao session 的 `sessionId/cwd` 来自对应 CLI、SQLite 或 ACP `session/new` / `session/list` 返回的原生身份，可能来自普通 IM 对话，也可能来自 `/t` 接管。
 
 ### ChannelChat
 

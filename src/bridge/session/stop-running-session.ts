@@ -1,9 +1,11 @@
 import { stopCursorDesktopThread } from '../../runtime/cursor/desktop-bridge-client.js';
 import { interruptCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import { interruptDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
+import { interruptAgyAcpSession } from '../../runtime/agy/acp-provider.js';
+import { interruptGenericAcpSession } from '../../runtime/acp/generic-provider.js';
 import { resolveCursorTransport } from './cursor-transport.js';
 import type { BridgeSession, BridgeStore, ChannelChat } from '../../domain/index.js';
-import { getSessionCursorSessionId, getSessionClaudeSessionId, getSessionCodexThreadId, getSessionRuntimeTmuxSessionName } from '../../domain/session-runtime.js';
+import { getSessionAcpAgentId, getSessionCursorSessionId, getSessionClaudeSessionId, getSessionCodexThreadId, getSessionRuntimeTmuxSessionName } from '../../domain/session-runtime.js';
 import { kimiTmuxSessionName } from '../../runtime/kimi/tmux-provider.js';
 import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
 import { zcodeTmuxSessionName } from '../../runtime/zcode/tmux-provider.js';
@@ -66,7 +68,7 @@ export function getProviderOwnedRuntimeTmuxTarget(
   // /tmux-attach shares the same storage field. Only names generated for this
   // runtime's own thread/session are ownership evidence; never match a prefix.
   const threadId = getSessionCodexThreadId(session);
-  if (provider.runtime === 'doubao') return undefined;
+  if (provider.runtime === 'doubao' || provider.runtime === 'agy' || provider.runtime === 'acp') return undefined;
   const expected = provider.runtime === 'codex' ? (threadId ? [codexTmuxSessionName(threadId)] : [])
     : provider.runtime === 'claude' ? [claudeTmuxSessionName(session.id), claudeTmuxSessionName(getSessionClaudeSessionId(session) || session.id)]
       : provider.runtime === 'kimi' ? [kimiTmuxSessionName(session.id)]
@@ -82,7 +84,7 @@ function tmuxInterruptTarget(session: BridgeSession | null | undefined, binding:
   // before its attachment metadata has been written. Do not infer an idle target.
   if (!session || session.id !== binding.bridgeSessionId || !hasActiveTask || getSessionRuntimeTmuxSessionName(session)) return undefined;
   const provider = resolveEffectiveRuntimeProvider(session, binding);
-  if (provider.provider !== 'tmux' || provider.runtime === 'doubao' || resolveCursorTransport(session) === 'desktop') return undefined;
+  if (provider.provider !== 'tmux' || provider.runtime === 'doubao' || provider.runtime === 'agy' || provider.runtime === 'acp' || resolveCursorTransport(session) === 'desktop') return undefined;
   const sessionName = provider.runtime === 'kimi' ? kimiTmuxSessionName(session.id)
     : provider.runtime === 'zcode' ? zcodeTmuxSessionName(session.id) : undefined;
   return sessionName ? { sessionName, runtime: provider.runtime } : undefined;
@@ -263,6 +265,57 @@ export async function stopRunningSession(options: {
         stopped: true,
         method: 'forced_local_stop',
         detail: `已强制停止本地任务并解除切换阻塞（Doubao ACP 中断失败：${describeStopError(error)}，未收到远端中断确认）。`,
+      };
+    }
+  }
+  if (session && resolveEffectiveRuntimeProvider(session, options.binding).identity === 'agy:acp') {
+    const hadTask = await releaseLocalActiveTask(session.id, options.deps, options.detail);
+    try {
+      const interrupted = await interruptAgyAcpSession(session.id);
+      if (!interrupted) {
+        clearLocalBlockingSessionState(options.store, session.id, 'Antigravity ACP 当前没有正在运行的轮次。');
+      }
+      return {
+        stopped: interrupted || hadTask,
+        method: interrupted || hadTask ? 'acp_interrupt' : 'idle',
+        detail: interrupted ? 'Antigravity ACP 已确认中断当前轮次。' : hadTask ? '已取消本次输入，等待连接收尾。' : 'Antigravity ACP 当前没有正在运行的轮次。',
+      };
+    } catch (error) {
+      clearLocalBlockingSessionState(options.store, session.id, `Antigravity ACP 中断异常，已解除本地运行状态：${describeStopError(error)}`);
+      return {
+        stopped: true,
+        method: 'forced_local_stop',
+        detail: `已强制停止本地任务并解除切换阻塞（Antigravity ACP 中断失败：${describeStopError(error)}，未收到远端中断确认）。`,
+      };
+    }
+  }
+  if (session && resolveEffectiveRuntimeProvider(session, options.binding).identity === 'acp:acp') {
+    const hadTask = await releaseLocalActiveTask(session.id, options.deps, options.detail);
+    const agentId = getSessionAcpAgentId(session);
+    if (!agentId) {
+      clearLocalBlockingSessionState(options.store, session.id, '动态 ACP 缺少 agentId，已解除本地运行状态。');
+      return {
+        stopped: hadTask,
+        method: hadTask ? 'active_task' : 'idle',
+        detail: '动态 ACP 缺少 agentId，已解除本地运行状态。',
+      };
+    }
+    try {
+      const interrupted = await interruptGenericAcpSession(agentId, session.id);
+      if (!interrupted) {
+        clearLocalBlockingSessionState(options.store, session.id, `ACP (${agentId}) 当前没有正在运行的轮次。`);
+      }
+      return {
+        stopped: interrupted || hadTask,
+        method: interrupted || hadTask ? 'acp_interrupt' : 'idle',
+        detail: interrupted ? `ACP (${agentId}) 已确认中断当前轮次。` : hadTask ? '已取消本次输入，等待连接收尾。' : `ACP (${agentId}) 当前没有正在运行的轮次。`,
+      };
+    } catch (error) {
+      clearLocalBlockingSessionState(options.store, session.id, `ACP (${agentId}) 中断异常，已解除本地运行状态：${describeStopError(error)}`);
+      return {
+        stopped: true,
+        method: 'forced_local_stop',
+        detail: `已强制停止本地任务并解除切换阻塞（ACP (${agentId}) 中断失败：${describeStopError(error)}，未收到远端中断确认）。`,
       };
     }
   }

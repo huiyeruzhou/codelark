@@ -10,6 +10,8 @@ import { CursorDesktopTransport } from '../cursor/desktop-provider.js';
 import { CursorAcpProvider } from '../cursor/acp-provider.js';
 import { ZcodeTmuxProvider } from '../zcode/tmux-provider.js';
 import { DoubaoAcpProvider } from '../doubao/acp-provider.js';
+import { AgyAcpProvider } from '../agy/acp-provider.js';
+import { GenericAcpProvider } from '../acp/generic-provider.js';
 import { CodexTmuxProvider } from './tmux-provider.js';
 import { streamCodexAppServer } from './app-server-provider.js';
 
@@ -27,6 +29,8 @@ export class CodexRoutingProvider implements LLMProvider {
   private readonly cursorAcpProvider: LLMProvider;
   private readonly zcodeTmuxProvider: LLMProvider;
   private readonly doubaoAcpProvider: LLMProvider;
+  private readonly agyAcpProvider: LLMProvider;
+  private readonly genericAcpProvider: LLMProvider;
 
   constructor(pendingPerms?: PendingPermissions, _legacyDefaultProvider?: unknown) {
     this.tmuxProvider = new CodexTmuxProvider(pendingPerms);
@@ -38,9 +42,28 @@ export class CodexRoutingProvider implements LLMProvider {
     this.cursorAcpProvider = new CursorAcpProvider(pendingPerms);
     this.zcodeTmuxProvider = new ZcodeTmuxProvider();
     this.doubaoAcpProvider = new DoubaoAcpProvider(pendingPerms);
+    this.agyAcpProvider = new AgyAcpProvider(pendingPerms);
+    this.genericAcpProvider = new GenericAcpProvider(pendingPerms);
   }
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
+    if (params.runtime === 'acp') {
+      console.log('[codex-routing-provider] Route Generic ACP request:', {
+        bridge_session_id: params.sessionId,
+        runtime: params.runtime,
+        acp_agent_id: params.acpAgentId || null,
+        provider: params.acpProvider || 'acp',
+      });
+      return this.genericAcpProvider.streamChat(params);
+    }
+    if (params.runtime === 'agy') {
+      console.log('[codex-routing-provider] Route Agy request:', {
+        bridge_session_id: params.sessionId,
+        runtime: params.runtime,
+        provider: params.agyProvider || 'acp',
+      });
+      return this.agyAcpProvider.streamChat(params);
+    }
     if (params.runtime === 'doubao') {
       console.log('[codex-routing-provider] Route Doubao request:', {
         bridge_session_id: params.sessionId,

@@ -18,6 +18,7 @@
 12. [工具调用卡片统一展示 Proposal](tool-call-card-ux-proposal.md)：跨 Codex/Claude/Kimi 的公共中间层、分组折叠、默认输出策略和验收矩阵。
 13. [Codex 工具调用适配](codex-tool-call-rendering.md)：Codex session JSONL 到公共工具事件的数据流、GPT-5.6 `exec` wrapper 静态归一化和安全边界。
 14. [tmux Runtime 生命周期](tmux-runtime-lifecycle.md)：Claude/Kimi/Codex 共享输入状态机、session/tmux 启动、选择提示和发送时机。
-15. [ZCode tmux runtime](zcode-runtime.md)：ZCode TUI、稳定 `sess_*`、SQLite/WAL mirror、原生 slash 与重启恢复合同。
-16. [Doubao ACP runtime](doubao-runtime.md)：共享 ACP v1 客户端、热更新 mode/model/effort、权限审批、取消与会话列表合同。
-17. [Chat 与 Session 接管契约](chat-session-attachment.md)：`/t` 列表与接管边界、群聊/私聊隔离、运行中确认、跨 runtime mapping 和 callback ACK。
+15. [Cursor runtime](cursor-runtime.md)：Cursor ACP + `acp-host`、原生命令（`//goal` / `//compact`）、steer、Desktop transport 与恢复契约。
+16. [ZCode tmux runtime](zcode-runtime.md)：ZCode TUI、稳定 `sess_*`、SQLite/WAL mirror、原生 slash 与重启恢复合同。
+17. [Doubao ACP runtime](doubao-runtime.md)：共享 ACP v1 客户端、热更新 mode/model/effort、权限审批、取消与会话列表合同。
+18. [Chat 与 Session 接管契约](chat-session-attachment.md)：`/t` 列表与接管边界、群聊/私聊隔离、运行中确认、跨 runtime mapping 和 callback ACK。

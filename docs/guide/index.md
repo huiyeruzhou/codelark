@@ -13,7 +13,8 @@
 ### 日常使用与进阶
 
 1. [会话与配置工作流](session-workflows.md)：深入理解 `/t`、agent 切换和配置继承。
-2. [云文档与交互卡片](cloud-docs-and-cards.md)：从云文档评论创建任务群，以及使用问题表单。
+2. [Antigravity (agy) 与通用 ACP 框架接入](acp-agents.md)：内置 `agy` 快速启用、Web 工作台新增通用 ACP、环境变量脱敏与 `/runtime <id>`。
+3. [云文档与交互卡片](cloud-docs-and-cards.md)：从云文档评论创建任务群，以及使用问题表单。
 3. [Agent 消息与自动化](agent-messaging.md)：发送飞书消息、创建自动化卡片，以及让不同群聊的 Agent 通讯。
 4. [排障指南](troubleshooting.md)：排查启动、消息、权限、卡片和本地会话问题。
 5. [Release Notes](release-notes.md)：查看版本变化和升级命令。

@@ -65,6 +65,9 @@ import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
 import { detachCursorAcpHostSessions, steerCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import { cursorAcpCommandNotice, isCursorCompactPrompt, isCursorControlPrompt } from '../../runtime/cursor/acp-commands.js';
 import { buildDoubaoHostSessionEnsureParams, closeDoubaoAcpSession, detachDoubaoAcpHostSessions, steerDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
+import { closeAgyAcpSession, detachAgyAcpHostSessions, steerAgyAcpSession } from '../../runtime/agy/acp-provider.js';
+import { closeGenericAcpSession, detachAllGenericAcpHostSessions, steerGenericAcpSession } from '../../runtime/acp/generic-provider.js';
+import { getRegisteredAcpAgent } from '../../runtime/acp/registry.js';
 import {
   detachSharedAcpHostClient,
   peekSharedAcpHostClient,
@@ -73,6 +76,7 @@ import {
 } from '../../runtime/acp/host-client.js';
 import { isAcpTurnActiveStatus, type AcpCardCheckpoint } from '../../runtime/acp/host-protocol.js';
 import { archiveDoubaoSession } from '../../runtime/doubao/session-index.js';
+import { archiveAgySession } from '../../runtime/agy/session-index.js';
 import { zcodeTmuxSessionName } from '../../runtime/zcode/tmux-provider.js';
 import {
   sanitizeInput,
@@ -186,6 +190,11 @@ import {
   getSessionZcodeSessionId,
   getSessionDoubaoCwd,
   getSessionDoubaoSessionId,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionActiveRuntime,
   getSessionSystemPrompt,
   getSessionWorkingDirectory,
@@ -552,6 +561,10 @@ async function probeTmuxProviderExitAfterAutoForward(params: {
           ? 'ZCode'
           : runtimeProvider.runtime === 'doubao'
             ? 'Doubao'
+            : runtimeProvider.runtime === 'agy'
+              ? 'Antigravity'
+              : runtimeProvider.runtime === 'acp'
+                ? 'ACP'
         : 'Codex';
   const elapsedMs = Math.max(0, nowMs - params.startedAtMs);
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(
@@ -843,7 +856,7 @@ function parseMirrorCodexSelectionSessionId(permissionRequestId: string): string
 function sessionSupportsTmuxSelectionPromptProbe(session: BridgeSession): boolean {
   if (session.runtime?.codex?.appServerEndpoint || getCodexAppServerSession(session.id)) return false;
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') return false;
+  if (activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp') return false;
   if (activeRuntime === 'claude') return resolveEffectiveClaudeProvider(session) === 'tmux';
   return true;
 }
@@ -851,7 +864,7 @@ function sessionSupportsTmuxSelectionPromptProbe(session: BridgeSession): boolea
 function sessionSupportsCodexTuiRuntimeSignals(session: BridgeSession): boolean {
   if (session.runtime?.codex?.appServerEndpoint || getCodexAppServerSession(session.id)) return false;
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'kimi' || activeRuntime === 'claude' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') return false;
+  if (activeRuntime === 'kimi' || activeRuntime === 'claude' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp') return false;
   return true;
 }
 
@@ -3055,9 +3068,14 @@ function cursorAcpInputSession(msg: InboundMessage): string | undefined {
   const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
   const session = binding && store.getSession(binding.bridgeSessionId);
   const effective = resolveEffectiveRuntimeProvider(session, binding);
+  const acpAgentId = effective.runtime === 'acp' ? getSessionAcpAgentId(session) : undefined;
+  const acpConcurrent = effective.runtime === 'acp' && effective.provider === 'acp'
+    && Boolean(acpAgentId && getRegisteredAcpAgent(acpAgentId)?.steerStrategy === 'concurrent_prompt');
   return binding && (
     (effective.runtime === 'cursor' && effective.provider === 'acp' && resolveCursorTransport(session) !== 'desktop')
     || (effective.runtime === 'doubao' && effective.provider === 'acp')
+    || (effective.runtime === 'agy' && effective.provider === 'acp')
+    || acpConcurrent
   ) ? binding.bridgeSessionId : undefined;
 }
 
@@ -3076,8 +3094,9 @@ const pendingCursorAcpInputs = new Map<string, PendingCursorAcpInputEntry>();
 const cursorAcpInputAdmissions = new Map<string, Promise<void>>();
 
 function isOrdinaryCursorAcpInput(session: ReturnType<BridgeStore['getSession']>, msg: InboundMessage): boolean {
-  return (getSessionActiveRuntime(session) === 'cursor' || getSessionActiveRuntime(session) === 'doubao')
-    && !(getSessionActiveRuntime(session) === 'cursor' && isCursorControlPrompt(toModelPromptText(msg.text)))
+  const active = getSessionActiveRuntime(session);
+  return (active === 'cursor' || active === 'doubao' || active === 'agy' || active === 'acp')
+    && !(active === 'cursor' && isCursorControlPrompt(toModelPromptText(msg.text)))
     && msg.text.trim().toLowerCase() !== '//clear'
     && !isPendingTakeoverConfirmationReply(msg.address, msg.text);
 }
@@ -3107,7 +3126,17 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
     }
     const active = INTERACTIVE_RUNTIME.getActiveTask(sessionId);
     const ordinaryCursorInput = isOrdinaryCursorAcpInput(session, msg);
-    const steerHandler = getSessionActiveRuntime(session) === 'doubao' ? steerDoubaoAcpSession : cursorAcpSteerHandler;
+    const activeRuntime = getSessionActiveRuntime(session);
+    const steerHandler = activeRuntime === 'doubao'
+      ? steerDoubaoAcpSession
+      : activeRuntime === 'agy'
+        ? steerAgyAcpSession
+        : activeRuntime === 'acp'
+          ? (sid: string, prompt: string, messageId: string) => {
+              const agentId = getSessionAcpAgentId(session);
+              return agentId ? steerGenericAcpSession(agentId, sid, prompt, messageId) : Promise.resolve(false);
+            }
+          : cursorAcpSteerHandler;
     // Native steer bypasses the turn lock without cancelling its owner. Keep
     // queued control commands as barriers; an ambiguous delivery is never sent
     // again through the interrupt-and-resume path.
@@ -3207,8 +3236,11 @@ function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: Inbound
         if (!entry.interruptRequested) throw new Error('ACP 原轮仍在恢复，本条追加尚未提交；未中断原轮，请恢复后重发。');
         const host = peekSharedAcpHostClient() || await tryConnectExistingAcpHost();
         if (!host) throw new Error('ACP 后台暂时无法连接，消息尚未提交。');
-        const runtime = getSessionActiveRuntime(getBridgeContext().store.getSession(sessionId));
-        await host.cancelTurn({ sessionKey: `${runtime}:${sessionId}` });
+        const sessionObj = getBridgeContext().store.getSession(sessionId);
+        const runtime = getSessionActiveRuntime(sessionObj);
+        const acpAgentId = runtime === 'acp' ? getSessionAcpAgentId(sessionObj) : undefined;
+        const sessionKey = runtime === 'acp' && acpAgentId ? `acp:${acpAgentId}:${sessionId}` : `${runtime}:${sessionId}`;
+        await host.cancelTurn({ sessionKey });
         pendingAcpRecoveries.delete(sessionId);
       }
       // Ordinary ACP input waits for natural completion if native steer is unavailable.
@@ -3604,6 +3636,8 @@ export async function stop(): Promise<void> {
   await closeCodexAppServerSessions();
   await detachCursorAcpHostSessions();
   await detachDoubaoAcpHostSessions();
+  await detachAgyAcpHostSessions();
+  await detachAllGenericAcpHostSessions();
   detachSharedAcpHostClient();
   closeAppServerRequestObservers();
   clearCursorQuestions();
@@ -4040,6 +4074,10 @@ function formatLifecycleArchiveDetail(result: Awaited<ReturnType<typeof archiveL
       return result.doubaoSessionId
         ? `archived Doubao session ${result.doubaoSessionId.slice(0, 8)}`
         : 'archived Doubao session';
+    case 'agy_archive':
+      return result.agySessionId
+        ? `archived Antigravity session ${result.agySessionId.slice(0, 8)}`
+        : 'archived Antigravity session';
     case 'bridge_delete':
       return 'deleted BridgeSession';
     case 'binding_delete':
@@ -4851,6 +4889,10 @@ function createLifecycleSessionRegistry(store: BridgeStore): SessionRegistryServ
       getThread: () => null,
       archiveThread: (doubaoSessionId) => archiveDoubaoSession(doubaoSessionId),
     },
+    agyThreads: {
+      getThread: () => null,
+      archiveThread: (agySessionId) => archiveAgySession(agySessionId),
+    },
   });
 }
 
@@ -4858,7 +4900,7 @@ async function archiveLifecycleBindingSession(
   store: BridgeStore,
   binding: ChannelChat,
 ): Promise<{
-  action: 'codex_archive' | 'claude_archive' | 'kimi_archive' | 'cursor_archive' | 'zcode_archive' | 'doubao_archive' | 'bridge_delete' | 'delete_after_archive_failure' | 'binding_delete';
+  action: 'codex_archive' | 'claude_archive' | 'kimi_archive' | 'cursor_archive' | 'zcode_archive' | 'doubao_archive' | 'agy_archive' | 'bridge_delete' | 'delete_after_archive_failure' | 'binding_delete';
   codexThreadId?: string;
   claudeSessionId?: string;
   claudeCwd?: string;
@@ -4870,6 +4912,8 @@ async function archiveLifecycleBindingSession(
   zcodeCwd?: string;
   doubaoSessionId?: string;
   doubaoCwd?: string;
+  agySessionId?: string;
+  agyCwd?: string;
   deletedBridgeSessionIds: string[];
   tmuxSessionNames: string[];
   tmuxCleanupCommands: string[];
@@ -4901,8 +4945,15 @@ async function archiveLifecycleBindingSession(
   const zcodeCwd = activeRuntime === 'zcode' ? getSessionZcodeCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
   const doubaoSessionId = activeRuntime === 'doubao' ? getSessionDoubaoSessionId(session) || undefined : undefined;
   const doubaoCwd = activeRuntime === 'doubao' ? getSessionDoubaoCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
+  const agySessionId = activeRuntime === 'agy' ? getSessionAgySessionId(session) || undefined : undefined;
+  const agyCwd = activeRuntime === 'agy' ? getSessionAgyCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
+  const acpAgentId = activeRuntime === 'acp' ? getSessionAcpAgentId(session) || undefined : undefined;
   if (activeRuntime === 'doubao') {
     await closeDoubaoAcpSession(session.id).catch(() => {});
+  } else if (activeRuntime === 'agy') {
+    await closeAgyAcpSession(session.id).catch(() => {});
+  } else if (activeRuntime === 'acp' && acpAgentId) {
+    await closeGenericAcpSession(acpAgentId, session.id).catch(() => {});
   }
   const tmuxCleanup = await cleanupLifecycleTmuxSessions(store, session, {
     codexThreadId,
@@ -4916,6 +4967,8 @@ async function archiveLifecycleBindingSession(
     zcodeCwd,
     doubaoSessionId,
     doubaoCwd,
+    agySessionId,
+    agyCwd,
   });
   try {
     if (codexThreadId) {
@@ -4977,6 +5030,16 @@ async function archiveLifecycleBindingSession(
         ...tmuxCleanup,
       };
     }
+    if (agySessionId) {
+      const result = registry.archiveAgyThread(agySessionId, agyCwd || '');
+      return {
+        action: 'agy_archive',
+        agySessionId,
+        agyCwd,
+        deletedBridgeSessionIds: result.deletedBridgeSessionIds,
+        ...tmuxCleanup,
+      };
+    }
 
     const result = registry.deleteBridgeSession(session.id);
     return {
@@ -5000,6 +5063,8 @@ async function archiveLifecycleBindingSession(
       zcodeCwd,
       doubaoSessionId,
       doubaoCwd,
+      agySessionId,
+      agyCwd,
       deletedBridgeSessionIds: [session.id],
       ...tmuxCleanup,
       error,
@@ -5022,6 +5087,8 @@ async function cleanupLifecycleTmuxSessions(
     zcodeCwd?: string;
     doubaoSessionId?: string;
     doubaoCwd?: string;
+    agySessionId?: string;
+    agyCwd?: string;
   },
 ): Promise<{
   tmuxSessionNames: string[];
@@ -5057,6 +5124,10 @@ async function cleanupLifecycleTmuxSessions(
         return getSessionActiveRuntime(candidate) === 'doubao'
           && getSessionDoubaoSessionId(candidate) === identity.doubaoSessionId;
       }
+      if (identity.agySessionId) {
+        return getSessionActiveRuntime(candidate) === 'agy'
+          && getSessionAgySessionId(candidate) === identity.agySessionId;
+      }
       return candidate.id === session.id;
     });
   const targets = linkedSessions.length > 0 ? linkedSessions : [session];
@@ -5079,7 +5150,7 @@ async function cleanupLifecycleTmuxSessions(
     seen.add(tmuxSessionName);
     tmuxSessionNames.push(tmuxSessionName);
     const cleanup = await cleanupRuntimeTmuxSession({
-      runtime: activeRuntime === 'doubao' ? undefined : activeRuntime,
+      runtime: activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp' ? undefined : activeRuntime,
       sessionName: tmuxSessionName,
       ignoreMissing: true,
     });
@@ -5914,7 +5985,7 @@ async function handleMessage(
         || (tmuxProviderRuntime.runtime === 'kimi'
           ? kimiTmuxSessionName(tmuxProviderSession.id)
           : undefined);
-      if (activeTmuxSessionName && tmuxProviderRuntime.runtime !== 'doubao') {
+      if (activeTmuxSessionName && tmuxProviderRuntime.runtime !== 'doubao' && tmuxProviderRuntime.runtime !== 'agy' && tmuxProviderRuntime.runtime !== 'acp') {
         transitionRuntimeTmuxInputState(
           tmuxProviderRuntime.runtime,
           activeTmuxSessionName,
@@ -6265,7 +6336,13 @@ const pendingAcpRecoveries = new Map<string, string>();
 function hasUnsettledHostedAcpTurn(sessionId: string): boolean {
   if (pendingAcpRecoveries.has(sessionId)) return true;
   const host = peekSharedAcpHostClient();
-  return ['cursor', 'doubao'].some(runtime => Boolean(host?.getCachedSession(`${runtime}:${sessionId}`)?.activeTurnId));
+  if (!host) return false;
+  if (['cursor', 'doubao', 'agy'].some(runtime => Boolean(host.getCachedSession(`${runtime}:${sessionId}`)?.activeTurnId))) {
+    return true;
+  }
+  const session = getBridgeContext().store.getSession(sessionId);
+  const agentId = getSessionActiveRuntime(session) === 'acp' ? getSessionAcpAgentId(session) : undefined;
+  return Boolean(agentId && host.getCachedSession(`acp:${agentId}:${sessionId}`)?.activeTurnId);
 }
 
 function schedulePersistentAcpTurnReattachments(activeOnly = false): Promise<void> {
@@ -6340,7 +6417,7 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
     // Only adopt terminal turns periodically when an observer was lost. Normal
     // final card delivery and acknowledgement still belong to their live runner.
     if (activeOnly && !isAcpTurnActiveStatus(turn.status) && pendingAcpRecoveries.get(turn.bridgeSessionId) !== turn.turnId
-      && !(turn.runtime === 'doubao' && !turn.meta.requestMessageId)) continue;
+      && !((turn.runtime === 'doubao' || turn.runtime === 'agy' || turn.runtime.startsWith('acp:')) && !turn.meta.requestMessageId)) continue;
     if (reattachingAcpTurns.has(turn.turnId) || state.activeTasks.has(turn.bridgeSessionId)) continue;
     const binding = (turn.meta.channelType && turn.meta.chatId
       ? store.getChannelChat(turn.meta.channelType, turn.meta.chatId)

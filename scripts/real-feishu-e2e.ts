@@ -56,7 +56,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-type RuntimeName = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+type RuntimeName = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 type ProviderName = 'sdk' | 'tmux' | 'acp';
 
 const COMMAND_RESPONSE_TIMEOUT_MS = 15_000;
@@ -123,6 +123,9 @@ interface CliOptions {
   codexModel: string;
   cursorModel: string;
   doubaoModel: string;
+  agyModel: string;
+  acpAgentId: string;
+  acpModel: string;
   timeoutMs: number;
   pollMs: number;
   outputPath: string;
@@ -921,6 +924,12 @@ function scenarioRequiresRuntimeOutput(options: CliOptions): boolean {
 function buildRuntimeProviderCommands(options: CliOptions): string[] {
   const providerCoverage = getScenarioDefinition(options.scenario).providerCoverage;
   if (providerCoverage !== 'runtime-parameterized' && providerCoverage !== 'representative-provider') return [];
+  if (options.runtime === 'acp') {
+    return [
+      `/runtime ${options.acpAgentId}`,
+      `/p ${options.provider}`,
+    ];
+  }
   return [
     `/runtime ${options.runtime}`,
     `/p ${options.provider}`,
@@ -932,6 +941,8 @@ function sessionManagementProviderSettingCommand(options: CliOptions): string {
   if (options.runtime === 'cursor') return '/set cursorProvider tmux';
   if (options.runtime === 'zcode') return '/set zcodeProvider tmux';
   if (options.runtime === 'doubao') return '/set doubaoProvider acp';
+  if (options.runtime === 'agy') return '/set agyProvider acp';
+  if (options.runtime === 'acp') return '/set acpProvider acp';
   return `/set claudeProvider ${options.runtime === 'claude' ? options.provider : 'tmux'}`;
 }
 
@@ -953,6 +964,8 @@ function runtimeProviderCommandTitle(runtime: RuntimeName): string {
   if (runtime === 'cursor') return 'Cursor Provider';
   if (runtime === 'zcode') return 'ZCode Provider';
   if (runtime === 'doubao') return 'Doubao Provider';
+  if (runtime === 'agy') return 'Antigravity (agy) Provider';
+  if (runtime === 'acp') return 'ACP Provider';
   return 'Codex Provider';
 }
 
@@ -962,6 +975,8 @@ function runtimeDisplayLabel(runtime: RuntimeName): string {
   if (runtime === 'cursor') return 'Cursor';
   if (runtime === 'zcode') return 'ZCode';
   if (runtime === 'doubao') return 'Doubao';
+  if (runtime === 'agy') return 'Antigravity';
+  if (runtime === 'acp') return 'ACP';
   return 'Codex';
 }
 
@@ -971,6 +986,8 @@ function runtimeIdentityFieldName(runtime: RuntimeName): string {
   if (runtime === 'cursor') return 'cursor_session_id';
   if (runtime === 'zcode') return 'zcode_session_id';
   if (runtime === 'doubao') return 'doubao_session_id';
+  if (runtime === 'agy') return 'agy_session_id';
+  if (runtime === 'acp') return 'acp_session_id';
   return 'codex_thread_id';
 }
 
@@ -1173,6 +1190,9 @@ const VALUE_CLI_OPTIONS = new Set([
   '--codex-model',
   '--cursor-model',
   '--doubao-model',
+  '--agy-model',
+  '--acp-agent-id',
+  '--acp-model',
   '--timeout-ms',
   '--poll-ms',
   '--output',
@@ -1201,8 +1221,17 @@ function validateCliArgs(argv: string[]): void {
 }
 
 function parseRuntimeName(raw: string): RuntimeName {
-  if (raw === 'codex' || raw === 'claude' || raw === 'kimi' || raw === 'cursor' || raw === 'zcode' || raw === 'doubao') return raw;
-  throw new Error(`Invalid runtime "${raw}". Expected codex, claude, kimi, cursor, zcode, or doubao.`);
+  if (
+    raw === 'codex'
+    || raw === 'claude'
+    || raw === 'kimi'
+    || raw === 'cursor'
+    || raw === 'zcode'
+    || raw === 'doubao'
+    || raw === 'agy'
+    || raw === 'acp'
+  ) return raw;
+  throw new Error(`Invalid runtime "${raw}". Expected codex, claude, kimi, cursor, zcode, doubao, agy, or acp.`);
 }
 
 function parseClaudeExecutable(raw: string): ClaudeExecutable {
@@ -1372,6 +1401,9 @@ function parseOptions(argv: string[]): CliOptions {
     codexModel: valueArg(argv, '--codex-model', process.env.CODELARK_REAL_FEISHU_CODEX_MODEL || (hasFlag(argv, '--codex-app-server') ? fixtureModel : 'gpt-5.5')),
     cursorModel: valueArg(argv, '--cursor-model', process.env.CODELARK_REAL_FEISHU_CURSOR_MODEL || 'gpt-5.3-codex'),
     doubaoModel: valueArg(argv, '--doubao-model', process.env.CODELARK_REAL_FEISHU_DOUBAO_MODEL || ''),
+    agyModel: valueArg(argv, '--agy-model', process.env.CODELARK_REAL_FEISHU_AGY_MODEL || ''),
+    acpAgentId: valueArg(argv, '--acp-agent-id', process.env.CODELARK_REAL_FEISHU_ACP_AGENT_ID || 'agy-litellm'),
+    acpModel: valueArg(argv, '--acp-model', process.env.CODELARK_REAL_FEISHU_ACP_MODEL || ''),
     timeoutMs: parsePositiveIntOption(argv, '--timeout-ms', 120_000),
     pollMs: parsePositiveIntOption(argv, '--poll-ms', 2_000),
     outputPath: valueArg(argv, '--output', ''),
@@ -1383,7 +1415,7 @@ function parseOptions(argv: string[]): CliOptions {
 
 function normalizeProviderForRuntime(runtime: RuntimeName, raw: string): ProviderName {
   const provider = raw.trim().toLowerCase();
-  if (!provider) return runtime === 'doubao' ? 'acp' : 'tmux';
+  if (!provider) return runtime === 'doubao' || runtime === 'agy' || runtime === 'acp' ? 'acp' : 'tmux';
   if (runtime === 'codex') {
     if (provider === 'sdk' || provider === 'tmux') return provider;
     throw new Error(`Invalid Codex provider "${raw}". Expected sdk or tmux.`);
@@ -1403,6 +1435,14 @@ function normalizeProviderForRuntime(runtime: RuntimeName, raw: string): Provide
   if (runtime === 'doubao') {
     if (provider === 'acp') return provider;
     throw new Error(`Invalid Doubao provider "${raw}". Expected acp.`);
+  }
+  if (runtime === 'agy') {
+    if (provider === 'acp') return provider;
+    throw new Error(`Invalid Agy provider "${raw}". Expected acp.`);
+  }
+  if (runtime === 'acp') {
+    if (provider === 'acp') return provider;
+    throw new Error(`Invalid ACP provider "${raw}". Expected acp.`);
   }
   if (provider === 'sdk' || provider === 'tmux') return provider;
   throw new Error(`Invalid Claude provider "${raw}". Expected sdk or tmux.`);
@@ -1453,10 +1493,13 @@ function printUsage(): void {
     '  --scenario <name>          runtime-message|basic-dialogue-suite|command-state|session-management|history-boundaries|history-attachments|history-empty-isolation|history-long-truncation|history-suite|card-forms|agent-question-forms|markdown-rendering|doc-as-chat-from-scratch|message-only|require-at-toggle',
     '  --commands <list>          Extra commands to run before the final message; JSON array or ;; separated',
     '  --chat-id <oc_>            Existing real test group; skips /new creation',
-    '  --runtime <claude|codex|kimi|cursor|zcode|doubao> Runtime to validate after group creation',
+    '  --runtime <claude|codex|kimi|cursor|zcode|doubao|agy|acp> Runtime to validate after group creation',
     '  --cursor-model <model>    Cursor model for the isolated bridge; default gpt-5.3-codex',
     '  --doubao-model <model>    Doubao model for the isolated bridge; default follows Doubao CLI',
-    '  --provider <name>          Codex/Claude: sdk|tmux; Kimi/ZCode: tmux; Cursor: acp|tmux; Doubao: acp.',
+    '  --agy-model <model>       Antigravity (agy) model for the isolated bridge; default follows agy CLI',
+    '  --acp-agent-id <id>       Registered ACP agent id for --runtime acp; default agy-litellm',
+    '  --acp-model <model>       Generic ACP model for the isolated bridge; default follows ACP agent',
+    '  --provider <name>          Codex/Claude: sdk|tmux; Kimi/ZCode: tmux; Cursor: acp|tmux; Doubao/Agy/ACP: acp.',
     '  --channel-type <id>        Bridge channel type, default feishu-env',
     '  --workdir <path>           Working directory for /new',
     '  --message <text>           Test message to send as user',
@@ -1497,6 +1540,8 @@ function providerMatrixForScenario(scenario: ScenarioDefinition): string[] {
       `${scenario.testNamePrefix}::cursor-tmux`,
       `${scenario.testNamePrefix}::zcode-tmux`,
       `${scenario.testNamePrefix}::doubao-acp`,
+      `${scenario.testNamePrefix}::agy-acp`,
+      `${scenario.testNamePrefix}::acp-acp`,
     ];
   }
   if (scenario.providerCoverage === 'representative-provider') {
@@ -1585,7 +1630,7 @@ function listScenarioMetadata(): unknown[] {
 function parseRuntimeProviderFromTestName(testName: string): { runtime?: RuntimeName; provider?: ProviderName } {
   const suffix = testName.split('::').pop() || '';
   const [runtime, provider] = suffix.split('-');
-  if ((runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao')
+  if ((runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao' || runtime === 'agy' || runtime === 'acp')
     && (provider === 'sdk' || provider === 'tmux' || provider === 'acp')) {
     return { runtime, provider };
   }
@@ -1594,7 +1639,7 @@ function parseRuntimeProviderFromTestName(testName: string): { runtime?: Runtime
 
 function coverageEntriesForScenario(scenario: ScenarioDefinition): Omit<CoverageMatrixEntry, 'evidence'>[] {
   if (scenario.providerCoverage === 'runtime-neutral') {
-    const matchingTestNames = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'].map((runtime) => `${scenario.testNamePrefix}::${runtime}`);
+    const matchingTestNames = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy', 'acp'].map((runtime) => `${scenario.testNamePrefix}::${runtime}`);
     return [{
       scenario: scenario.name,
       testName: `${scenario.testNamePrefix}::runtime-neutral`,
@@ -3184,9 +3229,20 @@ function prepareRuntimeEnvironment(options: CliOptions): RuntimeEnvironmentPlan 
     }
   }
 
+  if (options.runtime === 'acp') {
+    const hostCodelarkHome = process.env.CODELARK_HOME || path.join(os.homedir(), '.codelark');
+    const hostAcpRegistry = path.join(hostCodelarkHome, 'acp-agents.json');
+    const targetAcpRegistry = path.join(options.codelarkHome, 'acp-agents.json');
+    if (fs.existsSync(hostAcpRegistry) && !fs.existsSync(targetAcpRegistry)) {
+      fs.mkdirSync(options.codelarkHome, { recursive: true, mode: 0o700 });
+      fs.copyFileSync(hostAcpRegistry, targetAcpRegistry);
+      try { fs.chmodSync(targetAcpRegistry, 0o600); } catch {}
+    }
+  }
+
   return {
     runtimeHome: options.runtimeHome,
-    bridgeHome: options.runtime === 'cursor' || options.runtime === 'doubao' ? os.homedir() : options.runtimeHome,
+    bridgeHome: options.runtime === 'cursor' || options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp' ? os.homedir() : options.runtimeHome,
     codexHome: options.codexHome,
     claudeHome: options.claudeHome,
     kimiHome: options.kimiHome,
@@ -3220,7 +3276,7 @@ function plannedRuntimeEnvironment(options: CliOptions): RuntimeEnvironmentPlan 
     : resolveKimiExecutablePath();
   return {
     runtimeHome: options.runtimeHome,
-    bridgeHome: options.runtime === 'cursor' || options.runtime === 'doubao' ? os.homedir() : options.runtimeHome,
+    bridgeHome: options.runtime === 'cursor' || options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp' ? os.homedir() : options.runtimeHome,
     codexHome: options.codexHome,
     claudeHome: options.claudeHome,
     kimiHome: options.kimiHome,
@@ -3478,6 +3534,71 @@ function findBotRepliesToMessage(payload: unknown, sourceMessageId: string, opti
   });
 }
 
+function findBotTimelineCardsAfterMessage(payload: unknown, sourceMessageId: string, options: CliOptions): unknown[] {
+  const messages = getFeishuTranscriptMessages(payload);
+  if (messages.length === 0) return [];
+  const sourceIndex = messages.findIndex((message) => (
+    message && typeof message === 'object'
+    && (message as { message_id?: unknown }).message_id === sourceMessageId
+  ));
+  if (sourceIndex < 0) return [];
+  const sourceMsg = messages[sourceIndex] as { message_position?: unknown };
+  const sourcePosRaw = sourceMsg?.message_position;
+  const sourcePos = sourcePosRaw !== undefined && sourcePosRaw !== null && sourcePosRaw !== ''
+    ? Number(sourcePosRaw)
+    : Number.NaN;
+  return messages.filter((message, index) => {
+    if (!isTestBotMessage(message, options)) return false;
+    const record = message as {
+      reply_to?: unknown;
+      msg_type?: unknown;
+      message_type?: unknown;
+      message_position?: unknown;
+    };
+    if (record.reply_to) return false;
+    const msgType = String(record.msg_type ?? record.message_type ?? '');
+    if (msgType !== 'interactive') return false;
+    const msgPosRaw = record.message_position;
+    const msgPos = msgPosRaw !== undefined && msgPosRaw !== null && msgPosRaw !== ''
+      ? Number(msgPosRaw)
+      : Number.NaN;
+    if (Number.isFinite(sourcePos) && Number.isFinite(msgPos)) {
+      return msgPos > sourcePos;
+    }
+    return index < sourceIndex;
+  });
+}
+
+function hasMessageReaction(message: unknown, reactionType: string): boolean {
+  if (!message || typeof message !== 'object') return false;
+  const reactions = (message as { reactions?: unknown }).reactions;
+  if (!reactions || typeof reactions !== 'object') return false;
+  const counts = (reactions as { counts?: unknown }).counts;
+  if (Array.isArray(counts) && counts.some((entry) => (
+    entry && typeof entry === 'object'
+    && (entry as { reaction_type?: unknown }).reaction_type === reactionType
+  ))) {
+    return true;
+  }
+  const details = (reactions as { details?: unknown }).details;
+  if (Array.isArray(details) && details.some((entry) => (
+    entry && typeof entry === 'object'
+    && (entry as { emoji_type?: unknown }).emoji_type === reactionType
+  ))) {
+    return true;
+  }
+  return false;
+}
+
+function isTimelineCardFinalized(message: unknown): boolean {
+  if (!message || typeof message !== 'object') return false;
+  if (hasMessageReaction(message, 'DONE') || hasMessageReaction(message, 'ERROR')) return true;
+  const updated = (message as { updated?: unknown }).updated === true;
+  if (!updated) return false;
+  const content = messageContent(message);
+  return !content.includes('思考中') && !content.includes('运行中');
+}
+
 function findMessageById(payload: unknown, messageId: string): unknown | undefined {
   return getFeishuTranscriptMessages(payload).find((message) => (
     message && typeof message === 'object'
@@ -3505,14 +3626,15 @@ function hasBotReplyToMessageMatching(
   expectation: ReplyExpectation,
   options: CliOptions,
 ): boolean {
-  const replies = findBotRepliesToMessage(payload, sourceMessageId, options);
-  if (replies.length === 0) return false;
+  const directReplies = findBotRepliesToMessage(payload, sourceMessageId, options);
+  const timelineCards = findBotTimelineCardsAfterMessage(payload, sourceMessageId, options);
+  if (directReplies.length === 0 && timelineCards.length === 0) return false;
   const requiredTexts = expectation.texts.filter(Boolean);
   const forbiddenTexts = expectation.forbiddenTexts.filter(Boolean);
   const requiredMessageTypes = expectation.messageTypes.filter(Boolean);
   const requiredContentKeys = expectation.contentKeys.filter(Boolean);
   const sourceText = messageContent(findMessageById(payload, sourceMessageId));
-  return replies.some((message) => {
+  const matchesExpectation = (message: unknown, requireFinalizedTimelineCard: boolean): boolean => {
     if (requiredMessageTypes.length > 0) {
       const msgType = (message as { msg_type?: unknown; message_type?: unknown }).msg_type
         ?? (message as { message_type?: unknown }).message_type;
@@ -3521,14 +3643,18 @@ function hasBotReplyToMessageMatching(
     if (!messageContentContainsKeys(message, requiredContentKeys)) return false;
     const content = messageContent(message);
     if (forbiddenTexts.some((forbiddenText) => content.includes(forbiddenText))) return false;
-    if (requiredTexts.length === 0) return true;
+    if (requiredTexts.length === 0) {
+      return requireFinalizedTimelineCard ? isTimelineCardFinalized(message) : true;
+    }
     if (expectation.matchAnyText) {
       // Split across multiple replies (e.g. an immediate ack followed by a
       // background tmux-view readiness notice): any key phrase in any reply.
       return requiredTexts.some((requiredText) => containsGeneratedReplyTexts(content, sourceText, [requiredText]));
     }
     return containsGeneratedReplyTexts(content, sourceText, requiredTexts);
-  });
+  };
+  return directReplies.some((message) => matchesExpectation(message, false))
+    || timelineCards.some((message) => matchesExpectation(message, true));
 }
 
 function payloadContainsText(payload: unknown, expectedText: string): boolean {
@@ -4631,7 +4757,7 @@ function unexpectedMirrorIssues(options: CliOptions, report: ReturnType<typeof l
   const mirrorKeys = report.streamKeys.filter((key) => key.startsWith('mirror:'));
   const directKeys = report.streamKeys.filter((key) => key.startsWith('im:'));
   const issues: string[] = [];
-  const directProvider = options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao';
+  const directProvider = options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp';
   if (directProvider && mirrorKeys.length > 0) {
     issues.push(`${options.runtime}-${options.provider} direct provider produced mirror streams: ${mirrorKeys.join(', ')}`);
   }
@@ -4657,7 +4783,7 @@ function providerOutputPathIssues(options: CliOptions, report: ReturnType<typeof
   if (options.scenario === 'require-at-toggle') return [];
 
   const issues: string[] = [];
-  if (options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao') {
+  if (options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp') {
     if (directKeys.length === 0) {
       issues.push(`${options.runtime}-${options.provider} direct provider did not produce a direct IM stream; streamKeys=${report.streamKeys.join(', ') || '[none]'}`);
     }
@@ -4992,6 +5118,8 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'cursor') return ['当前 Cursor Agent 模型'];
     if (options.runtime === 'zcode') return ['当前 ZCode 模型'];
     if (options.runtime === 'doubao') return ['当前 Doubao 模型'];
+    if (options.runtime === 'agy') return ['当前 Antigravity (agy) 模型'];
+    if (options.runtime === 'acp') return ['当前 ACP 模型'];
     return ['当前模型'];
   }
   if (command === '/mode') {
@@ -4999,6 +5127,8 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'cursor') return ['当前 Cursor Agent 模式'];
     if (options.runtime === 'zcode') return ['当前 ZCode 模式'];
     if (options.runtime === 'doubao') return ['当前 Doubao 模式'];
+    if (options.runtime === 'agy') return ['当前 Antigravity (agy) 模式'];
+    if (options.runtime === 'acp') return ['当前 ACP 模式'];
     return ['当前模式', 'Runtime', options.runtime];
   }
   if (command === '/provider') {
@@ -5007,6 +5137,8 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'cursor') return ['当前 Cursor Provider'];
     if (options.runtime === 'zcode') return ['当前 ZCode Provider'];
     if (options.runtime === 'doubao') return ['当前 Doubao Provider'];
+    if (options.runtime === 'agy') return ['当前 Antigravity (agy) Provider'];
+    if (options.runtime === 'acp') return ['Provider'];
     return ['当前 Codex Provider'];
   }
   if (command === '/sandbox') {
@@ -5015,6 +5147,8 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'cursor') return ['Cursor Agent 不支持 Bridge 沙箱设置'];
     if (options.runtime === 'zcode') return ['ZCode 不支持 Bridge 沙箱设置'];
     if (options.runtime === 'doubao') return ['Doubao 不支持 Bridge 沙箱设置'];
+    if (options.runtime === 'agy') return ['Antigravity (agy) 不支持 Bridge 沙箱设置'];
+    if (options.runtime === 'acp') return ['ACP 不支持 Bridge 沙箱设置'];
     return ['当前 Codex 沙箱'];
   }
   if (command === '/network') {
@@ -5023,6 +5157,8 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'cursor') return ['Cursor Agent 不支持 Bridge 网络开关'];
     if (options.runtime === 'zcode') return ['ZCode 不支持 Bridge 网络开关'];
     if (options.runtime === 'doubao') return ['Doubao 不支持 Bridge 网络开关'];
+    if (options.runtime === 'agy') return ['Antigravity (agy) 不支持 Bridge 网络开关'];
+    if (options.runtime === 'acp') return ['ACP 不支持 Bridge 网络开关'];
     return ['当前 Codex 网络'];
   }
   if (command === '/reasoning') {
@@ -5031,6 +5167,8 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'cursor') return ['当前 Cursor Agent 思考级别'];
     if (options.runtime === 'zcode') return ['ZCode 思考级别由模型管理'];
     if (options.runtime === 'doubao') return ['当前 Doubao 思考级别'];
+    if (options.runtime === 'agy') return ['当前 Antigravity (agy) 思考级别'];
+    if (options.runtime === 'acp') return ['当前 ACP 思考级别'];
     return ['当前思考级别'];
   }
   if (command === '//goal' && options.runtime === 'zcode') {
@@ -5104,6 +5242,8 @@ function sessionManagementExpectedTexts(options: CliOptions, text: string): stri
     if (options.runtime === 'cursor') return ['已更新全局配置', 'runtime.cursor.provider', 'tmux'];
     if (options.runtime === 'zcode') return ['已更新全局配置', 'runtime.zcode.provider', 'tmux'];
     if (options.runtime === 'doubao') return ['已更新全局配置', 'runtime.doubao.provider', 'acp'];
+    if (options.runtime === 'agy') return ['已更新全局配置', 'runtime.agy.provider', 'acp'];
+    if (options.runtime === 'acp') return ['已更新全局配置', 'runtime.acp.provider', 'acp'];
     return ['已更新全局配置', 'runtime.claude.provider', options.runtime === 'claude' ? options.provider : 'tmux'];
   }
   if (command === `/new mgmt-${options.runId} ${options.workDir}`) {
@@ -5140,7 +5280,7 @@ function sessionManagementExpectedTexts(options: CliOptions, text: string): stri
       'runtime',
       runtimeDisplayLabel(options.runtime),
       runtimeIdentityFieldName(options.runtime),
-      ...(options.runtime === 'claude' || options.runtime === 'kimi' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' ? ['runtime_cwd'] : []),
+      ...(options.runtime === 'claude' || options.runtime === 'kimi' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp' ? ['runtime_cwd'] : []),
     ];
   }
   if (command === '/t') return ['本地会话'];
@@ -5152,6 +5292,8 @@ function sessionManagementExpectedTexts(options: CliOptions, text: string): stri
     if (options.runtime === 'cursor') return ['已归档本地 Cursor Agent 会话'];
     if (options.runtime === 'zcode') return ['已归档本地 ZCode 会话'];
     if (options.runtime === 'doubao') return ['已归档本地 Doubao 会话'];
+    if (options.runtime === 'agy') return ['已归档本地 Antigravity 会话'];
+    if (options.runtime === 'acp') return ['已归档本地 ACP 会话'];
     return ['已归档本地 Codex 会话'];
   }
   return [];
@@ -5179,6 +5321,9 @@ function markdownRenderingExpectedTexts(options: CliOptions): string[] {
 function runtimeProviderSeedExpectedTexts(options: CliOptions, text: string): string[] {
   const command = text.trim();
   if (command === `/runtime ${options.runtime}`) return ['Runtime', options.runtime];
+  if (options.runtime === 'acp' && command === `/runtime ${options.acpAgentId}`) {
+    return ['ACP ID', options.acpAgentId];
+  }
   if (command === `/p ${options.provider}`) {
     if (options.runtime === 'codex' && options.provider === 'tmux') {
       if (options.codexAppServer) {
@@ -5189,6 +5334,12 @@ function runtimeProviderSeedExpectedTexts(options: CliOptions, text: string): st
       // tmux execution path: either the switch card or the shared-thread
       // readiness phrasing depending on backend state.
       return [runtimeProviderCommandTitle(options.runtime), '共享 Codex 线程已就绪', '已建立 tmux 查看入口'];
+    }
+    if (options.runtime === 'agy') {
+      return ['Antigravity', options.provider];
+    }
+    if (options.runtime === 'acp') {
+      return ['ACP 连接', options.provider];
     }
     return [
       runtimeProviderCommandTitle(options.runtime),
@@ -5354,7 +5505,7 @@ function expectedReplyForMessage(options: CliOptions, text: string, label: strin
     const semanticTexts = basicDialogueExpectedTexts(options, text, label);
     if (semanticTexts.length > 0) return { ...empty, texts: semanticTexts };
   }
-  if (label.includes('final message') && (options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'doubao')) {
+  if (label.includes('final message') && (options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp')) {
     return { ...empty, texts: [expectedRuntimePromptResponseText(options, text)].filter(Boolean) };
   }
   if (options.scenario === 'command-state') {
@@ -5662,7 +5813,7 @@ function plannedSuccessCheckNames(options: CliOptions): string[] {
   if (scenarioRequiresRuntimeOutput(options)) {
     names.push('provider_output_path');
   }
-  if (scenarioRequiresRuntimeOutput(options) && options.provider !== 'sdk' && options.provider !== 'acp' && options.runtime !== 'cursor' && options.runtime !== 'zcode' && options.runtime !== 'doubao') {
+  if (scenarioRequiresRuntimeOutput(options) && options.provider !== 'sdk' && options.provider !== 'acp' && options.runtime !== 'cursor' && options.runtime !== 'zcode' && options.runtime !== 'doubao' && options.runtime !== 'agy' && options.runtime !== 'acp') {
     names.push('mirror_final_not_duplicated_in_direct_reply');
   }
   if (options.scenario === 'doc-as-chat-from-scratch') {
@@ -5992,6 +6143,8 @@ function automatedSuccessChecks(params: {
     && params.options.provider !== 'acp'
     && params.options.runtime !== 'cursor'
     && params.options.runtime !== 'doubao'
+    && params.options.runtime !== 'agy'
+    && params.options.runtime !== 'acp'
     && finalObservation?.sentMessageId
     && finalExpectedText
     && directReplyToContainsText(
@@ -6065,7 +6218,7 @@ function automatedSuccessChecks(params: {
     },
   ];
 
-  if (scenarioRequiresRuntimeOutput(params.options) && params.options.provider !== 'sdk' && params.options.provider !== 'acp' && params.options.runtime !== 'cursor' && params.options.runtime !== 'zcode' && params.options.runtime !== 'doubao') {
+  if (scenarioRequiresRuntimeOutput(params.options) && params.options.provider !== 'sdk' && params.options.provider !== 'acp' && params.options.runtime !== 'cursor' && params.options.runtime !== 'zcode' && params.options.runtime !== 'doubao' && params.options.runtime !== 'agy' && params.options.runtime !== 'acp') {
     checks.push({
       name: 'mirror_final_not_duplicated_in_direct_reply',
       ok: !directMirrorDuplicate,
@@ -6200,6 +6353,8 @@ function shouldObserveFinalPromptByMirrorEvidence(options: CliOptions, label: st
     && options.runtime !== 'cursor'
     && options.runtime !== 'zcode'
     && options.runtime !== 'doubao'
+    && options.runtime !== 'agy'
+    && options.runtime !== 'acp'
     && (isEmptyReplyExpectation(expectation) || scenarioCommandsIncludeFinalMessage(options));
 }
 
@@ -6218,7 +6373,7 @@ function providerStreamTerminalStateInDump(
 ) {
   const logText = dump.logWindow?.text || '';
   if (!logText) return undefined;
-  const streamPrefix = options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' ? 'im:' : 'mirror:';
+  const streamPrefix = options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp' ? 'im:' : 'mirror:';
   return findLatestProviderStreamTerminalState({
     streamKeys: dump.streamKeys,
     logText,
@@ -6395,6 +6550,17 @@ function writeIsolatedBridgeConfig(options: CliOptions): void {
         mode: 'normal',
         ...(options.doubaoModel ? { model: options.doubaoModel } : {}),
       },
+      agy: {
+        provider: 'acp',
+        mode: 'normal',
+        ...(options.agyModel ? { model: options.agyModel } : {}),
+      },
+      acp: {
+        provider: 'acp',
+        agentId: options.acpAgentId,
+        mode: 'normal',
+        ...(options.acpModel ? { model: options.acpModel } : {}),
+      },
     },
     channels: [{
       id: options.channelType,
@@ -6463,6 +6629,40 @@ async function stopFakeCcrRouter(options: CliOptions): Promise<void> {
   }
 }
 
+function resolveHostAgyEnv(options: CliOptions): Record<string, string> {
+  if (options.runtime !== 'agy') return {};
+  const extra: Record<string, string> = {};
+  if (process.env.CODELARK_AGY_EXECUTABLE) {
+    extra.CODELARK_AGY_EXECUTABLE = process.env.CODELARK_AGY_EXECUTABLE;
+  }
+  if (process.env.AGY_EXECUTABLE) {
+    extra.AGY_EXECUTABLE = process.env.AGY_EXECUTABLE;
+  }
+  if (process.env.GEMINI_API_KEY) extra.GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+  if (process.env.GOOGLE_GEMINI_BASE_URL) extra.GOOGLE_GEMINI_BASE_URL = process.env.GOOGLE_GEMINI_BASE_URL;
+  if (!extra.GEMINI_API_KEY || !extra.GOOGLE_GEMINI_BASE_URL) {
+    try {
+      const hostCodelarkHome = process.env.CODELARK_HOME || path.join(os.homedir(), '.codelark');
+      const hostAcpRegistry = path.join(hostCodelarkHome, 'acp-agents.json');
+      if (fs.existsSync(hostAcpRegistry)) {
+        const parsed = JSON.parse(fs.readFileSync(hostAcpRegistry, 'utf-8')) as {
+          agents?: Array<{ id?: string; command?: string; env?: Record<string, string> }>;
+        };
+        const agyAgent = (parsed.agents || []).find((a) => a.id === 'agy-litellm' || a.command === 'agy');
+        if (agyAgent?.env?.GEMINI_API_KEY && !extra.GEMINI_API_KEY) {
+          extra.GEMINI_API_KEY = agyAgent.env.GEMINI_API_KEY;
+        }
+        if (agyAgent?.env?.GOOGLE_GEMINI_BASE_URL && !extra.GOOGLE_GEMINI_BASE_URL) {
+          extra.GOOGLE_GEMINI_BASE_URL = agyAgent.env.GOOGLE_GEMINI_BASE_URL;
+        }
+      }
+    } catch {
+      // Ignore optional host registry read errors.
+    }
+  }
+  return extra;
+}
+
 async function launchBridgeChild(options: CliOptions, runtimeEnvironment: RuntimeEnvironmentPlan): Promise<ChildProcess | null> {
   if (!options.launchBridge || options.dryRun) return null;
   writeIsolatedBridgeConfig(options);
@@ -6488,13 +6688,13 @@ async function launchBridgeChild(options: CliOptions, runtimeEnvironment: Runtim
         ...(options.codexAppServerEndpoint ? { CODELARK_CODEX_APP_SERVER_URL: options.codexAppServerEndpoint } : {}),
         HOME: runtimeEnvironment.bridgeHome,
         USERPROFILE: runtimeEnvironment.bridgeHome,
-        XDG_DATA_HOME: options.runtime === 'doubao'
+        XDG_DATA_HOME: options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp'
           ? (process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'))
           : path.join(runtimeEnvironment.runtimeHome, '.local', 'share'),
-        XDG_CONFIG_HOME: options.runtime === 'doubao'
+        XDG_CONFIG_HOME: options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp'
           ? (process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'))
           : path.join(runtimeEnvironment.runtimeHome, '.config'),
-        XDG_CACHE_HOME: options.runtime === 'doubao'
+        XDG_CACHE_HOME: options.runtime === 'doubao' || options.runtime === 'agy' || options.runtime === 'acp'
           ? (process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'))
           : path.join(runtimeEnvironment.runtimeHome, '.cache'),
         CODEX_HOME: runtimeEnvironment.codexHome,
@@ -6520,6 +6720,7 @@ async function launchBridgeChild(options: CliOptions, runtimeEnvironment: Runtim
         ...(process.env.DOUBAO_EXECUTABLE
           ? { DOUBAO_EXECUTABLE: process.env.DOUBAO_EXECUTABLE }
           : {}),
+        ...resolveHostAgyEnv(options),
         ...(usesFakeKimiBackend(options)
           ? {
             KIMI_MODEL_NAME: 'clk-fake-kimi',

@@ -27,6 +27,11 @@ import {
   getSessionZcodeSessionId,
   getSessionDoubaoCwd,
   getSessionDoubaoSessionId,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
 
@@ -145,6 +150,11 @@ export interface RealE2eRuntimeSlotReport {
   zcodeSessionDbPath?: string;
   doubaoSessionId?: string;
   doubaoCwd?: string;
+  agySessionId?: string;
+  agyCwd?: string;
+  acpAgentId?: string;
+  acpSessionId?: string;
+  acpCwd?: string;
 }
 
 export interface RealE2eDumpReport {
@@ -168,6 +178,9 @@ export interface RealE2eDumpReport {
   zcodeSessionId?: string;
   zcodeSessionDbPath?: string;
   doubaoSessionId?: string;
+  agySessionId?: string;
+  acpAgentId?: string;
+  acpSessionId?: string;
   messages: BridgeMessage[];
   audit: StoredAuditLogEntry[];
   streamKeys: string[];
@@ -817,10 +830,17 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
   const binding = findBinding(bindings, input);
   const session = findSession(sessions, binding, input);
   const bridgeSessionId = input.bridgeSessionId || binding?.bridgeSessionId || session?.id;
-  const runtimeSlots = (['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'] as const)
-    .map((slotRuntime): RealE2eRuntimeSlotReport | null => {
+  const fixedRuntimeSlotEntries = (['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy'] as const)
+    .map((slotRuntime) => {
       const slotBridgeSessionId = binding?.runtimeBridgeSessionIds?.[slotRuntime];
-      if (!slotBridgeSessionId) return null;
+      return slotBridgeSessionId ? { slotRuntime, slotBridgeSessionId } : null;
+    })
+    .filter((entry): entry is { slotRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy'; slotBridgeSessionId: string } => entry !== null);
+  const acpRuntimeSlotEntries = Object.values(binding?.runtimeBridgeSessionIds?.acpAgents ?? {})
+    .filter((slotBridgeSessionId): slotBridgeSessionId is string => typeof slotBridgeSessionId === 'string' && Boolean(slotBridgeSessionId))
+    .map((slotBridgeSessionId) => ({ slotRuntime: 'acp' as const, slotBridgeSessionId }));
+  const runtimeSlots = [...fixedRuntimeSlotEntries, ...acpRuntimeSlotEntries]
+    .map(({ slotRuntime, slotBridgeSessionId }): RealE2eRuntimeSlotReport | null => {
       const slotSession = sessions[slotBridgeSessionId];
       const slotActiveRuntime = getSessionActiveRuntime(slotSession);
       const slotRuntimeThreadId = slotRuntime === 'claude'
@@ -833,7 +853,11 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
               ? getSessionZcodeSessionId(slotSession)
               : slotRuntime === 'doubao'
                 ? getSessionDoubaoSessionId(slotSession)
-              : getSessionCodexThreadId(slotSession);
+                : slotRuntime === 'agy'
+                  ? getSessionAgySessionId(slotSession)
+                  : slotRuntime === 'acp'
+                    ? getSessionAcpSessionId(slotSession)
+                    : getSessionCodexThreadId(slotSession);
       const slotClaudeSessionId = slotRuntime === 'claude' ? getSessionClaudeSessionId(slotSession) : undefined;
       const slotClaudeCwd = slotRuntime === 'claude'
         ? getSessionClaudeCwd(slotSession) || getSessionWorkingDirectory(slotSession)
@@ -871,6 +895,15 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
       const slotDoubaoCwd = slotRuntime === 'doubao'
         ? getSessionDoubaoCwd(slotSession) || getSessionWorkingDirectory(slotSession)
         : undefined;
+      const slotAgySessionId = slotRuntime === 'agy' ? getSessionAgySessionId(slotSession) : undefined;
+      const slotAgyCwd = slotRuntime === 'agy'
+        ? getSessionAgyCwd(slotSession) || getSessionWorkingDirectory(slotSession)
+        : undefined;
+      const slotAcpAgentId = slotRuntime === 'acp' ? getSessionAcpAgentId(slotSession) : undefined;
+      const slotAcpSessionId = slotRuntime === 'acp' ? getSessionAcpSessionId(slotSession) : undefined;
+      const slotAcpCwd = slotRuntime === 'acp'
+        ? getSessionAcpCwd(slotSession) || getSessionWorkingDirectory(slotSession)
+        : undefined;
       return {
         runtime: slotRuntime,
         bridgeSessionId: slotBridgeSessionId,
@@ -893,6 +926,11 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
         ...(slotZcodeSession?.dbPath ? { zcodeSessionDbPath: slotZcodeSession.dbPath } : {}),
         ...(slotDoubaoSessionId ? { doubaoSessionId: slotDoubaoSessionId } : {}),
         ...(slotDoubaoCwd ? { doubaoCwd: slotDoubaoCwd } : {}),
+        ...(slotAgySessionId ? { agySessionId: slotAgySessionId } : {}),
+        ...(slotAgyCwd ? { agyCwd: slotAgyCwd } : {}),
+        ...(slotAcpAgentId ? { acpAgentId: slotAcpAgentId } : {}),
+        ...(slotAcpSessionId ? { acpSessionId: slotAcpSessionId } : {}),
+        ...(slotAcpCwd ? { acpCwd: slotAcpCwd } : {}),
       };
     })
     .filter((slot): slot is RealE2eRuntimeSlotReport => slot !== null);
@@ -904,7 +942,7 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
     : [];
   const activeRuntime = getSessionActiveRuntime(session);
   const inferredRuntime = activeRuntime
-    || (getSessionDoubaoSessionId(session) ? 'doubao' : getSessionZcodeSessionId(session) ? 'zcode' : getSessionCursorSessionId(session) ? 'cursor' : getSessionKimiSessionId(session) ? 'kimi' : getSessionClaudeSessionId(session) ? 'claude' : getSessionCodexThreadId(session) ? 'codex' : undefined);
+    || (getSessionAcpSessionId(session) ? 'acp' : getSessionAgySessionId(session) ? 'agy' : getSessionDoubaoSessionId(session) ? 'doubao' : getSessionZcodeSessionId(session) ? 'zcode' : getSessionCursorSessionId(session) ? 'cursor' : getSessionKimiSessionId(session) ? 'kimi' : getSessionClaudeSessionId(session) ? 'claude' : getSessionCodexThreadId(session) ? 'codex' : undefined);
   const runtime = inferredRuntime;
   const runtimeThreadId = runtime === 'claude'
     ? getSessionClaudeSessionId(session)
@@ -916,7 +954,11 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
           ? getSessionZcodeSessionId(session)
           : runtime === 'doubao'
             ? getSessionDoubaoSessionId(session)
-          : getSessionCodexThreadId(session);
+            : runtime === 'agy'
+              ? getSessionAgySessionId(session)
+              : runtime === 'acp'
+                ? getSessionAcpSessionId(session)
+                : getSessionCodexThreadId(session);
   const claudeSessionId = runtime === 'claude' ? getSessionClaudeSessionId(session) : undefined;
   const claudeCwd = runtime === 'claude'
     ? getSessionClaudeCwd(session) || getSessionWorkingDirectory(session)
@@ -951,6 +993,9 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
     })
     : null;
   const doubaoSessionId = runtime === 'doubao' ? getSessionDoubaoSessionId(session) : undefined;
+  const agySessionId = runtime === 'agy' ? getSessionAgySessionId(session) : undefined;
+  const acpAgentId = runtime === 'acp' ? getSessionAcpAgentId(session) : undefined;
+  const acpSessionId = runtime === 'acp' ? getSessionAcpSessionId(session) : undefined;
   const auditNeedles = [
     input.runId,
     input.messageId,
@@ -998,7 +1043,11 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
                 ? Boolean(zcodeSessionId)
                 : runtime === 'doubao'
                   ? Boolean(doubaoSessionId)
-                : false,
+                  : runtime === 'agy'
+                    ? Boolean(agySessionId)
+                    : runtime === 'acp'
+                      ? Boolean(acpSessionId)
+                      : false,
       detail: runtimeThreadId || 'No local runtime identity is bound.',
     },
     {
@@ -1061,6 +1110,9 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
     ...(zcodeSessionId ? { zcodeSessionId } : {}),
     ...(zcodeSession?.dbPath ? { zcodeSessionDbPath: zcodeSession.dbPath } : {}),
     ...(doubaoSessionId ? { doubaoSessionId } : {}),
+    ...(agySessionId ? { agySessionId } : {}),
+    ...(acpAgentId ? { acpAgentId } : {}),
+    ...(acpSessionId ? { acpSessionId } : {}),
     messages: messages.slice(-messageLimit),
     audit: relevantAudit.slice(-auditLimit),
     streamKeys,

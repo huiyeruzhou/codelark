@@ -47,13 +47,13 @@ export interface FeishuCredentials {
 }
 
 export interface RuntimeRecommendation {
-  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+  runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy';
   claudeExecutable?: ClaudeExecutable;
   reason: string;
 }
 
 type SetupMode = 'existing' | 'qr' | 'manual';
-type RuntimeChoice = 'codex' | 'ccr' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+type RuntimeChoice = 'codex' | 'ccr' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy';
 type LarkCliRunOptions = {
   homeDir?: string;
   input?: string;
@@ -125,10 +125,20 @@ export function recommendRuntime(homeDir = os.homedir()): RuntimeRecommendation 
       reason: '检测到 Doubao CLI 配置，默认使用 Doubao CLI。',
     };
   }
+  if (
+    fs.existsSync(path.join(homeDir, '.local', 'bin', 'agy'))
+    || fs.existsSync(path.join(homeDir, '.gemini', 'antigravity-cli'))
+    || fs.existsSync(path.join(homeDir, '.antigravity'))
+  ) {
+    return {
+      runtime: 'agy',
+      reason: '检测到 Antigravity CLI (agy)，默认使用 Antigravity CLI。',
+    };
+  }
   return {
     runtime: 'claude',
     claudeExecutable: 'claude',
-    reason: '未检测到 Codex、Claude Code Router、Kimi Code、Cursor Agent、ZCode 或 Doubao 配置，默认使用 Claude Code。',
+    reason: '未检测到 Codex、Claude Code Router、Kimi Code、Cursor Agent、ZCode、Doubao 或 Antigravity 配置，默认使用 Claude Code。',
   };
 }
 
@@ -138,6 +148,7 @@ export function runtimeChoiceToConfig(choice: RuntimeChoice): NonNullable<Config
   if (choice === 'cursor') return { agent: 'cursor', cursor: { provider: 'acp' } };
   if (choice === 'zcode') return { agent: 'zcode', zcode: { provider: 'tmux' } };
   if (choice === 'doubao') return { agent: 'doubao', doubao: { provider: 'acp' } };
+  if (choice === 'agy') return { agent: 'agy', agy: { provider: 'acp' } };
   return {
     agent: 'claude',
     claude: {
@@ -153,6 +164,7 @@ export function recommendedRuntimeChoice(recommendation: RuntimeRecommendation):
   if (recommendation.runtime === 'cursor') return 'cursor';
   if (recommendation.runtime === 'zcode') return 'zcode';
   if (recommendation.runtime === 'doubao') return 'doubao';
+  if (recommendation.runtime === 'agy') return 'agy';
   return recommendation.claudeExecutable === 'ccr' ? 'ccr' : 'claude';
 }
 
@@ -244,6 +256,23 @@ export function buildSetupConfig(
         model: runtimeConfig.doubao?.model ?? current.runtime.doubao.model,
         mode: runtimeConfig.doubao?.mode ?? current.runtime.doubao.mode,
         reasoningEffort: runtimeConfig.doubao?.reasoningEffort ?? current.runtime.doubao.reasoningEffort,
+        provider: 'acp',
+      },
+      agy: {
+        ...current.runtime.agy,
+        ...(runtimeConfig.agy || {}),
+        model: runtimeConfig.agy?.model ?? current.runtime.agy?.model ?? '',
+        mode: runtimeConfig.agy?.mode ?? current.runtime.agy?.mode ?? 'normal',
+        reasoningEffort: runtimeConfig.agy?.reasoningEffort ?? current.runtime.agy?.reasoningEffort ?? '',
+        provider: 'acp',
+      },
+      acp: {
+        ...current.runtime.acp,
+        ...(runtimeConfig.acp || {}),
+        agentId: runtimeConfig.acp?.agentId ?? current.runtime.acp?.agentId ?? '',
+        model: runtimeConfig.acp?.model ?? current.runtime.acp?.model ?? '',
+        mode: runtimeConfig.acp?.mode ?? current.runtime.acp?.mode ?? '',
+        reasoningEffort: runtimeConfig.acp?.reasoningEffort ?? current.runtime.acp?.reasoningEffort ?? '',
         provider: 'acp',
       },
     },
@@ -901,6 +930,7 @@ async function promptRuntime(homeDir: string): Promise<RuntimeChoice> {
       { value: 'cursor', label: 'Cursor Agent', hint: '写入 runtime=cursor，provider=acp' },
       { value: 'zcode', label: 'ZCode', hint: '写入 runtime=zcode，provider=tmux' },
       { value: 'doubao', label: 'Doubao CLI', hint: '写入 runtime=doubao，provider=acp' },
+      { value: 'agy', label: 'Antigravity CLI (agy)', hint: '写入 runtime=agy，provider=acp' },
     ],
   }));
 }
@@ -1094,6 +1124,8 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
             ? 'ZCode'
             : runtimeChoice === 'doubao'
               ? 'Doubao CLI'
+              : runtimeChoice === 'agy'
+                ? 'Antigravity CLI'
         : 'Claude Code';
   let botChatUrl: string | undefined;
   const botLinkSpinner = p.spinner();

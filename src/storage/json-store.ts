@@ -30,9 +30,13 @@ import { exportRuntimeSettings } from '../runtime/config-projections.js';
 import { runStartupStorageMigrations } from './migrations.js';
 import {
   getSessionActiveRuntime,
+  getSessionAcpAgentId,
+  getSessionAcpSessionId,
+  getSessionAgySessionId,
   getSessionClaudeSessionId,
   getSessionCodexThreadId,
   getSessionCursorSessionId,
+  getSessionDoubaoSessionId,
   getSessionKimiSessionId,
   getSessionZcodeSessionId,
   materializeBridgeSessionRuntime,
@@ -127,7 +131,16 @@ function compareBindingUpdatedAtDesc(a: ChannelChat, b: ChannelChat): number {
 
 function normalizeRuntimeBridgeSessionIds(value: unknown): ChannelChat['runtimeBridgeSessionIds'] | undefined {
   if (!value || typeof value !== 'object') return undefined;
-  const raw = value as { codex?: unknown; claude?: unknown; kimi?: unknown; cursor?: unknown; zcode?: unknown; doubao?: unknown };
+  const raw = value as {
+    codex?: unknown;
+    claude?: unknown;
+    kimi?: unknown;
+    cursor?: unknown;
+    zcode?: unknown;
+    doubao?: unknown;
+    agy?: unknown;
+    acpAgents?: unknown;
+  };
   const normalized: NonNullable<ChannelChat['runtimeBridgeSessionIds']> = {};
   if (typeof raw.codex === 'string' && raw.codex.trim()) normalized.codex = raw.codex.trim();
   if (typeof raw.claude === 'string' && raw.claude.trim()) normalized.claude = raw.claude.trim();
@@ -135,6 +148,16 @@ function normalizeRuntimeBridgeSessionIds(value: unknown): ChannelChat['runtimeB
   if (typeof raw.cursor === 'string' && raw.cursor.trim()) normalized.cursor = raw.cursor.trim();
   if (typeof raw.zcode === 'string' && raw.zcode.trim()) normalized.zcode = raw.zcode.trim();
   if (typeof raw.doubao === 'string' && raw.doubao.trim()) normalized.doubao = raw.doubao.trim();
+  if (typeof raw.agy === 'string' && raw.agy.trim()) normalized.agy = raw.agy.trim();
+  if (raw.acpAgents && typeof raw.acpAgents === 'object' && !Array.isArray(raw.acpAgents)) {
+    const acpAgents: Record<string, string> = {};
+    for (const [agentId, sessionId] of Object.entries(raw.acpAgents as Record<string, unknown>)) {
+      if (agentId.trim() && typeof sessionId === 'string' && sessionId.trim()) {
+        acpAgents[agentId.trim()] = sessionId.trim();
+      }
+    }
+    if (Object.keys(acpAgents).length > 0) normalized.acpAgents = acpAgents;
+  }
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
@@ -142,36 +165,61 @@ function sameRuntimeBridgeSessionIds(
   left: ChannelChat['runtimeBridgeSessionIds'],
   right: ChannelChat['runtimeBridgeSessionIds'],
 ): boolean {
+  const leftAcp = left?.acpAgents || {};
+  const rightAcp = right?.acpAgents || {};
+  const leftKeys = Object.keys(leftAcp).sort();
+  const rightKeys = Object.keys(rightAcp).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    if (leftKeys[i] !== rightKeys[i] || leftAcp[leftKeys[i]!] !== rightAcp[rightKeys[i]!]) {
+      return false;
+    }
+  }
   return (left?.codex || '') === (right?.codex || '')
     && (left?.claude || '') === (right?.claude || '')
     && (left?.kimi || '') === (right?.kimi || '')
     && (left?.cursor || '') === (right?.cursor || '')
     && (left?.zcode || '') === (right?.zcode || '')
-    && (left?.doubao || '') === (right?.doubao || '');
+    && (left?.doubao || '') === (right?.doubao || '')
+    && (left?.agy || '') === (right?.agy || '');
 }
 
 function runtimeBridgeSessionIdsForActiveSession(
   value: ChannelChat['runtimeBridgeSessionIds'],
-  activeRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao',
+  activeRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp',
   bridgeSessionId: string,
+  acpAgentId?: string,
 ): ChannelChat['runtimeBridgeSessionIds'] {
-  const normalized = {
-    ...normalizeRuntimeBridgeSessionIds(value),
-    [activeRuntime]: bridgeSessionId,
-  };
-  for (const runtime of ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'] as const) {
-    if (runtime !== activeRuntime && normalized[runtime] === bridgeSessionId) {
-      delete normalized[runtime];
+  const base = normalizeRuntimeBridgeSessionIds(value) || {};
+  const nextAcpAgents = { ...(base.acpAgents || {}) };
+  if (activeRuntime === 'acp') {
+    if (acpAgentId?.trim()) {
+      nextAcpAgents[acpAgentId.trim()] = bridgeSessionId;
+    }
+  } else {
+    (base as Record<string, unknown>)[activeRuntime] = bridgeSessionId;
+  }
+  for (const runtime of ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy'] as const) {
+    if (runtime !== activeRuntime && base[runtime] === bridgeSessionId) {
+      delete base[runtime];
     }
   }
-  return normalizeRuntimeBridgeSessionIds(normalized);
+  for (const [agentId, sessionId] of Object.entries(nextAcpAgents)) {
+    if ((activeRuntime !== 'acp' || agentId !== acpAgentId?.trim()) && sessionId === bridgeSessionId) {
+      delete nextAcpAgents[agentId];
+    }
+  }
+  return normalizeRuntimeBridgeSessionIds({
+    ...base,
+    acpAgents: Object.keys(nextAcpAgents).length > 0 ? nextAcpAgents : undefined,
+  });
 }
 
 function normalizeRuntimeBridgeSessionIdsForBinding(
   binding: ChannelChat,
   sessions: Map<string, BridgeSession>,
 ): ChannelChat['runtimeBridgeSessionIds'] {
-  const runtimeSlots = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'] as const;
+  const runtimeSlots = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy'] as const;
   let normalized = normalizeRuntimeBridgeSessionIds(binding.runtimeBridgeSessionIds);
   if (!normalized) return undefined;
 
@@ -181,11 +229,17 @@ function normalizeRuntimeBridgeSessionIdsForBinding(
     const current = normalized;
     const duplicateCount = runtimeSlots
       .filter((candidate) => current[candidate] === bridgeSessionId)
-      .length;
+      .length
+      + Object.values(current.acpAgents || {}).filter((id) => id === bridgeSessionId).length;
     if (duplicateCount <= 1) continue;
     const mappedSession = sessions.get(bridgeSessionId);
     const activeRuntime = getSessionActiveRuntime(mappedSession) || 'codex';
-    const repaired = runtimeBridgeSessionIdsForActiveSession(normalized, activeRuntime, bridgeSessionId);
+    const repaired = runtimeBridgeSessionIdsForActiveSession(
+      normalized,
+      activeRuntime,
+      bridgeSessionId,
+      getSessionAcpAgentId(mappedSession),
+    );
     if (!repaired) return undefined;
     normalized = repaired;
   }
@@ -207,6 +261,10 @@ function mergeSessionRuntime(
         ? 'zcode'
       : updatesRuntime.activeRuntime === 'doubao'
         ? 'doubao'
+      : updatesRuntime.activeRuntime === 'agy'
+        ? 'agy'
+      : updatesRuntime.activeRuntime === 'acp'
+        ? 'acp'
       : updatesRuntime.activeRuntime === 'codex'
         ? 'codex'
         : sessionRuntime?.activeRuntime === 'claude'
@@ -219,6 +277,10 @@ function mergeSessionRuntime(
               ? 'zcode'
             : sessionRuntime?.activeRuntime === 'doubao'
               ? 'doubao'
+            : sessionRuntime?.activeRuntime === 'agy'
+              ? 'agy'
+            : sessionRuntime?.activeRuntime === 'acp'
+              ? 'acp'
             : 'codex';
   const general = updatesRuntime.general
     ? { ...sessionRuntime?.general, ...updatesRuntime.general }
@@ -274,6 +336,28 @@ function mergeSessionRuntime(
         ? { ...(sessionRuntime?.activeRuntime === 'doubao' ? sessionRuntime.doubao : undefined), ...updatesRuntime.doubao }
         : sessionRuntime?.activeRuntime === 'doubao'
           ? sessionRuntime.doubao
+          : undefined,
+      ...(general ? { general } : {}),
+    };
+  }
+  if (targetRuntime === 'agy') {
+    return {
+      activeRuntime: 'agy',
+      agy: updatesRuntime.agy
+        ? { ...(sessionRuntime?.activeRuntime === 'agy' ? sessionRuntime.agy : undefined), ...updatesRuntime.agy }
+        : sessionRuntime?.activeRuntime === 'agy'
+          ? sessionRuntime.agy
+          : undefined,
+      ...(general ? { general } : {}),
+    };
+  }
+  if (targetRuntime === 'acp') {
+    return {
+      activeRuntime: 'acp',
+      acp: updatesRuntime.acp
+        ? { ...(sessionRuntime?.activeRuntime === 'acp' ? sessionRuntime.acp : undefined), ...updatesRuntime.acp }
+        : sessionRuntime?.activeRuntime === 'acp'
+          ? sessionRuntime.acp
           : undefined,
       ...(general ? { general } : {}),
     };
@@ -524,6 +608,9 @@ export class JsonFileStore implements BridgeStore {
       || getSessionKimiSessionId(session)
       || getSessionCursorSessionId(session)
       || getSessionZcodeSessionId(session)
+      || getSessionDoubaoSessionId(session)
+      || getSessionAgySessionId(session)
+      || getSessionAcpSessionId(session)
     ) {
       return false;
     }
@@ -551,6 +638,7 @@ export class JsonFileStore implements BridgeStore {
     this.reloadSessions();
     const activeSession = this.sessions.get(data.bridgeSessionId);
     const activeRuntime = getSessionActiveRuntime(activeSession) || 'codex';
+    const activeAcpAgentId = getSessionAcpAgentId(activeSession);
     const existing = this.getBindingsForChat(data.channelType, data.chatId)[0];
     this.assertBridgeSessionBindingAvailable(data.bridgeSessionId, existing?.id);
     if (existing) {
@@ -559,7 +647,11 @@ export class JsonFileStore implements BridgeStore {
       const runtimeBridgeSessionIds = runtimeBridgeSessionIdsForActiveSession({
         ...existing.runtimeBridgeSessionIds,
         ...normalizeRuntimeBridgeSessionIds(data.runtimeBridgeSessionIds),
-      }, activeRuntime, data.bridgeSessionId);
+        acpAgents: {
+          ...(existing.runtimeBridgeSessionIds?.acpAgents || {}),
+          ...(normalizeRuntimeBridgeSessionIds(data.runtimeBridgeSessionIds)?.acpAgents || {}),
+        },
+      }, activeRuntime, data.bridgeSessionId, activeAcpAgentId);
       const updated: ChannelChat = {
         ...existing,
         bridgeSessionId: data.bridgeSessionId,
@@ -586,6 +678,7 @@ export class JsonFileStore implements BridgeStore {
       normalizeRuntimeBridgeSessionIds(data.runtimeBridgeSessionIds),
       activeRuntime,
       data.bridgeSessionId,
+      activeAcpAgentId,
     );
     const binding: ChannelChat = {
       id: uuid(),
@@ -627,6 +720,10 @@ export class JsonFileStore implements BridgeStore {
       ? normalizeRuntimeBridgeSessionIds({
         ...binding.runtimeBridgeSessionIds,
         ...updates.runtimeBridgeSessionIds,
+        acpAgents: {
+          ...(binding.runtimeBridgeSessionIds?.acpAgents || {}),
+          ...(updates.runtimeBridgeSessionIds.acpAgents || {}),
+        },
       })
       : binding.runtimeBridgeSessionIds;
     const updated = { ...binding, ...updates, runtimeBridgeSessionIds, id: binding.id, updatedAt: now() };
@@ -681,7 +778,7 @@ export class JsonFileStore implements BridgeStore {
     _mode?: string,
     options?: {
       reasoningEffort?: CodexReasoningEffort;
-      activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+      activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
       sessionType?: BridgeSession['session_type'];
       hidden?: boolean;
       parentSessionId?: string;
@@ -700,6 +797,10 @@ export class JsonFileStore implements BridgeStore {
           ? 'zcode'
         : options?.activeRuntime === 'doubao'
           ? 'doubao'
+        : options?.activeRuntime === 'agy'
+          ? 'agy'
+        : options?.activeRuntime === 'acp'
+          ? 'acp'
         : options?.activeRuntime === 'codex'
           ? 'codex'
           : undefined;
@@ -728,6 +829,16 @@ export class JsonFileStore implements BridgeStore {
         : activeRuntime === 'doubao'
           ? {
               activeRuntime: 'doubao',
+              ...(systemPrompt ? { general: { systemPrompt } } : {}),
+            }
+        : activeRuntime === 'agy'
+          ? {
+              activeRuntime: 'agy',
+              ...(systemPrompt ? { general: { systemPrompt } } : {}),
+            }
+        : activeRuntime === 'acp'
+          ? {
+              activeRuntime: 'acp',
               ...(systemPrompt ? { general: { systemPrompt } } : {}),
             }
         : {
@@ -787,6 +898,11 @@ export class JsonFileStore implements BridgeStore {
         this.bindings.delete(key);
         continue;
       }
+      const nextAcpAgents = binding.runtimeBridgeSessionIds?.acpAgents
+        ? Object.fromEntries(
+          Object.entries(binding.runtimeBridgeSessionIds.acpAgents).filter(([, id]) => id !== sessionId),
+        )
+        : undefined;
       const runtimeBridgeSessionIds = normalizeRuntimeBridgeSessionIds({
         ...binding.runtimeBridgeSessionIds,
         codex: binding.runtimeBridgeSessionIds?.codex === sessionId ? undefined : binding.runtimeBridgeSessionIds?.codex,
@@ -795,6 +911,8 @@ export class JsonFileStore implements BridgeStore {
         cursor: binding.runtimeBridgeSessionIds?.cursor === sessionId ? undefined : binding.runtimeBridgeSessionIds?.cursor,
         zcode: binding.runtimeBridgeSessionIds?.zcode === sessionId ? undefined : binding.runtimeBridgeSessionIds?.zcode,
         doubao: binding.runtimeBridgeSessionIds?.doubao === sessionId ? undefined : binding.runtimeBridgeSessionIds?.doubao,
+        agy: binding.runtimeBridgeSessionIds?.agy === sessionId ? undefined : binding.runtimeBridgeSessionIds?.agy,
+        acpAgents: nextAcpAgents,
       });
       if (!sameRuntimeBridgeSessionIds(runtimeBridgeSessionIds, binding.runtimeBridgeSessionIds)) {
         this.bindings.set(key, { ...binding, runtimeBridgeSessionIds, updatedAt: now() });

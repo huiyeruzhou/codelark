@@ -3,7 +3,7 @@ import { z } from 'zod';
 // 当前 v2 TOML shape 的运行时校验与 camelCase/snake_case 转换。
 // sources.ts 负责读写文件，service.ts 负责调用链路，这里只维护结构和类型。
 
-export const runtimeAgentSchema = z.enum(['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao']);
+export const runtimeAgentSchema = z.enum(['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy', 'acp']);
 // Keep historical values parseable so existing TOML files still load. Runtime
 // resolution normalizes every Codex value to tmux and every Cursor value to acp;
 // new user-facing writes only accept the supported public provider.
@@ -16,6 +16,10 @@ export const zcodeModeSchema = z.enum(['build', 'edit', 'plan', 'yolo']);
 export const doubaoProviderSchema = z.enum(['acp']);
 export const doubaoModeSchema = z.enum(['normal', 'plan', 'yolo']);
 export const doubaoReasoningEffortSchema = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+export const agyProviderSchema = z.enum(['acp']);
+export const agyModeSchema = z.enum(['normal', 'accept-edits', 'auto', 'plan', 'yolo']);
+export const agyReasoningEffortSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+export const acpProviderSchema = z.enum(['acp']);
 export const claudeExecutableSchema = z.enum(['claude', 'ccr']);
 export const yoloModeSchema = z.enum(['off', 'on', 'yolo']);
 export const sandboxModeSchema = z.enum(['read-only', 'workspace-write', 'danger-full-access']);
@@ -81,6 +85,21 @@ export const doubaoConfigSchema = z.object({
   reasoningEffort: z.union([doubaoReasoningEffortSchema, z.literal('')]).optional(),
 });
 
+export const agyConfigSchema = z.object({
+  model: z.string(),
+  provider: agyProviderSchema,
+  mode: agyModeSchema,
+  reasoningEffort: z.union([agyReasoningEffortSchema, z.literal('')]).optional(),
+});
+
+export const acpConfigSchema = z.object({
+  agentId: z.string(),
+  model: z.string(),
+  provider: acpProviderSchema,
+  mode: z.string(),
+  reasoningEffort: z.string(),
+});
+
 export const runtimeConfigSchema = z.object({
   agent: runtimeAgentSchema,
   codex: codexConfigSchema,
@@ -89,6 +108,8 @@ export const runtimeConfigSchema = z.object({
   cursor: cursorConfigSchema,
   zcode: zcodeConfigSchema,
   doubao: doubaoConfigSchema,
+  agy: agyConfigSchema,
+  acp: acpConfigSchema,
 });
 
 export const bridgeConfigSchema = z.object({
@@ -149,6 +170,8 @@ export const configPatchSchema = z.object({
     cursor: cursorConfigSchema.partial().optional(),
     zcode: zcodeConfigSchema.partial().optional(),
     doubao: doubaoConfigSchema.partial().optional(),
+    agy: agyConfigSchema.partial().optional(),
+    acp: acpConfigSchema.partial().optional(),
   }).optional(),
   bridge: bridgeConfigSchema.partial().optional(),
   channels: z.array(channelConfigPatchSchema).optional(),
@@ -179,6 +202,8 @@ export function tomlToConfigPatch(raw: unknown): ConfigPatch {
   const cursor = asRecord(runtime.cursor);
   const zcode = asRecord(runtime.zcode);
   const doubao = asRecord(runtime.doubao);
+  const agy = asRecord(runtime.agy);
+  const acp = asRecord(runtime.acp);
   const bridge = asRecord(root.bridge);
   const session = asRecord(root.session);
   const patch: ConfigPatch = {};
@@ -241,6 +266,21 @@ export function tomlToConfigPatch(raw: unknown): ConfigPatch {
     ['reasoningEffort', 'reasoning_effort'],
   ]);
   if (Object.keys(doubaoPatch).length > 0) runtimePatch.doubao = doubaoPatch;
+  const agyPatch = copyDefined<NonNullable<NonNullable<ConfigPatch['runtime']>['agy']>>(agy, [
+    ['model', 'model'],
+    ['provider', 'provider'],
+    ['mode', 'mode'],
+    ['reasoningEffort', 'reasoning_effort'],
+  ]);
+  if (Object.keys(agyPatch).length > 0) runtimePatch.agy = agyPatch;
+  const acpPatch = copyDefined<NonNullable<NonNullable<ConfigPatch['runtime']>['acp']>>(acp, [
+    ['agentId', 'agent_id'],
+    ['model', 'model'],
+    ['provider', 'provider'],
+    ['mode', 'mode'],
+    ['reasoningEffort', 'reasoning_effort'],
+  ]);
+  if (Object.keys(acpPatch).length > 0) runtimePatch.acp = acpPatch;
   if (Object.keys(runtimePatch).length > 0) patch.runtime = runtimePatch;
 
   const bridgePatch = copyDefined<NonNullable<ConfigPatch['bridge']>>(bridge, [
@@ -337,6 +377,19 @@ export function configToTomlShape(config: ConfigPatch): Record<string, unknown> 
         ...(config.runtime.doubao.provider !== undefined ? { provider: config.runtime.doubao.provider } : {}),
         ...(config.runtime.doubao.mode !== undefined ? { mode: config.runtime.doubao.mode } : {}),
         ...(config.runtime.doubao.reasoningEffort !== undefined ? { reasoning_effort: config.runtime.doubao.reasoningEffort } : {}),
+      } } : {}),
+      ...(config.runtime.agy ? { agy: {
+        ...(config.runtime.agy.model !== undefined ? { model: config.runtime.agy.model } : {}),
+        ...(config.runtime.agy.provider !== undefined ? { provider: config.runtime.agy.provider } : {}),
+        ...(config.runtime.agy.mode !== undefined ? { mode: config.runtime.agy.mode } : {}),
+        ...(config.runtime.agy.reasoningEffort !== undefined ? { reasoning_effort: config.runtime.agy.reasoningEffort } : {}),
+      } } : {}),
+      ...(config.runtime.acp ? { acp: {
+        ...(config.runtime.acp.agentId !== undefined ? { agent_id: config.runtime.acp.agentId } : {}),
+        ...(config.runtime.acp.model !== undefined ? { model: config.runtime.acp.model } : {}),
+        ...(config.runtime.acp.provider !== undefined ? { provider: config.runtime.acp.provider } : {}),
+        ...(config.runtime.acp.mode !== undefined ? { mode: config.runtime.acp.mode } : {}),
+        ...(config.runtime.acp.reasoningEffort !== undefined ? { reasoning_effort: config.runtime.acp.reasoningEffort } : {}),
       } } : {}),
     };
   }

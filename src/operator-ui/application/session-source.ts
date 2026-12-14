@@ -33,6 +33,12 @@ import {
   getCachedDoubaoSessions,
   type DoubaoSessionSummary,
 } from '../../runtime/doubao/session-index.js';
+import {
+  archiveAgySession,
+  findCachedAgySessionById,
+  getCachedAgySessions,
+  type AgySessionSummary,
+} from '../../runtime/agy/session-index.js';
 import type { LocalRuntimeSessionSummary } from '../../bridge/session/local-runtime-session.js';
 import type { RuntimeAgent } from '../../domain/session.js';
 import {
@@ -90,6 +96,13 @@ export interface UiSessionDoubaoSource {
   getThread(doubaoSessionId: string, cwd?: string): DoubaoSessionSummary | null;
   readJsonlHistory(doubaoSessionId: string, cwd?: string): CodexSessionJsonlHistoryEntry[];
   archiveThread(doubaoSessionId: string, cwd?: string): boolean;
+}
+
+export interface UiSessionAgySource {
+  listSessions(): AgySessionSummary[];
+  getThread(agySessionId: string, cwd?: string): AgySessionSummary | null;
+  readJsonlHistory(agySessionId: string, cwd?: string): CodexSessionJsonlHistoryEntry[];
+  archiveThread(agySessionId: string, cwd?: string): boolean;
 }
 
 export interface UiSessionRuntimeSource {
@@ -238,6 +251,13 @@ export const defaultUiSessionDoubaoSource: UiSessionDoubaoSource = {
   archiveThread: (doubaoSessionId) => archiveDoubaoSession(doubaoSessionId),
 };
 
+export const defaultUiSessionAgySource: UiSessionAgySource = {
+  listSessions: () => getCachedAgySessions(),
+  getThread: (agySessionId, cwd) => findCachedAgySessionById(agySessionId, cwd),
+  readJsonlHistory: () => [],
+  archiveThread: (agySessionId) => archiveAgySession(agySessionId),
+};
+
 function toRuntimeCodexSession(session: CodexSessionSummary): LocalRuntimeSessionSummary {
   return { ...session, runtime: 'codex' };
 }
@@ -317,6 +337,21 @@ function toRuntimeDoubaoSession(session: DoubaoSessionSummary): LocalRuntimeSess
   };
 }
 
+function toRuntimeAgySession(session: AgySessionSummary): LocalRuntimeSessionSummary {
+  return {
+    runtime: 'agy',
+    threadId: session.sessionId,
+    filePath: '',
+    cwd: session.cwd,
+    originator: 'Antigravity CLI',
+    source: 'agy',
+    firstSeenAt: session.firstSeenAt || session.lastEventAt || '',
+    lastEventAt: session.lastEventAt || session.firstSeenAt || '',
+    title: session.title || session.sessionId.slice(0, 8),
+    activeEstimate: false,
+  };
+}
+
 export function createUiSessionRuntimeSource(
   codexSource: UiSessionCodexSource = defaultUiSessionCodexSource,
   claudeSource: UiSessionClaudeSource = defaultUiSessionClaudeSource,
@@ -324,6 +359,7 @@ export function createUiSessionRuntimeSource(
   cursorSource: UiSessionCursorSource = defaultUiSessionCursorSource,
   zcodeSource: UiSessionZcodeSource = defaultUiSessionZcodeSource,
   doubaoSource: UiSessionDoubaoSource = defaultUiSessionDoubaoSource,
+  agySource: UiSessionAgySource = defaultUiSessionAgySource,
 ): UiSessionRuntimeSource {
   return {
     listSessions() {
@@ -334,6 +370,7 @@ export function createUiSessionRuntimeSource(
         ...cursorSource.listSessions().map(toRuntimeCursorSession),
         ...zcodeSource.listSessions().map(toRuntimeZcodeSession),
         ...doubaoSource.listSessions().map(toRuntimeDoubaoSession),
+        ...agySource.listSessions().map(toRuntimeAgySession),
       ].sort((left, right) => right.lastEventAt.localeCompare(left.lastEventAt));
     },
     getThread(runtime, threadId, cwd) {
@@ -344,6 +381,10 @@ export function createUiSessionRuntimeSource(
       if (runtime === 'doubao') {
         const session = doubaoSource.getThread(threadId, cwd);
         return session ? toRuntimeDoubaoSession(session) : null;
+      }
+      if (runtime === 'agy') {
+        const session = agySource.getThread(threadId, cwd);
+        return session ? toRuntimeAgySession(session) : null;
       }
       if (!cwd) return null;
       if (runtime === 'kimi') {
@@ -358,6 +399,9 @@ export function createUiSessionRuntimeSource(
         const session = zcodeSource.getThread(threadId, cwd);
         return session ? toRuntimeZcodeSession(session) : null;
       }
+      if (runtime === 'acp') {
+        return null;
+      }
       const session = claudeSource.getThread(threadId, cwd);
       return session ? toRuntimeClaudeSession(session) : null;
     },
@@ -367,6 +411,8 @@ export function createUiSessionRuntimeSource(
       if (runtime === 'cursor') return cwd ? cursorSource.readJsonlHistory(threadId, cwd) : [];
       if (runtime === 'zcode') return cwd ? zcodeSource.readJsonlHistory(threadId, cwd) : [];
       if (runtime === 'doubao') return doubaoSource.readJsonlHistory(threadId, cwd);
+      if (runtime === 'agy') return agySource.readJsonlHistory(threadId, cwd);
+      if (runtime === 'acp') return [];
       return cwd ? claudeSource.readJsonlHistory(threadId, cwd) : [];
     },
     archiveThread(runtime, threadId, cwd) {
@@ -375,6 +421,8 @@ export function createUiSessionRuntimeSource(
       if (runtime === 'cursor') return cwd ? cursorSource.archiveThread(threadId, cwd) : false;
       if (runtime === 'zcode') return cwd ? zcodeSource.archiveThread(threadId, cwd) : false;
       if (runtime === 'doubao') return doubaoSource.archiveThread(threadId, cwd);
+      if (runtime === 'agy') return agySource.archiveThread(threadId, cwd);
+      if (runtime === 'acp') return false;
       return cwd ? claudeSource.archiveThread(threadId, cwd) : false;
     },
     getSessionsRoot: codexSource.getSessionsRoot,
@@ -391,6 +439,7 @@ export function createUiSessionRegistry(
   cursorSource: UiSessionCursorSource = defaultUiSessionCursorSource,
   zcodeSource: UiSessionZcodeSource = defaultUiSessionZcodeSource,
   doubaoSource: UiSessionDoubaoSource = defaultUiSessionDoubaoSource,
+  agySource: UiSessionAgySource = defaultUiSessionAgySource,
 ): SessionRegistryService {
   return new SessionRegistryService(store, {
     codexThreads: {
@@ -451,6 +500,15 @@ export function createUiSessionRegistry(
           : null;
       },
       archiveThread: (doubaoSessionId, cwd) => doubaoSource.archiveThread(doubaoSessionId, cwd),
+    },
+    agyThreads: {
+      getThread(agySessionId, cwd) {
+        const session = agySource.getThread(agySessionId, cwd);
+        return session
+          ? { agySessionId: session.sessionId, title: session.title || session.sessionId.slice(0, 8), cwd: session.cwd || cwd }
+          : null;
+      },
+      archiveThread: (agySessionId, cwd) => agySource.archiveThread(agySessionId, cwd),
     },
     readDefaultModel: () => codexSource.readDefaultModel(),
     defaultWorkingDirectory: () => codexSource.defaultWorkingDirectory(),

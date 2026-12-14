@@ -185,7 +185,13 @@ export function buildInteractiveStreamCardMetadata(
         threadId: display.threadId || fallback.threadId,
         executionProvider: display.executionProvider || fallback.executionProvider,
         creatorKind: display.creatorKind || fallback.creatorKind,
-        source: display.runtime === 'cursor' || display.runtime === 'zcode' || display.runtime === 'doubao' ? 'direct' : 'sdk',
+        source: display.runtime === 'cursor'
+          || display.runtime === 'zcode'
+          || display.runtime === 'doubao'
+          || display.runtime === 'agy'
+          || display.runtime === 'acp'
+          ? 'direct'
+          : 'sdk',
       }),
     ],
   };

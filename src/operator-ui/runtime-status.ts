@@ -1,4 +1,4 @@
-export type OperatorRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+export type OperatorRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 
 export interface RuntimeStatusProjection {
   tone: 'running' | 'queued' | 'attention' | 'idle' | 'available' | 'missing';
@@ -76,6 +76,17 @@ export const projectRuntimeStatusBrowserSource = String.raw`function projectRunt
     config = {
       provider: String(globalConfig.doubaoProvider || 'acp'),
       model: String(globalConfig.doubaoDefaultModel || '跟随 Doubao CLI'),
+    };
+  } else if (runtime === 'agy') {
+    config = {
+      provider: String(globalConfig.agyProvider || 'acp'),
+      model: String(globalConfig.agyDefaultModel || '跟随 Antigravity CLI'),
+    };
+  } else if (runtime === 'acp') {
+    const acpAgent = String(globalConfig.acpAgentId || '').trim();
+    config = {
+      provider: acpAgent ? 'acp/' + acpAgent : String(globalConfig.acpProvider || 'acp'),
+      model: String(globalConfig.acpDefaultModel || '跟随 ACP 框架'),
     };
   } else {
     const inheritedProvider = globalConfig.defaultProviderInherited === true;

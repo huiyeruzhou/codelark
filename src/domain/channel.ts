@@ -64,6 +64,8 @@ export interface ChannelChat {
     cursor?: string;
     zcode?: string;
     doubao?: string;
+    agy?: string;
+    acpAgents?: Record<string, string>;
   };
   feishuTopic?: ChannelAddress['feishuTopic'];
   cloudDocumentChat?: {

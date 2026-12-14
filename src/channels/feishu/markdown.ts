@@ -83,7 +83,14 @@ function resolveTitleTagColor(
 }
 
 function isRuntimeNameMetadataTag(normalized: string): boolean {
-  return normalized === 'codex' || normalized === 'claude' || normalized === 'kimi' || normalized === 'cursor' || normalized === 'zcode' || normalized === 'doubao';
+  return normalized === 'codex'
+    || normalized === 'claude'
+    || normalized === 'kimi'
+    || normalized === 'cursor'
+    || normalized === 'zcode'
+    || normalized === 'doubao'
+    || normalized === 'agy'
+    || normalized === 'acp';
 }
 
 function isRuntimeMetadataTag(tag: string): boolean {

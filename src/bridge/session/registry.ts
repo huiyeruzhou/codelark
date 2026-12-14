@@ -15,7 +15,12 @@ import {
 import { setSessionCodexTitleUpdate } from '../../domain/session-runtime.js';
 import { upgradeCursorDesktopSessionIdentity } from './cursor-transport.js';
 import {
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionActiveRuntime,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
   getSessionClaudeCwd,
   getSessionClaudeSessionId,
   getSessionKimiCwd,
@@ -96,6 +101,11 @@ export interface DoubaoThreadRegistryPort {
   archiveThread?(doubaoSessionId: string, cwd: string): boolean;
 }
 
+export interface AgyThreadRegistryPort {
+  getThread(agySessionId: string, cwd: string): { agySessionId: string; title: string; cwd: string } | null;
+  archiveThread?(agySessionId: string, cwd: string): boolean;
+}
+
 export interface SessionRegistryOptions {
   codexThreads?: CodexThreadRegistryPort;
   claudeThreads?: ClaudeThreadRegistryPort;
@@ -103,6 +113,7 @@ export interface SessionRegistryOptions {
   cursorThreads?: CursorThreadRegistryPort;
   zcodeThreads?: ZcodeThreadRegistryPort;
   doubaoThreads?: DoubaoThreadRegistryPort;
+  agyThreads?: AgyThreadRegistryPort;
   readDefaultModel?: () => string | null | undefined;
   defaultWorkingDirectory?: () => string;
 }
@@ -148,6 +159,13 @@ export interface ArchiveZcodeThreadResult {
 
 export interface ArchiveDoubaoThreadResult {
   doubaoSessionId: string;
+  cwd: string;
+  deletedBridgeSessions: BridgeSession[];
+  deletedBridgeSessionIds: string[];
+}
+
+export interface ArchiveAgyThreadResult {
+  agySessionId: string;
   cwd: string;
   deletedBridgeSessions: BridgeSession[];
   deletedBridgeSessionIds: string[];
@@ -265,6 +283,26 @@ export class SessionRegistryService {
       && getSessionActiveRuntime(session) === 'doubao'
       && getSessionDoubaoSessionId(session) === doubaoSessionId
       && (!resolvedCwd || getSessionDoubaoCwd(session) === resolvedCwd)
+    )) || null;
+  }
+
+  findVisibleBridgeSessionByAgyThread(agySessionId: string, cwd: string): BridgeSession | null {
+    const resolvedCwd = this.options.agyThreads?.getThread(agySessionId, cwd)?.cwd || cwd;
+    return this.store.listSessions().find((session) => (
+      isVisibleBridgeSession(session)
+      && getSessionActiveRuntime(session) === 'agy'
+      && getSessionAgySessionId(session) === agySessionId
+      && (!resolvedCwd || getSessionAgyCwd(session) === resolvedCwd)
+    )) || null;
+  }
+
+  findVisibleBridgeSessionByAcpThread(acpSessionId: string, acpAgentId?: string, cwd?: string): BridgeSession | null {
+    return this.store.listSessions().find((session) => (
+      isVisibleBridgeSession(session)
+      && getSessionActiveRuntime(session) === 'acp'
+      && (!acpAgentId || getSessionAcpAgentId(session) === acpAgentId)
+      && getSessionAcpSessionId(session) === acpSessionId
+      && (!cwd || getSessionAcpCwd(session) === cwd)
     )) || null;
   }
 
@@ -449,6 +487,34 @@ export class SessionRegistryService {
     return this.store.getSession(session.id) || session;
   }
 
+  materializeAgyThread(agySessionId: string, cwd: string): BridgeSession {
+    const existing = this.findVisibleBridgeSessionByAgyThread(agySessionId, cwd);
+    if (existing) return existing;
+    const localThread = this.options.agyThreads?.getThread(agySessionId, cwd) || null;
+    if (!localThread) throw new Error('指定的 Antigravity 会话不存在。');
+    const session = this.store.createSession(
+      localThread.title || '',
+      this.options.readDefaultModel?.() || 'default',
+      undefined,
+      localThread.cwd || this.options.defaultWorkingDirectory?.() || process.cwd(),
+      'normal',
+      { activeRuntime: 'agy' },
+    );
+    this.store.updateSession(session.id, {
+      name: localThread.title || session.name,
+      runtime: {
+        activeRuntime: 'agy',
+        agy: {
+          sessionId: localThread.agySessionId,
+          cwd: localThread.cwd,
+          provider: 'acp',
+        },
+        general: { workingDirectory: localThread.cwd },
+      },
+    }, { touch: false });
+    return this.store.getSession(session.id) || session;
+  }
+
   renameBridgeSession(bridgeSessionId: string, name: string | undefined): BridgeSession {
     const session = this.getVisibleBridgeSession(bridgeSessionId);
     this.store.updateSession(session.id, { name });
@@ -482,6 +548,11 @@ export class SessionRegistryService {
 
   renameDoubaoThread(doubaoSessionId: string, cwd: string, name: string | undefined): BridgeSession {
     const session = this.materializeDoubaoThread(doubaoSessionId, cwd);
+    return this.renameBridgeSession(session.id, name);
+  }
+
+  renameAgyThread(agySessionId: string, cwd: string, name: string | undefined): BridgeSession {
+    const session = this.materializeAgyThread(agySessionId, cwd);
     return this.renameBridgeSession(session.id, name);
   }
 
@@ -636,6 +707,28 @@ export class SessionRegistryService {
     for (const session of linkedSessions) this.store.deleteSession(session.id);
     return {
       doubaoSessionId,
+      cwd: resolvedCwd,
+      deletedBridgeSessions: linkedSessions,
+      deletedBridgeSessionIds: linkedSessions.map((session) => session.id),
+    };
+  }
+
+  archiveAgyThread(agySessionId: string, cwd: string): ArchiveAgyThreadResult {
+    if (!this.options.agyThreads?.archiveThread) {
+      throw new Error('Local Antigravity archive is not configured.');
+    }
+    const localThread = this.options.agyThreads.getThread(agySessionId, cwd);
+    const resolvedCwd = localThread?.cwd || cwd;
+    const archived = this.options.agyThreads.archiveThread(agySessionId, resolvedCwd);
+    if (!archived) throw new Error('指定的 Antigravity 会话不存在或删除失败。');
+    const linkedSessions = this.store.listSessions().filter((session) => (
+      getSessionActiveRuntime(session) === 'agy'
+      && getSessionAgySessionId(session) === agySessionId
+      && (!resolvedCwd || getSessionAgyCwd(session) === resolvedCwd)
+    ));
+    for (const session of linkedSessions) this.store.deleteSession(session.id);
+    return {
+      agySessionId,
       cwd: resolvedCwd,
       deletedBridgeSessions: linkedSessions,
       deletedBridgeSessionIds: linkedSessions.map((session) => session.id),

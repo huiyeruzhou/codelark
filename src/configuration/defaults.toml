@@ -54,6 +54,19 @@ provider = "acp"
 mode = "normal"
 reasoning_effort = ""
 
+[runtime.agy]
+model = ""
+provider = "acp"
+mode = "normal"
+reasoning_effort = ""
+
+[runtime.acp]
+agent_id = ""
+model = ""
+provider = "acp"
+mode = ""
+reasoning_effort = ""
+
 [[channels]]
 id = "feishu-default"
 alias = "飞书"

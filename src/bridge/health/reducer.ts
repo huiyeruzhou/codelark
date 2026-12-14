@@ -13,6 +13,10 @@ import {
   getSessionZcodeSessionId,
   getSessionDoubaoCwd,
   getSessionDoubaoSessionId,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
 
@@ -258,6 +262,10 @@ export function computeBaseDiagnosis(
           ? trimOrNull(getSessionZcodeSessionId(session))
           : activeRuntime === 'doubao'
             ? trimOrNull(getSessionDoubaoSessionId(session))
+            : activeRuntime === 'agy'
+              ? trimOrNull(getSessionAgySessionId(session))
+              : activeRuntime === 'acp'
+                ? trimOrNull(getSessionAcpSessionId(session))
       : codexThreadId;
   const runtimeIdentityCwd = activeRuntime === 'kimi'
     ? trimOrNull(getSessionKimiCwd(session)) || trimOrNull(getSessionWorkingDirectory(session))
@@ -269,6 +277,10 @@ export function computeBaseDiagnosis(
           ? trimOrNull(getSessionZcodeCwd(session)) || trimOrNull(getSessionWorkingDirectory(session))
           : activeRuntime === 'doubao'
             ? trimOrNull(getSessionDoubaoCwd(session)) || trimOrNull(getSessionWorkingDirectory(session))
+            : activeRuntime === 'agy'
+              ? trimOrNull(getSessionAgyCwd(session)) || trimOrNull(getSessionWorkingDirectory(session))
+              : activeRuntime === 'acp'
+                ? trimOrNull(getSessionAcpCwd(session)) || trimOrNull(getSessionWorkingDirectory(session))
       : null;
   const lastProgressMs = parseIsoMs(lastProgressAt || undefined);
   const previousStatus = session.health_status || 'idle';

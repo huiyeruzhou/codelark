@@ -518,6 +518,80 @@ describe('unit::real-e2e-dump::live-log-scoping', () => {
     }
   });
 
+  it('collects agy and acp runtime slots and marks runtime_identity_bound ok', () => {
+    const codelarkHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-e2e-dump-agy-acp-'));
+    try {
+      const dataDir = path.join(codelarkHome, 'data');
+      fs.mkdirSync(dataDir, { recursive: true });
+      const chatId = 'oc_agy_acp_test';
+      const agyBridgeId = 'bridge-agy-1';
+      const acpBridgeId = 'bridge-acp-1';
+      const agySessionId = 'agy-session-123';
+      const acpSessionId = 'acp-session-456';
+      const cwd = '/tmp/agy-acp-cwd';
+
+      fs.writeFileSync(path.join(dataDir, 'channel-chats.json'), JSON.stringify({
+        'feishu-default:oc_agy_acp_test': {
+          id: 'feishu-default:oc_agy_acp_test',
+          channelType: 'feishu-default',
+          chatId,
+          bridgeSessionId: acpBridgeId,
+          runtimeBridgeSessionIds: {
+            agy: agyBridgeId,
+            acpAgents: {
+              'agy-litellm': acpBridgeId,
+            },
+          },
+        },
+      }));
+      fs.writeFileSync(path.join(dataDir, 'sessions.json'), JSON.stringify({
+        [agyBridgeId]: {
+          id: agyBridgeId,
+          workingDirectory: cwd,
+          runtime: {
+            activeRuntime: 'agy',
+            agy: { sessionId: agySessionId, cwd, provider: 'acp' },
+          },
+        },
+        [acpBridgeId]: {
+          id: acpBridgeId,
+          workingDirectory: cwd,
+          runtime: {
+            activeRuntime: 'acp',
+            acp: { agentId: 'agy-litellm', sessionId: acpSessionId, cwd, provider: 'acp' },
+          },
+        },
+      }));
+
+      const acpReport = collectRealE2eDump({
+        codelarkHome,
+        channelType: 'feishu-default',
+        chatId,
+        bridgeSessionId: acpBridgeId,
+      });
+      assert.equal(acpReport.runtime, 'acp');
+      assert.equal(acpReport.runtimeThreadId, acpSessionId);
+      assert.equal(acpReport.acpAgentId, 'agy-litellm');
+      assert.equal(acpReport.acpSessionId, acpSessionId);
+      assert.equal(acpReport.checks.find((check) => check.name === 'runtime_identity_bound')?.ok, true);
+      assert.equal(acpReport.runtimeSlots.find((slot) => slot.runtime === 'agy')?.agySessionId, agySessionId);
+      assert.equal(acpReport.runtimeSlots.find((slot) => slot.runtime === 'acp')?.acpSessionId, acpSessionId);
+
+      const agyReport = collectRealE2eDump({
+        codelarkHome,
+        channelType: 'feishu-default',
+        chatId,
+        bridgeSessionId: agyBridgeId,
+      });
+      assert.equal(agyReport.runtime, 'agy');
+      assert.equal(agyReport.runtimeThreadId, agySessionId);
+      assert.equal(agyReport.agySessionId, agySessionId);
+      assert.equal(agyReport.checks.find((check) => check.name === 'runtime_identity_bound')?.ok, true);
+    } finally {
+      fs.rmSync(codelarkHome, { recursive: true, force: true });
+    }
+  });
+
   it('reports missing scripted Kimi runtime slot evidence', () => {
     assert.deepEqual(
       scriptedKimiRuntimeSlotIssues({

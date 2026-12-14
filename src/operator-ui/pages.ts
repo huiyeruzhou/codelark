@@ -81,6 +81,18 @@ export function overviewPageHtml(version: string): string {
                 <span class="runtime-status-config" id="runtime-doubao-config">默认配置检查中</span>
                 <span class="runtime-status-recent" id="runtime-doubao-recent">最近活动检查中</span>
               </button>
+              <button type="button" class="runtime-status-item" data-runtime="agy" aria-label="查看 Antigravity CLI 会话">
+                <span class="runtime-status-head"><strong>Antigravity CLI</strong><span class="runtime-state" id="runtime-agy-state">检查中</span></span>
+                <span class="runtime-status-counts" id="runtime-agy-counts">正在读取会话与入口</span>
+                <span class="runtime-status-config" id="runtime-agy-config">默认配置检查中</span>
+                <span class="runtime-status-recent" id="runtime-agy-recent">最近活动检查中</span>
+              </button>
+              <button type="button" class="runtime-status-item" data-runtime="acp" aria-label="查看通用 ACP 会话">
+                <span class="runtime-status-head"><strong>通用 ACP</strong><span class="runtime-state" id="runtime-acp-state">检查中</span></span>
+                <span class="runtime-status-counts" id="runtime-acp-counts">正在读取会话与入口</span>
+                <span class="runtime-status-config" id="runtime-acp-config">默认配置检查中</span>
+                <span class="runtime-status-recent" id="runtime-acp-recent">最近活动检查中</span>
+              </button>
             </div>
           </section>
 
@@ -198,6 +210,8 @@ export const sessionsPageHtml = `        <section class="page" data-page="sessio
                 <option value="cursor">Cursor Agent</option>
                 <option value="zcode">ZCode</option>
                 <option value="doubao">Doubao</option>
+                <option value="agy">Antigravity CLI</option>
+                <option value="acp">通用 ACP</option>
               </select></label>
               <button type="button" id="clearSessionFiltersBtn">清除筛选</button>
             </div>
@@ -277,6 +291,8 @@ export const configPageHtml = `        <section class="page" data-page="config">
               <button type="button" class="config-tab" role="tab" aria-selected="false" data-config-tab="cursor">Cursor</button>
               <button type="button" class="config-tab" role="tab" aria-selected="false" data-config-tab="zcode">ZCode</button>
               <button type="button" class="config-tab" role="tab" aria-selected="false" data-config-tab="doubao">Doubao</button>
+              <button type="button" class="config-tab" role="tab" aria-selected="false" data-config-tab="agy">Antigravity</button>
+              <button type="button" class="config-tab" role="tab" aria-selected="false" data-config-tab="acp">通用 ACP</button>
               <button type="button" class="config-tab" role="tab" aria-selected="false" data-config-tab="web">Web 与 Bridge</button>
             </div>
 
@@ -395,6 +411,8 @@ export const configPageHtml = `        <section class="page" data-page="config">
                       <option value="cursor">cursor</option>
                       <option value="zcode">zcode</option>
                       <option value="doubao">doubao</option>
+                      <option value="agy">agy</option>
+                      <option value="acp">acp</option>
                     </select>
                   </label>
                 </div>
@@ -479,6 +497,54 @@ export const configPageHtml = `        <section class="page" data-page="config">
                 </div>
               </div>
 
+              <div class="panel-block" data-config-section="agy" hidden>
+                <p class="panel-subtitle">Antigravity CLI（agy）默认值</p>
+                <div class="field-row triple">
+                  <label>
+                    <span class="field-title">默认 Antigravity Provider <span class="help-tip" tabindex="0" data-tip="Google Antigravity CLI 统一通过原生 ACP（agy acp）实时事件接入，支持运行期切换模型、思考级别与模式。">?</span></span>
+                    <select id="agyProvider"><option value="acp">acp</option></select>
+                  </label>
+                  <label>
+                    <span class="field-title">Antigravity 默认模型 <span class="help-tip" tabindex="0" data-tip="留空则跟随 agy 默认模型。">?</span></span>
+                    <input id="agyDefaultModel" placeholder="留空则跟随 agy 默认" />
+                  </label>
+                  <label>
+                    <span class="field-title">Antigravity 默认模式</span>
+                    <select id="agyMode"><option value="normal">normal</option><option value="accept-edits">accept-edits</option><option value="auto">auto</option><option value="plan">plan</option><option value="yolo">yolo</option></select>
+                  </label>
+                  <label>
+                    <span class="field-title">Antigravity 思考级别</span>
+                    <select id="agyReasoningEffort"><option value="">跟随 agy</option><option value="none">none</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select>
+                  </label>
+                </div>
+              </div>
+
+              <div class="panel-block" data-config-section="acp" hidden>
+                <p class="panel-subtitle">通用 ACP 默认值</p>
+                <div class="field-row triple">
+                  <label>
+                    <span class="field-title">默认 ACP 框架 ID <span class="help-tip" tabindex="0" data-tip="填写在「ACP 框架」页面或 /acp 注册的框架 ID（例如 opencode、goose）；留空则使用第一个已启用的框架。">?</span></span>
+                    <input id="acpAgentId" placeholder="例如 opencode / goose" />
+                  </label>
+                  <label>
+                    <span class="field-title">默认 ACP Provider</span>
+                    <select id="acpProvider"><option value="acp">acp</option></select>
+                  </label>
+                  <label>
+                    <span class="field-title">ACP 默认模型 <span class="help-tip" tabindex="0" data-tip="留空则跟随目标 ACP 框架探测到的默认模型。">?</span></span>
+                    <input id="acpDefaultModel" placeholder="留空则跟随框架默认" />
+                  </label>
+                  <label>
+                    <span class="field-title">ACP 默认模式</span>
+                    <input id="acpMode" placeholder="例如 code / architect / yolo" />
+                  </label>
+                  <label>
+                    <span class="field-title">ACP 默认思考级别</span>
+                    <input id="acpReasoningEffort" placeholder="留空跟随默认" />
+                  </label>
+                </div>
+              </div>
+
               <div class="panel-block" data-config-section="codex" hidden>
                 <p class="panel-subtitle">Codex 连接方式</p>
                 <div class="field-row triple">
@@ -524,6 +590,136 @@ export const configPageHtml = `        <section class="page" data-page="config">
         </section>
 `;
 
+export const acpAgentsPageHtml = `        <section class="page" data-page="acp-agents">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">ACP 框架</h1>
+              <p class="page-copy">统一接入任意兼容 ACP v1 的 Agent CLI，集中管理启动命令、环境变量、审批与 Steer 策略，并一键探测能力。</p>
+            </div>
+            <div class="toolbar">
+              <button type="button" id="acpRefreshAgentsBtn">刷新列表</button>
+            </div>
+          </div>
+
+          <section class="panel channel-workspace">
+            <div class="panel-header">
+              <div class="channel-header-copy">
+                <h2>已注册 ACP 框架</h2>
+                <p>注册后可在飞书直接发送 <code>/runtime &lt;id&gt;</code> 切换，或使用 <code>/acp</code> 打开配置卡片；敏感环境变量落盘后自动脱敏展示。</p>
+              </div>
+              <div class="acp-preset-bar" id="acpPresetBar" aria-label="快速套用预设模板">
+                <span class="small">预设模板：</span>
+              </div>
+            </div>
+
+            <div class="channel-layout">
+              <aside class="channel-sidebar">
+                <div class="channel-sidebar-meta" id="acpAgentListMeta">正在加载…</div>
+                <div class="channel-list" id="acpAgentList"></div>
+                <button type="button" id="acpNewAgentBtn" class="acp-add-dashed-btn" aria-label="新增 ACP 框架">
+                  <span class="acp-add-dashed-plus" aria-hidden="true">+</span>
+                  <span>新增 ACP 框架</span>
+                </button>
+              </aside>
+
+              <section class="channel-editor" id="acpAgentEditor">
+                <div class="fields">
+                  <div class="field-row triple">
+                    <label>
+                      <span class="field-title">框架 ID <span class="help-tip" tabindex="0" data-tip="只允许小写字母、数字、下划线或连字符，例如 opencode、goose、my-agent；注册后可通过 /runtime &lt;id&gt; 直接切换。">?</span></span>
+                      <input id="acpFormId" placeholder="例如 my-agent" />
+                    </label>
+                    <label>
+                      <span class="field-title">显示名称</span>
+                      <input id="acpFormName" placeholder="例如 OpenCode ACP" />
+                    </label>
+                    <label class="checkbox" style="align-self: end;">
+                      <input id="acpFormEnabled" type="checkbox" checked />
+                      启用该框架
+                    </label>
+                  </div>
+
+                  <div class="field-row">
+                    <label>
+                      <span class="field-title">启动命令（Executable）</span>
+                      <input id="acpFormCommand" placeholder="例如 opencode 或 /usr/local/bin/my-agent" />
+                    </label>
+                    <label>
+                      <span class="field-title">启动参数（Args） <span class="help-tip" tabindex="0" data-tip="按空格分隔多个参数，例如 acp 或 --stdio acp；含空格的参数可用引号包裹。">?</span></span>
+                      <input id="acpFormArgs" placeholder="例如 acp" />
+                    </label>
+                  </div>
+
+                  <div class="field-row">
+                    <label>
+                      <span class="field-title">默认工作目录（可选）</span>
+                      <input id="acpFormCwd" placeholder="留空则沿用会话工作目录" />
+                    </label>
+                    <label>
+                      <span class="field-title">简介说明（可选）</span>
+                      <input id="acpFormDescription" placeholder="便于团队识别用途，例如 团队自研 Code Agent" />
+                    </label>
+                  </div>
+
+                  <div class="field-row triple">
+                    <label>
+                      <span class="field-title">权限审批策略 <span class="help-tip" tabindex="0" data-tip="prompt：遇到危险操作向飞书发确认卡片；auto_allow：自动放行（类似 yolo）。">?</span></span>
+                      <select id="acpFormApprovalPolicy">
+                        <option value="prompt">prompt（逐次确认卡片）</option>
+                        <option value="auto_allow">auto_allow（自动放行）</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span class="field-title">Steer 并发策略 <span class="help-tip" tabindex="0" data-tip="queue：任务运行中发消息先排队；concurrent_prompt：直接并发推送 prompt 到当前 ACP 会话。">?</span></span>
+                      <select id="acpFormSteerStrategy">
+                        <option value="queue">queue（排队等待本轮完成）</option>
+                        <option value="concurrent_prompt">concurrent_prompt（并发引导）</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span class="field-title">请求超时（ms）</span>
+                      <input id="acpFormTimeoutMs" type="number" min="5000" max="600000" value="120000" />
+                    </label>
+                  </div>
+
+                  <div class="field-row">
+                    <label>
+                      <span class="field-title">认证方法 ID（可选）</span>
+                      <input id="acpFormAuthMethodId" placeholder="需要 initialize 后自动 authenticate 时填写" />
+                    </label>
+                    <label class="checkbox" style="align-self: end;">
+                      <input id="acpFormStdinPipe" type="checkbox" />
+                      强制使用 stdin pipe（某些仅监听 piped stdin 的 CLI 需要开启）
+                    </label>
+                  </div>
+
+                  <label>
+                    <span class="field-title">环境变量（每行一个 <code>KEY=VALUE</code>） <span class="help-tip" tabindex="0" data-tip="保存于本地 ~/.codelark/acp-agents.json（0600 权限）。回显时敏感值自动脱敏（如 sk-***12），保持脱敏串不变则保留原密钥。">?</span></span>
+                    <textarea id="acpFormEnv" class="acp-env-textarea" placeholder="OPENAI_API_KEY=sk-...&#10;ANTHROPIC_BASE_URL=https://..."></textarea>
+                  </label>
+
+                  <div class="toolbar">
+                    <button type="button" id="acpSaveAndProbeBtn" class="primary">保存并探测</button>
+                    <button type="button" id="acpSaveOnlyBtn">仅保存配置</button>
+                    <button type="button" id="acpProbeOnlyBtn">探测当前填写</button>
+                    <button type="button" id="acpDeleteAgentBtn" class="danger">删除框架</button>
+                  </div>
+
+                  <div class="acp-probe-box" id="acpProbeResultBox">
+                    <div class="acp-probe-meta">
+                      <strong>探测与能力快照</strong>
+                      <span class="small" id="acpProbeStatusLabel">尚未探测</span>
+                    </div>
+                    <div class="small" id="acpProbeDetails">点击“保存并探测”或“探测当前填写”，将实际拉起子进程执行 ACP <code>initialize</code> + <code>session/new</code> 并回显模型/模式选项。</div>
+                  </div>
+                </div>
+              </section>
+            </div>
+            <div class="message" id="acpAgentMessage"></div>
+          </section>
+        </section>
+`;
+
 export const commandsPageHtml = `        <section class="page" data-page="commands">
           <div class="page-header">
             <div>
@@ -540,7 +736,7 @@ export const commandsPageHtml = `        <section class="page" data-page="comman
               </div>
             </div>
 
-            <div class="notice" style="margin-bottom: 16px;">最短使用路径：先发 <code>/t</code> 查看本地 Codex / Claude Code / Kimi Code / Cursor Agent / ZCode / Doubao 会话，再发 <code>/t 1</code> 接管；之后直接发送文本即可继续当前会话。</div>
+            <div class="notice" style="margin-bottom: 16px;">最短使用路径：先发 <code>/t</code> 查看本地 Codex / Claude Code / Kimi Code / Cursor Agent / ZCode / Doubao / Antigravity 会话，再发 <code>/t 1</code> 接管；或发 <code>/acp</code> 注册任意 ACP v1 Agent 后用 <code>/runtime &lt;id&gt;</code> 切换。</div>
 
             <div class="command-sections">
               <section class="command-section">
@@ -596,8 +792,9 @@ export const commandsPageHtml = `        <section class="page" data-page="comman
                 <div class="command-list">
                   <div class="command-list-head"><div>命令</div><div>原始命令</div><div>说明</div></div>
                   <div class="command-item"><div class="command-col-command"><code>/m</code></div><div class="command-col-original"><code>/mode</code></div><div class="command-col-desc">查看当前模式；可选 <code>normal</code>、<code>yolo</code>。</div></div>
-                  <div class="command-item"><div class="command-col-command"><code>/provider</code></div><div class="command-col-original"><code>/provider</code></div><div class="command-col-desc">查看或切换当前 IM 会话 active runtime 的 Provider；Codex 固定 <code>tmux</code>（app-server 自动执行），Claude 可选 <code>sdk</code>、<code>pty</code>、<code>tmux</code>，Cursor 支持 <code>acp</code> / <code>tmux</code>，Doubao 固定 <code>acp</code>，Kimi 与 ZCode 当前只支持 <code>tmux</code>。</div></div>
-                  <div class="command-item"><div class="command-col-command"><code>/r</code></div><div class="command-col-original"><code>/reasoning</code></div><div class="command-col-desc">Codex 可选 <code>minimal</code> 到 <code>ultra</code>；Claude 可选 <code>low</code> 到 <code>max</code>；Kimi 使用 <code>on/off/default</code>；Cursor 使用模型 <code>effort</code>；Doubao 可选 <code>none</code> 到 <code>max</code>；ZCode 不映射该命令。</div></div>
+                  <div class="command-item"><div class="command-col-command"><code>/provider</code></div><div class="command-col-original"><code>/provider</code></div><div class="command-col-desc">查看或切换当前 IM 会话 active runtime 的 Provider；Codex 固定 <code>tmux</code>（app-server 自动执行），Claude 可选 <code>sdk</code>、<code>pty</code>、<code>tmux</code>，Cursor 支持 <code>acp</code> / <code>tmux</code>，Doubao / Antigravity / ACP 固定 <code>acp</code>，Kimi 与 ZCode 当前只支持 <code>tmux</code>。</div></div>
+                  <div class="command-item"><div class="command-col-command"><code>/acp</code></div><div class="command-col-original"><code>/acp [add|edit|use|probe|rm]</code></div><div class="command-col-desc">打开通用 ACP 框架管理卡片，集中配置命令、参数、环境变量（脱敏）、审批与 Steer 策略并探测能力；注册后可用 <code>/runtime &lt;id&gt;</code> 一键切换。</div></div>
+                  <div class="command-item"><div class="command-col-command"><code>/r</code></div><div class="command-col-original"><code>/reasoning</code></div><div class="command-col-desc">Codex 可选 <code>minimal</code> 到 <code>ultra</code>；Claude 可选 <code>low</code> 到 <code>max</code>；Kimi 使用 <code>on/off/default</code>；Cursor 使用模型 <code>effort</code>；Doubao / Antigravity 可选 <code>none</code> 到 <code>max</code>；通用 ACP 按探测能力动态透传。</div></div>
                   <div class="command-item"><div class="command-col-command"><code>/sb</code></div><div class="command-col-original"><code>/sandbox</code></div><div class="command-col-desc">查看或切换当前 IM 会话的 Codex 沙箱；可选 <code>read-only</code>、<code>workspace-write</code>、<code>danger-full-access</code>、<code>default</code>。</div></div>
                   <div class="command-item"><div class="command-col-command"><code>/net</code></div><div class="command-col-original"><code>/network</code></div><div class="command-col-desc">查看或切换当前 IM 会话的网络访问；可选 <code>on</code>、<code>off</code>、<code>default</code>。</div></div>
                   <div class="command-item"><div class="command-col-command"><code>/ui</code></div><div class="command-col-original">—</div><div class="command-col-desc">查看 UI 显示策略；工具调用详情始终展示。</div></div>

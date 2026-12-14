@@ -6,7 +6,9 @@ import type { StreamingCardHandle } from '../../domain/progress.js';
 
 export const ACP_HOST_PROTOCOL_VERSION = 1;
 
-export type AcpRuntimeKind = 'cursor' | 'doubao';
+export type BuiltinAcpRuntimeKind = 'cursor' | 'doubao' | 'agy';
+export type AcpRuntimeKind = string;
+export type AcpApprovalPolicy = 'prompt' | 'auto_allow';
 
 export type AcpSessionState =
   | 'starting'
@@ -40,8 +42,14 @@ export interface AcpTurnMeta {
   userText?: string;
   model?: string;
   cwd?: string;
+  acpAgentId?: string;
+  hostProfile?: string;
+  approvalPolicy?: AcpApprovalPolicy;
+  /** @deprecated Prefer approvalPolicy='auto_allow' */
   cursorForce?: boolean;
+  /** @deprecated Prefer approvalPolicy='auto_allow' */
   doubaoMode?: string;
+  extra?: Record<string, unknown>;
   card?: AcpCardCheckpoint;
 }
 
@@ -114,10 +122,13 @@ export interface AcpSessionSnapshot {
   modes?: Record<string, unknown>;
   disposalError?: string;
   supportsSteer?: boolean;
+  agentInfo?: Record<string, unknown>;
+  agentCapabilities?: Record<string, unknown>;
+  authMethods?: Array<Record<string, unknown>>;
 }
 
 export interface AcpHostHelloResult {
-  capabilities?: { cursorCommands?: boolean };
+  capabilities?: { cursorCommands?: boolean; genericAcp?: boolean };
   pid: number;
   protocolVersion: number;
   codeHash: string;
@@ -130,6 +141,7 @@ export interface AcpHostHelloResult {
 export interface AcpSessionEnsureParams {
   sessionKey: string;
   runtime: AcpRuntimeKind;
+  hostProfile?: string;
   bridgeSessionId: string;
   executable: string;
   args: string[];
