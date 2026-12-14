@@ -98,6 +98,24 @@ export function parseCodexServerVersion(userAgent?: string): string | undefined 
   return trimmed.match(SERVER_VERSION_RE)?.[1];
 }
 
+export function compareCodexVersions(a: string, b: string): number {
+  const parse = (value: string) => value.split('-')[0]!.split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function codexApiKeyAuthConfigOverride(codexVersion?: string): string {
+  if (codexVersion && compareCodexVersions(codexVersion, '0.177.0') >= 0) {
+    return 'forced_login_method="api"';
+  }
+  return 'preferred_auth_method="apikey"';
+}
+
 export async function hasActiveCodexServerTurns(endpoint: string, connectTimeoutMs = 2_000): Promise<boolean> {
   const client = await CodexAppServerClient.connect(endpoint, { connectTimeoutMs, requestTimeoutMs: 5_000 });
   try {

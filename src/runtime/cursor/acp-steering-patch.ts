@@ -232,9 +232,17 @@ export function cursorAcpSteeringOptions(options: AcpClientOptions): AcpClientOp
   if (!resolvedChunk) return options;
   const { file, source, replacements } = resolvedChunk;
   const sourceHash = createHash('sha256').update(source).digest('hex');
-  const hook = `const Module = require('node:module'), crypto = require('node:crypto');
+  const hook = `const Module = require('node:module'), crypto = require('node:crypto'), fs = require('node:fs');
 const injected = '--require ' + JSON.stringify(__filename);
-const remaining = (process.env.NODE_OPTIONS || '').replace(injected, '').trim();
+const remaining = (process.env.NODE_OPTIONS || '')
+  .replace(injected, '')
+  .replace(/--require\\s+(?:"([^"]+)"|'([^']+)'|(\\S+))/g, (match, q1, q2, bare) => {
+    const target = q1 || q2 || bare;
+    try { if (target && fs.realpathSync(target) === __filename) return ''; } catch {}
+    return match;
+  })
+  .replace(/\\s+/g, ' ')
+  .trim();
 if (remaining) process.env.NODE_OPTIONS = remaining; else delete process.env.NODE_OPTIONS;
 const compile = Module.prototype._compile;
 Module.prototype._compile = function(source, filename) {
@@ -249,7 +257,7 @@ Module.prototype._compile = function(source, filename) {
   const hash = createHash('sha256').update(hook).digest('hex').slice(0, 20);
   const dir = path.join(CODELARK_HOME, 'runtime', 'cursor-acp');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const preload = path.join(dir, `steer-${hash}.cjs`);
+  const preload = path.join(fs.realpathSync(dir), `steer-${hash}.cjs`);
   if (!fs.existsSync(preload)) {
     const temporary = `${preload}.${process.pid}.tmp`;
     try {

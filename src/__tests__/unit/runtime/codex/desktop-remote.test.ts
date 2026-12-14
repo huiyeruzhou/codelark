@@ -7,6 +7,7 @@ import { test, describe, type TestContext } from 'node:test';
 import { WebSocketServer } from 'ws';
 
 import {
+  inspectCodexDesktopRemoteDrift,
   prepareCodexDesktopRemote,
   codexDesktopRemoteNotice,
   disableCodexDesktopRemote,
@@ -248,7 +249,7 @@ test('version parsers and active turn inspection handle real Codex formats', asy
   assert.equal(await hasActiveCodexServerTurns(endpoint), true);
 });
 
-test('automatically restarts managed Desktop backend when CLI upgrades in-place while preserving snapshot', async (t) => {
+test('preserves running Desktop backend by default, detects version drift, and restarts only when explicitly requested', async (t) => {
   const f = fixture(t);
   let diskVersion = '0.163.0';
   let serverVersion = '0.163.0';
@@ -278,25 +279,45 @@ test('automatically restarts managed Desktop backend when CLI upgrades in-place 
   const first = await prepareCodexDesktopRemote(f.options);
   assert.equal(first?.managed, true);
   assert.equal(first?.serverRestarted, undefined);
+  assert.equal(first?.staleDrift, undefined);
   const snapshotBefore = fs.readFileSync(path.join(f.root, 'environment.sh'), 'utf8');
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.163.0');
 
   diskVersion = '0.177.4';
   f.calls.length = 0;
-  const upgraded = await prepareCodexDesktopRemote(f.options);
+  // Default preserve-running does not disrupt an already-running backend, but reports staleDrift.
+  const preserved = await prepareCodexDesktopRemote(f.options);
+  assert.equal(preserved?.serverRestarted, undefined);
+  assert.equal(preserved?.staleDrift?.stale, true);
+  assert.equal(preserved?.staleDrift?.runningVersion, '0.163.0');
+  assert.equal(preserved?.staleDrift?.installedVersion, '0.177.4');
+  assert(!f.calls.some(([, a]) => ['kickstart', 'bootout', 'bootstrap'].includes(a[0]!)));
+  const inspectedDrift = await inspectCodexDesktopRemoteDrift(f.options);
+  assert.equal(inspectedDrift?.stale, true);
+  assert.equal(inspectedDrift?.runningVersion, '0.163.0');
+  assert.equal(inspectedDrift?.installedVersion, '0.177.4');
+
+  // Explicit restart-stale upgrades installation/start.sh (using forced_login_method for >=0.177.0) and kickstarts.
+  f.calls.length = 0;
+  const upgraded = await prepareCodexDesktopRemote({ ...f.options, env: { ...f.options.env, OPENAI_API_KEY: 'fixture-key' }, syncPolicy: 'restart-stale' });
   assert.equal(upgraded?.serverRestarted, true);
+  assert.equal(upgraded?.staleDrift, undefined);
   assert.equal(serverVersion, '0.177.4');
   assert.equal(f.calls.filter(([, a]) => a[0] === 'kickstart' && a[1] === '-k').length, 1);
   assert.equal(fs.readFileSync(path.join(f.root, 'environment.sh'), 'utf8'), snapshotBefore);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.177.4');
+  const upgradedStartSh = fs.readFileSync(path.join(f.root, 'start.sh'), 'utf8');
+  assert.match(upgradedStartSh, /forced_login_method="api"/);
+  assert.doesNotMatch(upgradedStartSh, /preferred_auth_method/);
 
   f.calls.length = 0;
-  const steady = await prepareCodexDesktopRemote(f.options);
+  const steady = await prepareCodexDesktopRemote({ ...f.options, syncPolicy: 'restart-stale' });
   assert.equal(steady?.serverRestarted, undefined);
   assert(!f.calls.some(([, a]) => ['kickstart', 'bootout', 'bootstrap'].includes(a[0]!)));
+  assert.equal((await inspectCodexDesktopRemoteDrift(f.options))?.stale, false);
 });
 
-test('detects stale legacy installation without codexVersion and updates changed executable paths', async (t) => {
+test('detects stale legacy installation without codexVersion and updates changed executable paths when restarted', async (t) => {
   const f = fixture(t);
   let diskVersion = '0.163.0';
   let serverVersion = '0.163.0';
@@ -326,14 +347,17 @@ test('detects stale legacy installation without codexVersion and updates changed
   fs.writeFileSync(metaPath, JSON.stringify(legacyMeta));
 
   diskVersion = '0.177.4';
-  const legacyUpgrade = await prepareCodexDesktopRemote(f.options);
+  const legacyUpgrade = await prepareCodexDesktopRemote({ ...f.options, syncPolicy: 'restart-stale' });
   assert.equal(legacyUpgrade?.serverRestarted, true);
   assert.equal(JSON.parse(fs.readFileSync(metaPath, 'utf8')).codexVersion, '0.177.4');
 
-  // Switching executable path (e.g. nvm Node version change) updates start.sh and restarts.
+  // Switching executable path (e.g. nvm Node version change) is detected by drift and restarted on explicit sync.
   const nextExecutable = path.join(f.home, 'nvm/v24.12.0/bin/codex');
+  const pathDrift = await inspectCodexDesktopRemoteDrift({ ...f.options, executable: nextExecutable });
+  assert.equal(pathDrift?.stale, true);
+  assert.equal(pathDrift?.executableChanged, true);
   f.calls.length = 0;
-  const pathSwitched = await prepareCodexDesktopRemote({ ...f.options, executable: nextExecutable });
+  const pathSwitched = await prepareCodexDesktopRemote({ ...f.options, executable: nextExecutable, syncPolicy: 'restart-stale' });
   assert.equal(pathSwitched?.serverRestarted, true);
   assert.equal(JSON.parse(fs.readFileSync(metaPath, 'utf8')).executable, nextExecutable);
   const startSh = fs.readFileSync(path.join(f.root, 'start.sh'), 'utf8');
@@ -342,7 +366,7 @@ test('detects stale legacy installation without codexVersion and updates changed
   execFileSync('/bin/sh', ['-n', path.join(f.root, 'start.sh')]);
 });
 
-test('defers managed Desktop restart while an active turn is running, then upgrades once idle', async (t) => {
+test('defers managed Desktop restart while active turns are running unless restartEvenIfActive is set', async (t) => {
   const f = fixture(t);
   let diskVersion = '0.163.0';
   let serverVersion = '0.163.0';
@@ -364,14 +388,15 @@ test('defers managed Desktop restart while an active turn is running, then upgra
   diskVersion = '0.177.4';
   active = true;
   f.calls.length = 0;
-  const deferred = await prepareCodexDesktopRemote(f.options);
+  const deferred = await prepareCodexDesktopRemote({ ...f.options, syncPolicy: 'restart-stale' });
   assert.equal(deferred?.serverRestarted, undefined);
+  assert.equal(deferred?.staleDrift?.stale, true);
   assert(!f.calls.some(([, a]) => ['kickstart', 'bootout'].includes(a[0]!)));
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.163.0');
 
-  active = false;
-  const completed = await prepareCodexDesktopRemote(f.options);
-  assert.equal(completed?.serverRestarted, true);
+  // Manual force restart restarts even when active turns are present.
+  const forced = await prepareCodexDesktopRemote({ ...f.options, syncPolicy: 'restart-stale', restartEvenIfActive: true });
+  assert.equal(forced?.serverRestarted, true);
   assert.equal(serverVersion, '0.177.4');
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.177.4');
 });

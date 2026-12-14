@@ -28,6 +28,7 @@ export async function verifyLifecycle(executable: string, evidence: string, expe
   const clients: CodexAppServerClient[] = [];
   let dropNextStartReply = false;
   let dropNextSteerReply = false;
+  let blockNextConnect: Promise<void> | undefined;
   let beforeNextStart: (() => Promise<void>) | undefined;
   let afterNextStartReply: (() => void) | undefined;
   const completed = (threadId: string, turnId: string, status = 'completed') => wire.find((entry) => {
@@ -49,6 +50,11 @@ export async function verifyLifecycle(executable: string, evidence: string, expe
       result.backendPid = backend.child.pid;
       const endpoint = backend.endpoint;
       const connect = async () => {
+        if (blockNextConnect) {
+          const gate = blockNextConnect;
+          blockNextConnect = undefined;
+          await gate;
+        }
         const client = await CodexAppServerClient.connect(endpoint, 15_000);
         const connection = clients.push(client);
         let hidingLostReplyEvents = false;
@@ -134,11 +140,17 @@ export async function verifyLifecycle(executable: string, evidence: string, expe
       model.enqueue({ text: 'AFTER_LOST_STEER_RESPONSE' });
       const steerTurn = await lifecycle.submit(threadId, textInput('LOST_STEER_FIRST_INPUT'));
       await waitFor(() => model.requests.length > beforeLostSteer || undefined, '丢失 steer 确认前模型已运行');
+      let releaseReconnect!: () => void;
+      blockNextConnect = new Promise<void>((resolve) => { releaseReconnect = resolve; });
       dropNextSteerReply = true;
       await assert.rejects(lifecycle.submit(threadId, textInput('LOST_STEER_SECOND_INPUT')), /FIXTURE_LOST_REPLY/);
       const uncertainSteer = submissions.get(threadId);
       assert(uncertainSteer, '丢失回复必须先持久保留 steer 收据');
       steering.release();
+      // Wait for the steered model request to run while disconnected so the turn settles before reconnect.
+      await waitFor(() => model.requests.some((r) => JSON.stringify(r.body.input).includes('LOST_STEER_SECOND_INPUT')) || undefined, 'steered 请求在断线期间执行');
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      releaseReconnect();
       await waitFor(() => lifecycle!.snapshot(threadId).connection === 'ready'
         && lifecycle!.snapshot(threadId).activity === 'idle' || undefined, '原 turn 在断线期间完成并恢复终态');
       assert(model.requests.some(r => JSON.stringify(r.body.input).includes('LOST_STEER_SECOND_INPUT')));
@@ -292,9 +304,30 @@ export async function verifyLifecycle(executable: string, evidence: string, expe
       result.requestFixtureModel = toolModel;
 
       const permissionsThread = await lifecycle.ensureThread({ ...options, model: toolModel, approvalPolicy: 'on-request', config: { 'features.request_permissions_tool': true } });
+      const requestPermissionsArgs = { reason: 'NATIVE_PERMISSIONS', permissions: { file_system: { write: [path.join(root, 'permission-output')] } } };
+      const resolvePermissionsTool = (body: { tools?: Array<Record<string, any>>; input?: unknown[] }) => {
+        const direct = body.tools?.find((tool) => tool.name === 'request_permissions');
+        if (direct) return { tool: direct.name, namespace: direct.namespace as string | undefined };
+        const searchTools = (body.input || []).flatMap((item: any) => item.type === 'tool_search_output' ? item.tools || [] : []);
+        const ns = [...(body.tools || []), ...searchTools].find((tool) => tool.type === 'namespace' && tool.name === 'permissions');
+        const nsTool = ns?.tools?.find((tool: any) => tool.name === 'request_permissions');
+        if (nsTool) return { tool: nsTool.name, namespace: ns.name as string };
+        const found = searchTools.find((tool: any) => tool.name === 'request_permissions');
+        if (found) return { tool: found.name, namespace: found.namespace as string | undefined };
+        return undefined;
+      };
       model.enqueue((body) => {
-        assert(body.tools?.some((tool) => tool.name === 'request_permissions'), '原生权限请求工具必须可用');
-        return { tool: 'request_permissions', arguments: { reason: 'NATIVE_PERMISSIONS', permissions: { file_system: { write: [path.join(root, 'permission-output')] } } } };
+        const resolved = resolvePermissionsTool(body);
+        if (resolved) {
+          return { tool: resolved.tool, ...(resolved.namespace ? { namespace: resolved.namespace } : {}), arguments: requestPermissionsArgs };
+        }
+        assert(body.tools?.some((tool) => tool.type === 'tool_search'), '原生权限请求工具或 tool_search 必须可用');
+        model.enqueue((nextBody) => {
+          const nextResolved = resolvePermissionsTool(nextBody);
+          assert(nextResolved, 'tool_search 后原生权限请求工具必须可用');
+          return { tool: nextResolved.tool, ...(nextResolved.namespace ? { namespace: nextResolved.namespace } : {}), arguments: requestPermissionsArgs };
+        });
+        return { search: 'request_permissions' };
       });
       const permissionsTurn = await lifecycle.submit(permissionsThread, textInput('NATIVE_PERMISSIONS'));
       const permissionRequest = await waitFor(() => lifecycle!.snapshot(permissionsThread).requests.find((r) => r.method === 'item/permissions/requestApproval'), '原生额外权限审批');

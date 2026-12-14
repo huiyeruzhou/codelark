@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { readPathEnv } from '../path-env.js';
+import { parseCodexCliVersion } from './app-server-client.js';
 
 export interface ResolveCodexCliExecutableOptions {
   env?: NodeJS.ProcessEnv;
@@ -301,5 +303,66 @@ export function resolveClaudeCliExecutable(
       ? '未找到 Claude Code CLI 可执行文件 `claude`。请先安装 Claude Code 并确认 `claude` 在 PATH 中；如果使用 Claude Code Router，请先安装 `ccr`，再执行 `/set claudeExecutable ccr`。'
       : '未找到 Claude Code Router CLI 可执行文件 `ccr`。请先安装 Claude Code Router 并确认 `ccr` 在 PATH 中；也可以执行 `/set claudeExecutable claude` 切回 Claude Code CLI。';
     throw new CliExecutableNotFoundError(command, message);
+  }
+}
+
+const nativeCodexVersionCache = new Map<string, string | undefined>();
+
+function isLikelyCompiledBinary(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const header = Buffer.alloc(4);
+    const bytesRead = fs.readSync(fd, header, 0, 4, 0);
+    if (bytesRead < 2) return false;
+    // ELF (\x7fELF), Windows PE (MZ), or Mach-O (0xcffaedfe / 0xcefaedfe / 0xcafebabe / 0xfeedfacf / 0xfeedface).
+    if (header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46) return true;
+    if (header[0] === 0x4d && header[1] === 0x5a) return true;
+    const be = bytesRead === 4 ? header.readUInt32BE(0) : 0;
+    const le = bytesRead === 4 ? header.readUInt32LE(0) : 0;
+    return [0xfeedface, 0xfeedfacf, 0xcafebabe, 0xbebafeca].includes(be)
+      || [0xfeedface, 0xfeedfacf].includes(le);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+export function detectCodexCliVersionSync(executable: string): string | undefined {
+  if (!executable) return undefined;
+  try {
+    const candidates: string[] = [];
+    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
+      candidates.push(path.join(path.dirname(executable), 'node_modules', '@openai', 'codex', 'package.json'));
+    }
+    const real = fs.realpathSync(executable);
+    if (path.basename(real) === 'codex.js') {
+      candidates.push(path.resolve(path.dirname(real), '..', 'package.json'));
+    }
+    for (const pkgPath of candidates) {
+      if (!fs.existsSync(pkgPath)) continue;
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: unknown; version?: unknown };
+      if (pkg.name === '@openai/codex' && typeof pkg.version === 'string') {
+        const parsed = parseCodexCliVersion(pkg.version);
+        if (parsed) return parsed;
+      }
+    }
+    if (!path.isAbsolute(real) || !isLikelyCompiledBinary(real)) return undefined;
+    const stat = fs.statSync(real);
+    const cacheKey = `${real}:${stat.mtimeMs}:${stat.size}`;
+    if (nativeCodexVersionCache.has(cacheKey)) return nativeCodexVersionCache.get(cacheKey);
+    const stdout = execFileSync(real, ['--version'], {
+      timeout: 2_000,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    const parsed = parseCodexCliVersion(stdout);
+    nativeCodexVersionCache.set(cacheKey, parsed);
+    return parsed;
+  } catch {
+    return undefined;
   }
 }

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { CODELARK_HOME } from '../../configuration/paths.js';
 import {
+  codexApiKeyAuthConfigOverride,
   CodexAppServerClient,
   hasActiveCodexServerTurns,
   isCodexActiveWriterError,
@@ -14,6 +15,7 @@ import {
   parseCodexCliVersion,
   parseCodexServerVersion,
 } from './app-server-client.js';
+import { detectCodexCliVersionSync } from './cli-executable.js';
 
 const execFileAsync = promisify(execFile);
 function canonical(value: string): string {
@@ -351,10 +353,51 @@ export function closeCodexLocalAppServers(): Promise<void> {
   ]).then(() => undefined);
 }
 
+export interface CodexLocalAppServerDrift {
+  endpoint: string;
+  stale: boolean;
+  runningVersion?: string;
+  installedVersion?: string;
+  executableChanged: boolean;
+}
+
+export async function inspectCodexLocalAppServerDrift(options: {
+  executable: string;
+  env: NodeJS.ProcessEnv;
+  codelarkHome?: string;
+}): Promise<CodexLocalAppServerDrift | undefined> {
+  const endpoint = codexLocalAppServerEndpoint(options.codelarkHome);
+  const codexHome = canonical(options.env.CODEX_HOME || path.join(options.env.HOME || options.env.USERPROFILE || os.homedir(), '.codex'));
+  let probeResult: { codexHome: string; userAgent?: string };
+  try {
+    probeResult = await probe(endpoint, codexHome);
+  } catch {
+    return undefined;
+  }
+  const activeOwned = owned.get(endpoint);
+  const runningVersion = parseCodexServerVersion(probeResult.userAgent);
+  const installedVersion = await readCodexCliVersion(
+    localAppServerInvocation(options.executable),
+    stableServiceCwd(options.env),
+    options.env,
+  );
+  const executableChanged = Boolean(activeOwned && activeOwned.executable !== options.executable);
+  const staleVersion = Boolean(runningVersion && installedVersion && runningVersion !== installedVersion);
+  return {
+    endpoint,
+    stale: executableChanged || staleVersion,
+    ...(runningVersion ? { runningVersion } : {}),
+    ...(installedVersion ? { installedVersion } : {}),
+    executableChanged,
+  };
+}
+
 export function prepareCodexLocalAppServer(options: {
   executable: string;
   env: NodeJS.ProcessEnv;
   codelarkHome?: string;
+  syncPolicy?: 'preserve-running' | 'restart-stale';
+  restartEvenIfActive?: boolean;
 }): Promise<string | undefined> {
   const endpoint = codexLocalAppServerEndpoint(options.codelarkHome);
   const codexHome = canonical(options.env.CODEX_HOME || path.join(options.env.HOME || options.env.USERPROFILE || os.homedir(), '.codex'));
@@ -385,6 +428,7 @@ export function prepareCodexLocalAppServer(options: {
     const socket = privateSocketDirectory(endpoint);
     let activeOwned = previous && !previous.stop && previous.child.exitCode === null && previous.child.signalCode === null
       ? previous : undefined;
+    let installedVersion: string | undefined;
     try {
       const probeResult = await probe(endpoint, codexHome);
       assertCurrent();
@@ -392,11 +436,14 @@ export function prepareCodexLocalAppServer(options: {
       const executableChanged = Boolean(activeOwned && activeOwned.executable !== options.executable);
       let versionMismatch = false;
       if (runningVersion) {
-        const installedVersion = await readCodexCliVersion(localAppServerInvocation(options.executable), serviceCwd, options.env);
+        installedVersion = await readCodexCliVersion(localAppServerInvocation(options.executable), serviceCwd, options.env);
         assertCurrent();
         versionMismatch = Boolean(installedVersion && runningVersion !== installedVersion);
       }
-      if ((executableChanged || versionMismatch) && !await hasActiveCodexServerTurns(endpoint).catch(() => false)) {
+      const shouldRestartStale = options.syncPolicy === 'restart-stale'
+        && (executableChanged || versionMismatch)
+        && (options.restartEvenIfActive || !await hasActiveCodexServerTurns(endpoint).catch(() => false));
+      if (shouldRestartStale) {
         assertCurrent();
         if (activeOwned) {
           await stopOwned(activeOwned, 1_500);
@@ -453,7 +500,10 @@ export function prepareCodexLocalAppServer(options: {
     if (env.CODELARK_CODEX_BASE_URL) args.push('-c', `openai_base_url=${JSON.stringify(env.CODELARK_CODEX_BASE_URL)}`);
     // app-server intentionally ignores environment login keys. Authenticate only
     // this owned process through the public API, with a memory-only auth store.
-    if (apiKey) args.push('-c', 'preferred_auth_method="apikey"', '-c', 'cli_auth_credentials_store="ephemeral"');
+    if (apiKey) {
+      const cliVersion = installedVersion ?? detectCodexCliVersionSync(options.executable);
+      args.push('-c', codexApiKeyAuthConfigOverride(cliVersion), '-c', 'cli_auth_credentials_store="ephemeral"');
+    }
     args.push('app-server', '--listen', endpoint);
     const child = spawn(invocation.command, args, {
       cwd: serviceCwd, env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,

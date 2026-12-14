@@ -817,7 +817,7 @@ describe('Doubao ACP provider', () => {
     assert.equal(params.requestTimeoutMs, DOUBAO_ACP_REQUEST_TIMEOUT_MS);
     assert.equal(DOUBAO_ACP_REQUEST_TIMEOUT_MS >= 60_000, true);
     assert.deepEqual(JSON.parse(params.fingerprint), {
-      cwd: '/tmp/doubao-ensure',
+      cwd: path.resolve('/tmp/doubao-ensure'),
       nativeId: 'native-ensure-1',
       executable: '/nonexistent/doubao-custom',
     });
@@ -887,12 +887,19 @@ describe('Doubao shared service recovery', () => {
     const procRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-doubao-proc-'));
     try {
       const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+      const fdTargets = new Map<string, string>();
       const makeProc = (pid: number, argv: string[], fds: Record<string, string>) => {
         const dir = path.join(procRoot, String(pid));
         fs.mkdirSync(path.join(dir, 'fd'), { recursive: true });
         fs.writeFileSync(path.join(dir, 'cmdline'), `${argv.join('\0')}\0`);
         for (const [fd, target] of Object.entries(fds)) {
-          fs.symlinkSync(target, path.join(dir, 'fd', fd));
+          const fdPath = path.join(dir, 'fd', fd);
+          fdTargets.set(fdPath, target);
+          if (process.platform === 'win32') {
+            fs.writeFileSync(fdPath, target);
+          } else {
+            fs.symlinkSync(target, fdPath);
+          }
         }
       };
 
@@ -912,10 +919,17 @@ describe('Doubao shared service recovery', () => {
         '16': `/tmp/c71c-${uid} (deleted)`,
       });
 
+      const readlinkSync = process.platform === 'win32'
+        ? (fdPath: string) => fdTargets.get(fdPath) || ''
+        : undefined;
+      const statUid = process.platform === 'win32' ? () => uid : undefined;
+
       const found = findBrokenDoubaoSharedProcesses({
         platform: 'linux',
         procRoot,
         getuid: () => uid,
+        statUid,
+        readlinkSync,
         existsSync: (target) => target === `/tmp/dcli-${uid}`,
       });
       assert.deepEqual(
@@ -932,6 +946,8 @@ describe('Doubao shared service recovery', () => {
         platform: 'linux',
         procRoot,
         getuid: () => uid,
+        statUid,
+        readlinkSync,
         existsSync: (target) => target === `/tmp/dcli-${uid}`,
         sleep: async () => {},
         kill: (pid, signal) => {

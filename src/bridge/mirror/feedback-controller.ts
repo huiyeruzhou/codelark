@@ -81,6 +81,7 @@ export interface MirrorFeedbackControllerDeps {
   eventBatchLimit: number;
   deliverResponse: DeliverResponseImpl;
   deliverManualInput?(sourceBindingId: string, input: OutboundManualInput): Promise<void>;
+  onMirrorTurnError?(subscription: BridgeMirrorSubscription, turn: FinalizedBridgeMirrorTurn): Promise<void> | void;
 }
 
 export interface MirrorFeedbackController {
@@ -756,6 +757,13 @@ export function createMirrorFeedbackController(
       try {
         await deliverMirrorTurn(subscription, turn, { batchSize: batch.length });
         deliveredCount += 1;
+        if (turn.status === 'error' && deps.onMirrorTurnError) {
+          try {
+            await deps.onMirrorTurnError(subscription, turn);
+          } catch (hookError) {
+            console.warn('[bridge-manager] Mirror turn error hook failed:', hookError);
+          }
+        }
       } catch (error) {
         return { deliveredCount, error };
       }

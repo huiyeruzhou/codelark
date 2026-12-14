@@ -1235,7 +1235,7 @@ async function ensureRuntimeTmuxSessionForProvider(
   }
 
   let threadId = getCodexThreadId(session, binding);
-  if (!threadId && params.autoRecoverProviderSession === true) {
+  if (!threadId && !hasManualOnlyTarget && params.autoRecoverProviderSession === true) {
     await params.notifyBackgroundOperation?.('tmux Provider 缺少 codex_thread_id，正在本地预创建 Codex thread。');
     const runtimeConfig = resolveSessionRuntimeConfig(binding, session);
     const bootstrapParams: BootstrapCodexThreadParams = {

@@ -11,6 +11,8 @@ export interface DoubaoServiceRecoveryDeps {
   platform?: NodeJS.Platform;
   procRoot?: string;
   getuid?: () => number;
+  statUid?: (procDir: string) => number;
+  readlinkSync?: (fdPath: string) => string;
   existsSync?: (targetPath: string) => boolean;
   kill?: (pid: number, signal: NodeJS.Signals | number) => void;
   sleep?: (ms: number) => Promise<void>;
@@ -27,6 +29,8 @@ export function findBrokenDoubaoSharedProcesses(
   const procRoot = deps.procRoot ?? '/proc';
   const uid = deps.getuid ? deps.getuid() : (typeof process.getuid === 'function' ? process.getuid() : -1);
   if (uid < 0) return [];
+  const statUid = deps.statUid ?? ((procDir: string) => fs.statSync(procDir).uid);
+  const readlinkSync = deps.readlinkSync ?? ((fdPath: string) => fs.readlinkSync(fdPath));
   const existsSync = deps.existsSync ?? fs.existsSync;
 
   let entries: string[];
@@ -44,8 +48,7 @@ export function findBrokenDoubaoSharedProcesses(
 
     const procDir = path.join(procRoot, entry);
     try {
-      const stat = fs.statSync(procDir);
-      if (stat.uid !== uid) continue;
+      if (statUid(procDir) !== uid) continue;
     } catch {
       continue;
     }
@@ -80,7 +83,7 @@ export function findBrokenDoubaoSharedProcesses(
     for (const fdName of fdNames) {
       let target: string;
       try {
-        target = fs.readlinkSync(path.join(procDir, 'fd', fdName));
+        target = readlinkSync(path.join(procDir, 'fd', fdName));
       } catch {
         continue;
       }

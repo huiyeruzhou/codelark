@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { test, type TestContext } from 'node:test';
-import { codexLocalAppServerEndpoint, prepareCodexLocalAppServer, recoverDrainingCodexLocalAppServer, closeCodexLocalAppServers, localAppServerInvocation, getCodexLocalAppServerStatuses } from '../../../../runtime/codex/app-server-local.js';
+import { codexLocalAppServerEndpoint, inspectCodexLocalAppServerDrift, prepareCodexLocalAppServer, recoverDrainingCodexLocalAppServer, closeCodexLocalAppServers, localAppServerInvocation, getCodexLocalAppServerStatuses } from '../../../../runtime/codex/app-server-local.js';
 import { prepareCodexAppServerSession, closeCodexAppServerSessions, getCodexAppServerServiceStatuses } from '../../../../runtime/codex/app-server-registry.js';
 import { CodexAppServerClient, isCodexServerDrainingError } from '../../../../runtime/codex/app-server-client.js';
 import { CodexAppServerLifecycle } from '../../../../runtime/codex/app-server-lifecycle.js';
@@ -577,7 +577,7 @@ process.kill(process.pid, 'SIGKILL');`;
   } finally { freshClient.close(); }
 });
 
-test('prepareCodexLocalAppServer auto-restarts idle private backend on CLI version upgrade and defers while active', { skip: process.platform === 'win32' }, async (t) => {
+test('prepareCodexLocalAppServer preserves running private backend by default, reports drift, and restarts when requested', { skip: process.platform === 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codelark-local-upgrade-'));
   const executable = path.join(root, 'codex.mjs');
   const versionFile = path.join(root, 'version.txt');
@@ -625,15 +625,22 @@ process.on('SIGTERM', () => { for (const s of wss.clients) s.terminate(); server
   const initialPid = getCodexLocalAppServerStatuses().find((s) => s.endpoint === endpoint)?.pid;
   assert(initialPid);
 
-  // Upgrade CLI version on disk while a thread is active -> defer restart.
+  // Upgrade CLI version on disk while running -> default preserve-running does not restart, but drift inspection sees it.
   fs.writeFileSync(versionFile, '0.177.4');
-  fs.writeFileSync(activeFlag, '1');
   await prepareCodexLocalAppServer({ executable, env, codelarkHome: root });
   assert.equal(getCodexLocalAppServerStatuses().find((s) => s.endpoint === endpoint)?.pid, initialPid);
+  const drift = await inspectCodexLocalAppServerDrift({ executable, env, codelarkHome: root });
+  assert.equal(drift?.stale, true);
+  assert.equal(drift?.runningVersion, '0.163.0');
+  assert.equal(drift?.installedVersion, '0.177.4');
 
-  // Once idle, prepareCodexLocalAppServer restarts with the upgraded CLI version.
-  fs.unlinkSync(activeFlag);
-  await prepareCodexLocalAppServer({ executable, env, codelarkHome: root });
+  // With restart-stale while a thread is active -> defer unless restartEvenIfActive is set.
+  fs.writeFileSync(activeFlag, '1');
+  await prepareCodexLocalAppServer({ executable, env, codelarkHome: root, syncPolicy: 'restart-stale' });
+  assert.equal(getCodexLocalAppServerStatuses().find((s) => s.endpoint === endpoint)?.pid, initialPid);
+
+  // Explicit manual restartEvenIfActive restarts with the upgraded CLI version.
+  await prepareCodexLocalAppServer({ executable, env, codelarkHome: root, syncPolicy: 'restart-stale', restartEvenIfActive: true });
   const upgradedPid = getCodexLocalAppServerStatuses().find((s) => s.endpoint === endpoint)?.pid;
   assert(upgradedPid && upgradedPid !== initialPid);
   const client = await CodexAppServerClient.connect(endpoint);

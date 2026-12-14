@@ -127,6 +127,15 @@ import {
 import { validateThreadName } from '../session/command-use-cases/args.js';
 import { requestCodexTuiSelectionViaPermissionBroker } from './codex-tui-selection.js';
 import { cancelCodexDesktopRestart, consumeCodexDesktopRestart } from './codex-desktop-restart-confirmation.js';
+import {
+  cancelCodexBackendRestart,
+  consumeCodexBackendRestart,
+  requestCodexBackendRestart,
+} from './codex-backend-restart-confirmation.js';
+import {
+  inspectCodexManagedBackendDrift,
+  restartCodexManagedBackends,
+} from '../../runtime/codex/app-server-registry.js';
 import { restartCodexDesktop } from '../../runtime/codex/desktop-restart.js';
 import { handleMirrorHistorySyncCommand } from '../mirror/history-sync.js';
 import { resolveCursorTransport } from '../session/cursor-transport.js';
@@ -221,6 +230,8 @@ export interface BridgeCommandDispatchDeps {
   hotUpdateLogRefreshIntervalMs?: number;
   shellRunner?: ShellCommandRunner;
   restartCodexDesktop?: typeof restartCodexDesktop;
+  restartCodexManagedBackends?: typeof restartCodexManagedBackends;
+  inspectCodexManagedBackendDrift?: typeof inspectCodexManagedBackendDrift;
   tmuxProviderAutoForward?: boolean;
   beforeInputSubmission?: () => void;
   loopTaskId?: string;
@@ -1036,6 +1047,64 @@ export async function handleBridgeCommand(
           text: pending.retryText,
           contextText: pending.retryContextText,
           messageId: `codex-desktop-retry:${confirmId}`,
+          timestamp: Date.now(),
+        });
+      }
+      break;
+    }
+
+    case '/codex-backend-restart': {
+      const cancelId = args.match(/^--cancel=([0-9a-f-]+)$/i)?.[1];
+      if (cancelId) {
+        response = cancelCodexBackendRestart(cancelId)
+          ? '已取消重启 Codex app-server 后端，当前后端与会话均未改变。'
+          : '这个重启按钮已失效或已使用。';
+        break;
+      }
+      const confirmId = args.match(/^--confirm=([0-9a-f-]+)$/i)?.[1];
+      const session = currentBinding ? store.getSession(currentBinding.bridgeSessionId) : null;
+      if (!confirmId) {
+        if (!currentBinding || !session) {
+          response = '当前聊天尚未绑定会话，无法发起 Codex 后端重启确认。';
+          break;
+        }
+        const drift = await (deps.inspectCodexManagedBackendDrift || inspectCodexManagedBackendDrift)().catch(() => undefined);
+        const prompt = requestCodexBackendRestart({ binding: currentBinding, session, drift });
+        response = prompt.response;
+        responseRichCard = prompt.richCard;
+        break;
+      }
+      const pending = currentBinding && session
+        ? consumeCodexBackendRestart(confirmId, currentBinding, session)
+        : undefined;
+      if (!pending) {
+        response = '这个重启按钮已失效、已使用，或当前聊天已切换会话。';
+        break;
+      }
+      let restarted: Awaited<ReturnType<typeof restartCodexManagedBackends>>;
+      try {
+        restarted = await (deps.restartCodexManagedBackends || restartCodexManagedBackends)();
+      } catch (error) {
+        response = `Codex app-server 后端重启失败；未重试原输入。\n\n${describeReactionError(error)}`;
+        break;
+      }
+      if (!restarted.desktopRestarted && !restarted.localRestarted) {
+        response = '未检测到需要重启的托管 Codex app-server 后端（可能尚未启动或已关闭）；未重试原输入。';
+        break;
+      }
+      const restartedTargets = [
+        ...(restarted.desktopRestarted ? ['共享 Desktop app-server'] : []),
+        ...(restarted.localRestarted ? ['私有本地 app-server'] : []),
+      ].join('、');
+      response = pending.retryText
+        ? `已手动重启${restartedTargets}。正在自动重试原输入。`
+        : `已手动重启${restartedTargets}；正在运行的桌面客户端会自动重连，请重新发送消息。`;
+      if (pending.retryText) {
+        postDeliveryUserMessages.push({
+          address: msg.address,
+          text: pending.retryText,
+          contextText: pending.retryContextText,
+          messageId: `codex-backend-retry:${confirmId}`,
           timestamp: Date.now(),
         });
       }

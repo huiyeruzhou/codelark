@@ -841,6 +841,17 @@ describe('codex-tmux-provider', () => {
       assert.ok(args.includes('model_reasoning_effort="high"'));
       assert.ok(args.includes('openai_base_url="https://codex.example.test/v1"'));
       assert.ok(args.includes('preferred_auth_method="apikey"'));
+
+      const latestArgs = buildCodexTuiArgs({
+        prompt: 'hello',
+        sessionId: 'bridge-session',
+        sandboxMode: 'workspace-write',
+        permissionMode: 'acceptEdits',
+        skipGitRepoCheck: true,
+      }, [], { codexVersion: '0.177.4' });
+      assert.ok(latestArgs.includes('forced_login_method="api"'));
+      assert.equal(latestArgs.includes('preferred_auth_method="apikey"'), false);
+      assert.equal(latestArgs.includes('skip_git_repo_check=true'), false);
       assert.deepEqual(args.slice(-4), [
         '--image',
         '/tmp/a.png',

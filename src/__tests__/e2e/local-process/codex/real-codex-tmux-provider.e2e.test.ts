@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { CodexRoutingProvider } from '../../../../runtime/codex/routing-provider.js';
+import { resolveCodexCliExecutable } from '../../../../runtime/codex/cli-executable.js';
 import {
   extractCodexTuiErrorMessages,
   parseCodexTuiModelMismatchWarning,
@@ -99,9 +100,16 @@ after(() => {
 });
 
 function installedCodexExecutable(): string {
-  return process.env.CODELARK_REAL_CODEX_E2E_EXECUTABLE
-    || process.env.CODELARK_CODEX_CLI_PATH
-    || 'codex';
+  if (process.env.CODELARK_REAL_CODEX_E2E_EXECUTABLE) {
+    return process.env.CODELARK_REAL_CODEX_E2E_EXECUTABLE;
+  }
+  try {
+    // Match the runtime resolver so `npm test` (which prepends node_modules/.bin
+    // to PATH) inspects the same global Codex CLI version that the bridge runs.
+    return resolveCodexCliExecutable({ env: process.env });
+  } catch {
+    return '';
+  }
 }
 
 function createLongPrompt(): string {

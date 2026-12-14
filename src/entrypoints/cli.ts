@@ -265,7 +265,7 @@ export function buildCliHelpText(): string {
     '  autostart status                    查看 Windows Bridge 开机启动状态',
     '  autostart install                   安装 Windows Bridge 开机启动任务',
     '  autostart uninstall                 移除 Windows Bridge 开机启动任务',
-    '  codex-desktop sync                  检查并同步共享 Codex 后端到当前 CLI 版本（空闲时自动重启）',
+    '  codex-desktop sync                  手动检查并同步共享 Codex 后端到当前 CLI 版本（空闲时重启）',
     '  codex-desktop disable               停止共享 Codex 后端并关闭 Desktop 自动接入（会中断其活动轮次）',
     '  cursor-desktop-patch status         查看可选实验补丁状态（只读，不修改 Cursor.app）',
     '  cursor-desktop-patch install        查看安装计划；--allow-app-modification 才会修改 Cursor.app',
@@ -1118,7 +1118,11 @@ async function main(argv = process.argv.slice(2)): Promise<void> {
       const action = parsed.args.length === 1 ? parsed.args[0] : undefined;
       if (action === 'sync') {
         const env = buildCodexTuiEnv();
-        const remote = await prepareCodexDesktopRemote({ env, executable: resolveCodexCliExecutable({ env }) });
+        const remote = await prepareCodexDesktopRemote({
+          env,
+          executable: resolveCodexCliExecutable({ env }),
+          syncPolicy: 'restart-stale',
+        });
         if (!remote) {
           process.stdout.write('当前未启用共享 Codex Desktop 后端（非 macOS、未检测到 Desktop，或已禁用）。\n');
         } else if (remote.serverRestarted) {

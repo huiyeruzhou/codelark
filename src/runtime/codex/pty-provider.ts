@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import type { LLMProvider, StreamChatParams } from '../contracts.js';
 import type { PendingPermissions } from '../permission-gateway.js';
 import { sseEvent } from '../sse.js';
-import { resolveCodexCliExecutable } from './cli-executable.js';
+import { detectCodexCliVersionSync, resolveCodexCliExecutable } from './cli-executable.js';
 import {
   buildCodexTuiArgs,
   buildCodexTuiEnv,
@@ -427,9 +427,10 @@ export function streamCodexPtyTui(params: StreamChatParams, pendingPerms?: Pendi
         try {
           const imagePaths = buildTempImageFiles(params, tempFiles);
           const pty = await loadPtyModule();
-          const codexArgs = buildCodexTuiArgs(params, imagePaths);
           const env = buildPtyEnv();
           const command = resolveCodexCliExecutable({ env });
+          const codexVersion = detectCodexCliVersionSync(command);
+          const codexArgs = buildCodexTuiArgs(params, imagePaths, { codexVersion });
           params.abortController?.signal.addEventListener('abort', abortListener, { once: true });
 
           for (let launchAttempt = 0; launchAttempt < 2; launchAttempt += 1) {

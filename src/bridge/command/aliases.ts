@@ -112,6 +112,7 @@ const KNOWN_BRIDGE_COMMANDS = new Set([
   '/sync-history',
   '/hot-update',
   '/codex-desktop-restart',
+  '/codex-backend-restart',
   '/shell',
   '/cat',
   '/file',

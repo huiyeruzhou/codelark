@@ -10,6 +10,8 @@ import {
   closeCodexAppServerSessions,
   releaseCodexAppServerSession,
   getCodexAppServerServiceStatuses,
+  inspectCodexManagedBackendDrift,
+  restartCodexManagedBackends,
   syncCodexManagedBackends,
 } from '../../../../runtime/codex/app-server-registry.js';
 import { codexDesktopRemoteEndpoint } from '../../../../runtime/codex/desktop-remote.js';
@@ -408,4 +410,47 @@ test('syncCodexManagedBackends respects cooldown, force, and active turn guards 
   nowMs += 31_000;
   await syncCodexManagedBackends(deps);
   assert.equal(prepareCalls, 3);
+});
+
+test('inspectCodexManagedBackendDrift detects stale Desktop backend without restarting, and restartCodexManagedBackends forces restart', { skip: process.platform !== 'darwin' }, async (t) => {
+  await closeCodexAppServerSessions();
+  t.after(async () => { await closeCodexAppServerSessions(); });
+  const endpoint = codexDesktopRemoteEndpoint();
+  const env = { ...process.env, CODELARK_CODEX_DESKTOP_REMOTE: '1', CODELARK_CODEX_APP_SERVER: '1' };
+  const drift = await inspectCodexManagedBackendDrift({
+    env,
+    desktopInstalled: () => true,
+    resolveExecutable: () => '/usr/local/bin/codex',
+    inspectDesktopRemote: async () => ({
+      endpoint,
+      stale: true,
+      runningVersion: '0.163.0',
+      installedVersion: '0.177.4',
+      executableChanged: false,
+    }),
+  });
+  assert.deepEqual(drift, {
+    kind: 'desktop',
+    endpoint,
+    stale: true,
+    runningVersion: '0.163.0',
+    installedVersion: '0.177.4',
+    executableChanged: false,
+  });
+
+  let receivedPolicy: string | undefined;
+  let receivedForceActive: boolean | undefined;
+  const restarted = await restartCodexManagedBackends({
+    env,
+    desktopInstalled: () => true,
+    resolveExecutable: () => '/usr/local/bin/codex',
+    prepareDesktopRemote: async (opts) => {
+      receivedPolicy = opts.syncPolicy;
+      receivedForceActive = opts.restartEvenIfActive;
+      return { endpoint, managed: true, desktopEnvironmentChanged: false, serverRestarted: true };
+    },
+  });
+  assert.equal(receivedPolicy, 'restart-stale');
+  assert.equal(receivedForceActive, true);
+  assert.equal(restarted.desktopRestarted, true);
 });

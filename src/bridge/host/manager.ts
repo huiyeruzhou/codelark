@@ -215,10 +215,18 @@ import {
 } from '../../runtime/tmux/runtime.js';
 import type { TmuxAutoForwardRecoveryPayload } from '../command/codex-tui-selection.js';
 import { prepareCodexAppServerForBinding, codexAppServerTurnOptions, scheduleCodexAppServerView } from '../command/tmux.js';
-import { CodexWriterMigrationError, getCodexAppServerSession, closeCodexAppServerSessions, releaseCodexAppServerSession, getCodexAppServerServiceStatuses } from '../../runtime/codex/app-server-registry.js';
+import {
+  CodexWriterMigrationError,
+  getCodexAppServerSession,
+  closeCodexAppServerSessions,
+  releaseCodexAppServerSession,
+  getCodexAppServerServiceStatuses,
+  inspectCodexManagedBackendDrift,
+} from '../../runtime/codex/app-server-registry.js';
 import { isCodexThreadNotFoundError } from '../../runtime/codex/app-server-client.js';
 import { classifyCodexThreadKeyInput, CODEX_THREAD_UNSUPPORTED_KEYS } from '../command/tmux-args.js';
 import { requestCodexDesktopRestart } from '../command/codex-desktop-restart-confirmation.js';
+import { requestCodexBackendRestart } from '../command/codex-backend-restart-confirmation.js';
 import { readCodexBackendStatus, type BridgeRuntimeStatus } from '../session/display/codex-backend-status.js';
 import { clearAllSessionStopRequests, stopRunningSession } from '../session/stop-running-session.js';
 import {
@@ -377,6 +385,7 @@ const SESSION_CONFIG_BARRIER_COMMANDS = new Set([
   '/provider',
   '/runtime',
   '/codex-desktop-restart',
+  '/codex-backend-restart',
 ]);
 const SESSION_SERIAL_COMMANDS = new Set([
   '/tmux',
@@ -2380,7 +2389,52 @@ const MIRROR_FEEDBACK = createMirrorFeedbackController({
   eventBatchLimit: MIRROR_EVENT_BATCH_LIMIT,
   deliverResponse,
   deliverManualInput: sendAgentMessageFromBinding,
+  onMirrorTurnError: async (subscription, turn) => {
+    const { store } = getBridgeContext();
+    const binding = store.getChannelChat(subscription.channelType, subscription.chatId);
+    const session = store.getSession(subscription.sessionId);
+    const adapter = getState().adapters.get(subscription.channelType);
+    if (!binding || !session || !adapter) return;
+    if (getSessionActiveRuntime(session) !== 'codex' && !getCodexAppServerSession(session.id)) return;
+    await maybeSendCodexBackendRestartNotice({
+      adapter,
+      address: { channelType: subscription.channelType, chatId: subscription.chatId },
+      binding,
+      session,
+      errorText: turn.errorText ?? undefined,
+      retryText: turn.userText ?? undefined,
+    });
+  },
 });
+
+async function maybeSendCodexBackendRestartNotice(options: {
+  adapter: BaseChannelAdapter;
+  address: ChannelAddress;
+  binding: ChannelChat;
+  session: BridgeSession;
+  errorText?: string;
+  retryText?: string;
+  retryContextText?: string;
+  replyToMessageId?: string;
+}): Promise<boolean> {
+  const drift = await inspectCodexManagedBackendDrift().catch(() => undefined);
+  if (!drift?.stale) return false;
+  const recovery = requestCodexBackendRestart({
+    binding: options.binding,
+    session: options.session,
+    drift,
+    errorText: options.errorText,
+    retryText: options.retryText,
+    retryContextText: options.retryContextText,
+  });
+  enqueueBridgeNotice(options.adapter, options.address, recovery.response, {
+    sessionId: options.session.id,
+    replyToMessageId: options.replyToMessageId,
+    audit: true,
+    richCard: recovery.richCard,
+  });
+  return true;
+}
 
 function refreshMirrorStreamingStatus(
   subscription: BridgeMirrorSubscription,
@@ -5811,7 +5865,18 @@ async function handleMessage(
               richCard: recovery.richCard,
             });
           } else {
-            enqueueBridgeNotice(adapter, msg.address, describeUnknownError(error), { replyToMessageId: msg.messageId });
+            const errorText = describeUnknownError(error);
+            enqueueBridgeNotice(adapter, msg.address, errorText, { replyToMessageId: msg.messageId });
+            await maybeSendCodexBackendRestartNotice({
+              adapter,
+              address: msg.address,
+              binding,
+              session,
+              errorText,
+              retryText: hasAttachments ? undefined : rawText,
+              retryContextText: hasAttachments ? undefined : msg.contextText,
+              replyToMessageId: msg.messageId,
+            });
           }
           ack();
           return;

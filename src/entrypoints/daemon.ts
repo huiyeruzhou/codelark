@@ -26,7 +26,6 @@ import { releaseBridgeInstanceLock, tryAcquireBridgeInstanceLock } from '../loca
 import { refreshBundledCodeLarkSkills } from '../local-service/manager.js';
 import { runStartupStorageMigrations } from '../storage/migrations.js';
 import { startBridgeControlService } from '../bridge/control/service-discovery.js';
-import { syncCodexManagedBackends } from '../runtime/codex/app-server-registry.js';
 
 const RUNTIME_DIR = path.join(CODELARK_HOME, 'runtime');
 const STATUS_FILE = path.join(RUNTIME_DIR, 'status.json');
@@ -195,15 +194,6 @@ async function main(): Promise<void> {
   });
 
   await bridgeManager.start();
-  void syncCodexManagedBackends({ force: true }).catch((err) => {
-    console.warn(`${LOG_PREFIX} Initial Codex backend version sync failed:`, err);
-  });
-  const codexSyncTimer = setInterval(() => {
-    void syncCodexManagedBackends().catch((err) => {
-      console.warn(`${LOG_PREFIX} Periodic Codex backend version sync failed:`, err);
-    });
-  }, 60_000);
-  codexSyncTimer.unref();
 
   const controlService = await startBridgeControlService({
     codelarkHome: CODELARK_HOME,
@@ -230,7 +220,6 @@ async function main(): Promise<void> {
   const shutdown = async (signal?: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    clearInterval(codexSyncTimer);
     stopEventLoopMonitor();
     const reason = signal ? `signal: ${signal}` : 'shutdown requested';
     console.log(`${LOG_PREFIX} Shutting down (${reason})...`);

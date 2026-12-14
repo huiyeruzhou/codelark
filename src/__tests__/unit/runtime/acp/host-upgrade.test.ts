@@ -121,14 +121,14 @@ it('rejects new work after accepting shutdown while the old CLI is still closing
   await current.waitForShutdown();
 });
 
-it('places acpHostEndpoint in persistent runtime dir when short enough and migrates idle legacy /tmp hosts', { timeout: 20000 }, async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-persist-'));
-  const persistent = acpHostEndpoint(home, 'linux');
-  const legacy = legacyTmpAcpHostEndpoint(home, 'linux');
+it('places acpHostEndpoint in persistent runtime dir when short enough and migrates idle legacy /tmp hosts', { timeout: 20000, skip: process.platform === 'win32' }, async t => {
+  const home = fs.mkdtempSync('/tmp/clk-hp-');
+  const persistent = acpHostEndpoint(home);
+  const legacy = legacyTmpAcpHostEndpoint(home);
   assert.equal(persistent, path.join(fs.realpathSync(home), 'runtime', 'acp-host.sock'));
   assert.notEqual(persistent, legacy);
   const deepHome = path.join(home, 'a'.repeat(90));
-  assert.equal(acpHostEndpoint(deepHome, 'linux'), legacyTmpAcpHostEndpoint(deepHome, 'linux'));
+  assert.equal(acpHostEndpoint(deepHome), legacyTmpAcpHostEndpoint(deepHome));
 
   const legacyServer = await startAcpHostServer({
     socketPath: legacy,
@@ -158,6 +158,12 @@ it('places acpHostEndpoint in persistent runtime dir when short enough and migra
   assert.equal(current.socketPath, persistent);
   assert.equal(fs.existsSync(persistent), true);
   assert.notEqual((await current.hello()).codeHash, 'legacy-tmp-build');
+});
+
+it('uses named pipe endpoints for acpHostEndpoint on win32', () => {
+  const winHome = 'C:\\Users\\codelark\\home';
+  assert.match(acpHostEndpoint(winHome, 'win32'), /^\\\\\.\\pipe\\codelark-acp-[0-9a-f]{24}$/);
+  assert.equal(acpHostEndpoint(winHome, 'win32'), legacyTmpAcpHostEndpoint(winHome, 'win32'));
 });
 
 it('preserves AcpRpcError data.message across host-server without duplication', async t => {

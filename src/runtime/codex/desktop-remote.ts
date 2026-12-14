@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import {
   appServerCliUrl,
   appServerWebSocketUrl,
+  codexApiKeyAuthConfigOverride,
   CodexAppServerClient,
   hasActiveCodexServerTurns,
   parseCodexCliVersion,
@@ -18,11 +19,22 @@ const execFileAsync = promisify(execFile);
 const LABEL = 'dev.codelark.codex-app-server';
 const DESKTOP_URL_ENV = 'CODEX_APP_SERVER_WS_URL';
 
+export type CodexDesktopRemoteSyncPolicy = 'preserve-running' | 'restart-stale';
+
+export interface CodexDesktopRemoteDrift {
+  endpoint: string;
+  stale: boolean;
+  runningVersion?: string;
+  installedVersion?: string;
+  executableChanged: boolean;
+}
+
 export interface CodexDesktopRemote {
   endpoint: string;
   managed: boolean;
   desktopEnvironmentChanged: boolean;
   serverRestarted?: boolean;
+  staleDrift?: CodexDesktopRemoteDrift;
 }
 
 export interface DesktopRemoteProbeResult {
@@ -38,6 +50,8 @@ export interface DesktopRemoteOptions {
   run?: (file: string, args: string[]) => Promise<string>;
   probe?: (endpoint: string, codexHome: string) => Promise<void | DesktopRemoteProbeResult>;
   hasActiveTurns?: (endpoint: string) => Promise<boolean>;
+  syncPolicy?: CodexDesktopRemoteSyncPolicy;
+  restartEvenIfActive?: boolean;
 }
 
 interface Installation {
@@ -142,10 +156,15 @@ function writeAtomic(root: string, targetPath: string, content: string, mode: nu
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
-function buildStartScript(files: ReturnType<typeof locations>, options: DesktopRemoteOptions, wsUrl: string): string {
+function buildStartScript(
+  files: ReturnType<typeof locations>,
+  options: DesktopRemoteOptions,
+  wsUrl: string,
+  codexVersion?: string,
+): string {
   const args = ['-c', 'features.code_mode_host=true'];
   if (options.env.CODELARK_CODEX_BASE_URL) args.push('-c', `openai_base_url=${JSON.stringify(options.env.CODELARK_CODEX_BASE_URL)}`);
-  if (options.env.CODEX_API_KEY || options.env.OPENAI_API_KEY) args.push('-c', 'preferred_auth_method="apikey"');
+  if (options.env.CODEX_API_KEY || options.env.OPENAI_API_KEY) args.push('-c', codexApiKeyAuthConfigOverride(codexVersion));
   args.push('app-server', '--listen', `unix://${files.socket}`);
   const execDir = path.isAbsolute(options.executable) ? path.dirname(options.executable) : undefined;
   const pathLine = execDir ? `PATH=${quote(execDir)}:"$PATH"\nexport PATH\n` : '';
@@ -175,7 +194,7 @@ function installFiles(home: string, options: DesktopRemoteOptions, codexHome: st
   try {
     fs.writeFileSync(path.join(stage, 'installation.json'), JSON.stringify(installation), { mode: 0o600 });
     fs.writeFileSync(path.join(stage, 'environment.sh'), buildShellSnapshotContent('sh', backendEnvironment(options.env, codexHome)), { mode: 0o600 });
-    fs.writeFileSync(path.join(stage, 'start.sh'), buildStartScript(files, options, wsUrl), { mode: 0o700 });
+    fs.writeFileSync(path.join(stage, 'start.sh'), buildStartScript(files, options, wsUrl, codexVersion), { mode: 0o700 });
     try { fs.renameSync(stage, files.root); } catch (error) {
       if (!fs.existsSync(files.metadata)) throw error;
     }
@@ -290,7 +309,7 @@ export async function prepareCodexDesktopRemote(options: DesktopRemoteOptions): 
     const syncFilesToCurrentExecutable = () => {
       const nextInstallation = buildInstallation(codexHome, options.executable, installedVersion);
       writeAtomic(files.root, files.metadata, JSON.stringify(nextInstallation), 0o600, 'metadata-upgrade-');
-      writeAtomic(files.root, files.script, buildStartScript(files, options, wsUrl), 0o700, 'startup-upgrade-');
+      writeAtomic(files.root, files.script, buildStartScript(files, options, wsUrl, installedVersion), 0o700, 'startup-upgrade-');
     };
 
     const executableChanged = alreadyInstalled && installation.executable !== options.executable;
@@ -311,8 +330,10 @@ export async function prepareCodexDesktopRemote(options: DesktopRemoteOptions): 
 
     let serverRestarted = false;
     let deferredDueToActiveTurns = false;
+    let staleDrift: CodexDesktopRemoteDrift | undefined;
     let needsReadyPoll = bootstrapped;
     let requireVersionMatch = false;
+    const syncPolicy = options.syncPolicy ?? 'preserve-running';
 
     if (!bootstrapped) {
       try {
@@ -322,18 +343,32 @@ export async function prepareCodexDesktopRemote(options: DesktopRemoteOptions): 
           installedVersion && (runningVersion ? runningVersion !== installedVersion : recordedVersionMismatch),
         );
         if (executableChanged || staleVersion) {
-          const active = options.hasActiveTurns
-            ? await options.hasActiveTurns(ownEndpoint)
-            : (!options.probe ? await hasActiveCodexServerTurns(ownEndpoint).catch(() => false) : false);
-          if (active) {
-            deferredDueToActiveTurns = true;
-            console.warn('[codex-desktop] 检测到 Codex CLI 已更新，但当前仍有活动轮次，暂缓重启共享 app-server。');
+          const detectedDrift: CodexDesktopRemoteDrift = {
+            endpoint: ownEndpoint,
+            stale: true,
+            ...(runningVersion ? { runningVersion } : {}),
+            ...(installedVersion ? { installedVersion } : {}),
+            executableChanged,
+          };
+          if (syncPolicy === 'restart-stale') {
+            const active = options.restartEvenIfActive
+              ? false
+              : (options.hasActiveTurns
+                  ? await options.hasActiveTurns(ownEndpoint)
+                  : (!options.probe ? await hasActiveCodexServerTurns(ownEndpoint).catch(() => false) : false));
+            if (active) {
+              deferredDueToActiveTurns = true;
+              staleDrift = detectedDrift;
+              console.warn('[codex-desktop] 检测到 Codex CLI 已更新，但当前仍有活动轮次，暂缓重启共享 app-server。');
+            } else {
+              syncFilesToCurrentExecutable();
+              await restartLaunchAgent(run, domain, files.plist);
+              serverRestarted = true;
+              needsReadyPoll = true;
+              requireVersionMatch = Boolean(installedVersion && runningVersion);
+            }
           } else {
-            syncFilesToCurrentExecutable();
-            await restartLaunchAgent(run, domain, files.plist);
-            serverRestarted = true;
-            needsReadyPoll = true;
-            requireVersionMatch = Boolean(installedVersion && runningVersion);
+            staleDrift = detectedDrift;
           }
         } else if (installedVersion && installation.codexVersion !== installedVersion) {
           writeAtomic(
@@ -370,7 +405,7 @@ export async function prepareCodexDesktopRemote(options: DesktopRemoteOptions): 
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
       if (lastError) throw new Error(`共享 Codex app-server 未就绪；请查看 ${path.join(files.root, 'app-server.log')}。`, { cause: lastError });
-      if (!deferredDueToActiveTurns && installedVersion) {
+      if (!deferredDueToActiveTurns && !staleDrift && installedVersion) {
         const currentMeta = JSON.parse(fs.readFileSync(files.metadata, 'utf8')) as Installation;
         if (currentMeta.executable !== options.executable || currentMeta.codexVersion !== installedVersion) {
           writeAtomic(
@@ -391,8 +426,50 @@ export async function prepareCodexDesktopRemote(options: DesktopRemoteOptions): 
       managed: true,
       desktopEnvironmentChanged: desktopUrl !== wsUrl,
       ...(serverRestarted ? { serverRestarted: true } : {}),
+      ...(staleDrift ? { staleDrift } : {}),
     };
   });
+}
+
+export async function inspectCodexDesktopRemoteDrift(
+  options: Pick<DesktopRemoteOptions, 'executable' | 'env' | 'platform' | 'home' | 'run' | 'probe'>,
+): Promise<CodexDesktopRemoteDrift | undefined> {
+  if ((options.platform ?? process.platform) !== 'darwin' || options.env.CODELARK_CODEX_DESKTOP_REMOTE === '0') {
+    return undefined;
+  }
+  const home = options.home ?? os.homedir();
+  const files = locations(home);
+  if (fs.existsSync(files.disabled) || !fs.existsSync(files.metadata)) return undefined;
+  let installation: Installation;
+  try {
+    installation = JSON.parse(fs.readFileSync(files.metadata, 'utf8')) as Installation;
+  } catch {
+    return undefined;
+  }
+  const ownEndpoint = `unix://${files.socket}`;
+  const codexHome = path.resolve(options.env.CODEX_HOME || path.join(home, '.codex'));
+  if (installation.codexHome !== codexHome) return undefined;
+  const run = options.run ?? runner(options.env);
+  const check = options.probe ?? probe;
+  let probeResult: DesktopRemoteProbeResult | void;
+  try {
+    probeResult = await check(ownEndpoint, codexHome);
+  } catch {
+    return undefined;
+  }
+  const runningVersion = parseCodexServerVersion(probeResult?.userAgent);
+  const installedVersion = parseCodexCliVersion(await run(options.executable, ['--version']).catch(() => ''));
+  const executableChanged = installation.executable !== options.executable;
+  const staleVersion = Boolean(
+    installedVersion && (runningVersion ? runningVersion !== installedVersion : installation.codexVersion && installation.codexVersion !== installedVersion),
+  );
+  return {
+    endpoint: ownEndpoint,
+    stale: executableChanged || staleVersion,
+    ...(runningVersion ? { runningVersion } : {}),
+    ...(installedVersion ? { installedVersion } : {}),
+    executableChanged,
+  };
 }
 
 export function codexDesktopRemoteNotice(remote: CodexDesktopRemote): string {
