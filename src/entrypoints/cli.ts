@@ -49,7 +49,9 @@ import {
   uninstallCodelarkPackage,
 } from '../local-service/manager.js';
 import { runSetupWizard } from './setup-wizard.js';
-import { disableCodexDesktopRemote } from '../runtime/codex/desktop-remote.js';
+import { disableCodexDesktopRemote, prepareCodexDesktopRemote } from '../runtime/codex/desktop-remote.js';
+import { resolveCodexCliExecutable } from '../runtime/codex/cli-executable.js';
+import { buildCodexTuiEnv } from '../runtime/codex/tmux-provider.js';
 import {
   installCursorDesktopRealtimePatch,
   restoreCursorDesktopRealtimePatch,
@@ -263,6 +265,7 @@ export function buildCliHelpText(): string {
     '  autostart status                    查看 Windows Bridge 开机启动状态',
     '  autostart install                   安装 Windows Bridge 开机启动任务',
     '  autostart uninstall                 移除 Windows Bridge 开机启动任务',
+    '  codex-desktop sync                  检查并同步共享 Codex 后端到当前 CLI 版本（空闲时自动重启）',
     '  codex-desktop disable               停止共享 Codex 后端并关闭 Desktop 自动接入（会中断其活动轮次）',
     '  cursor-desktop-patch status         查看可选实验补丁状态（只读，不修改 Cursor.app）',
     '  cursor-desktop-patch install        查看安装计划；--allow-app-modification 才会修改 Cursor.app',
@@ -1112,8 +1115,21 @@ async function main(argv = process.argv.slice(2)): Promise<void> {
     }
 
     case 'codex-desktop': {
-      if (parsed.args.length !== 1 || parsed.args[0] !== 'disable') {
-        throw new Error('用法: codelark codex-desktop disable');
+      const action = parsed.args.length === 1 ? parsed.args[0] : undefined;
+      if (action === 'sync') {
+        const env = buildCodexTuiEnv();
+        const remote = await prepareCodexDesktopRemote({ env, executable: resolveCodexCliExecutable({ env }) });
+        if (!remote) {
+          process.stdout.write('当前未启用共享 Codex Desktop 后端（非 macOS、未检测到 Desktop，或已禁用）。\n');
+        } else if (remote.serverRestarted) {
+          process.stdout.write('已检测到 Codex CLI 版本或路径变更，并已重启共享 Codex 后端；Desktop 会自动重连。\n');
+        } else {
+          process.stdout.write('共享 Codex 后端已是最新版本，无需重启。\n');
+        }
+        return;
+      }
+      if (action !== 'disable') {
+        throw new Error('用法: codelark codex-desktop <sync|disable>');
       }
       await disableCodexDesktopRemote();
       process.stdout.write('已停止 CodeLark 管理的共享后端并关闭自动接入。请退出并重新打开 Desktop，以恢复其默认启动方式。\n');

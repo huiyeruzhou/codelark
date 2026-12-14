@@ -4,7 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-import { appServerCliUrl, appServerWebSocketUrl, CodexAppServerClient } from './app-server-client.js';
+import {
+  appServerCliUrl,
+  appServerWebSocketUrl,
+  CodexAppServerClient,
+  hasActiveCodexServerTurns,
+  parseCodexCliVersion,
+  parseCodexServerVersion,
+} from './app-server-client.js';
 import { buildShellSnapshotContent } from './shell-snapshot.js';
 
 const execFileAsync = promisify(execFile);
@@ -15,6 +22,12 @@ export interface CodexDesktopRemote {
   endpoint: string;
   managed: boolean;
   desktopEnvironmentChanged: boolean;
+  serverRestarted?: boolean;
+}
+
+export interface DesktopRemoteProbeResult {
+  codexHome?: string;
+  userAgent?: string;
 }
 
 export interface DesktopRemoteOptions {
@@ -23,12 +36,14 @@ export interface DesktopRemoteOptions {
   platform?: NodeJS.Platform;
   home?: string;
   run?: (file: string, args: string[]) => Promise<string>;
-  probe?: (endpoint: string, codexHome: string) => Promise<void>;
+  probe?: (endpoint: string, codexHome: string) => Promise<void | DesktopRemoteProbeResult>;
+  hasActiveTurns?: (endpoint: string) => Promise<boolean>;
 }
 
 interface Installation {
   codexHome: string;
   executable: string;
+  codexVersion?: string;
 }
 
 function quote(value: string): string { return `'${value.replace(/'/g, "'\\''")}'`; }
@@ -49,7 +64,16 @@ function locations(home: string) {
   };
 }
 
-async function probe(endpoint: string, codexHome: string): Promise<void> {
+export function codexDesktopRemoteEndpoint(home = os.homedir()): string {
+  return `unix://${locations(home).socket}`;
+}
+
+export function isCodexDesktopRemoteInstalled(home = os.homedir()): boolean {
+  const files = locations(home);
+  return fs.existsSync(files.metadata) && !fs.existsSync(files.disabled);
+}
+
+async function probe(endpoint: string, codexHome: string): Promise<DesktopRemoteProbeResult> {
   const client = await CodexAppServerClient.connect(endpoint, 2_000);
   try {
     const actualHome = client.serverInfo.codexHome;
@@ -58,6 +82,7 @@ async function probe(endpoint: string, codexHome: string): Promise<void> {
       throw new Error('Desktop 后端的 CODEX_HOME 与当前 Bridge 不一致，无法共享本地会话记录。');
     }
     await client.request('thread/loaded/list');
+    return { codexHome: actualHome, userAgent: client.serverInfo.userAgent };
   } finally { client.close(); }
 }
 
@@ -108,34 +133,87 @@ function backendEnvironment(env: NodeJS.ProcessEnv, codexHome: string): Record<s
   return result;
 }
 
-function installFiles(home: string, options: DesktopRemoteOptions, codexHome: string): Installation {
+function writeAtomic(root: string, targetPath: string, content: string, mode: number, prefix: string): void {
+  const stage = fs.mkdtempSync(path.join(root, prefix));
+  try {
+    const staged = path.join(stage, path.basename(targetPath));
+    fs.writeFileSync(staged, content, { mode });
+    fs.renameSync(staged, targetPath);
+  } finally { fs.rmSync(stage, { recursive: true, force: true }); }
+}
+
+function buildStartScript(files: ReturnType<typeof locations>, options: DesktopRemoteOptions, wsUrl: string): string {
+  const args = ['-c', 'features.code_mode_host=true'];
+  if (options.env.CODELARK_CODEX_BASE_URL) args.push('-c', `openai_base_url=${JSON.stringify(options.env.CODELARK_CODEX_BASE_URL)}`);
+  if (options.env.CODEX_API_KEY || options.env.OPENAI_API_KEY) args.push('-c', 'preferred_auth_method="apikey"');
+  args.push('app-server', '--listen', `unix://${files.socket}`);
+  const execDir = path.isAbsolute(options.executable) ? path.dirname(options.executable) : undefined;
+  const pathLine = execDir ? `PATH=${quote(execDir)}:"$PATH"\nexport PATH\n` : '';
+  return [
+    '#!/bin/sh', 'set -eu',
+    `test ! -f ${quote(files.disabled)} || exit 0`,
+    `. ${quote(files.snapshot)}`,
+    // Re-established each login; no dependency on the Bridge or its temporary snapshot.
+    `${pathLine}/bin/launchctl setenv ${DESKTOP_URL_ENV} ${quote(wsUrl)}`,
+    `exec ${[options.executable, ...args].map(quote).join(' ')}`, '',
+  ].join('\n');
+}
+
+function buildInstallation(codexHome: string, executable: string, codexVersion?: string): Installation {
+  return codexVersion ? { codexHome, executable, codexVersion } : { codexHome, executable };
+}
+
+function installFiles(home: string, options: DesktopRemoteOptions, codexHome: string, codexVersion?: string): Installation {
   const files = locations(home);
   if (fs.existsSync(files.metadata)) return JSON.parse(fs.readFileSync(files.metadata, 'utf8')) as Installation;
   // Rename publishes the complete private directory atomically, also across Bridge instances.
   fs.mkdirSync(path.dirname(files.root), { recursive: true });
   const stage = fs.mkdtempSync(`${files.root}-install-`);
   fs.chmodSync(stage, 0o700);
-  const installation: Installation = { codexHome, executable: options.executable };
-  const args = ['-c', 'features.code_mode_host=true'];
-  if (options.env.CODELARK_CODEX_BASE_URL) args.push('-c', `openai_base_url=${JSON.stringify(options.env.CODELARK_CODEX_BASE_URL)}`);
-  if (options.env.CODEX_API_KEY || options.env.OPENAI_API_KEY) args.push('-c', 'preferred_auth_method="apikey"');
-  args.push('app-server', '--listen', `unix://${files.socket}`);
+  const installation = buildInstallation(codexHome, options.executable, codexVersion);
+  const wsUrl = appServerWebSocketUrl(`unix://${files.socket}`);
   try {
     fs.writeFileSync(path.join(stage, 'installation.json'), JSON.stringify(installation), { mode: 0o600 });
     fs.writeFileSync(path.join(stage, 'environment.sh'), buildShellSnapshotContent('sh', backendEnvironment(options.env, codexHome)), { mode: 0o600 });
-    fs.writeFileSync(path.join(stage, 'start.sh'), [
-      '#!/bin/sh', 'set -eu',
-      `test ! -f ${quote(files.disabled)} || exit 0`,
-      `. ${quote(files.snapshot)}`,
-      // Re-established each login; no dependency on the Bridge or its temporary snapshot.
-      `/bin/launchctl setenv ${DESKTOP_URL_ENV} ${quote(appServerWebSocketUrl(`unix://${files.socket}`))}`,
-      `exec ${[options.executable, ...args].map(quote).join(' ')}`, '',
-    ].join('\n'), { mode: 0o700 });
+    fs.writeFileSync(path.join(stage, 'start.sh'), buildStartScript(files, options, wsUrl), { mode: 0o700 });
     try { fs.renameSync(stage, files.root); } catch (error) {
       if (!fs.existsSync(files.metadata)) throw error;
     }
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
   return JSON.parse(fs.readFileSync(files.metadata, 'utf8')) as Installation;
+}
+
+const remoteLocks = new Map<string, Promise<unknown>>();
+function withDesktopLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = remoteLocks.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(fn);
+  const tail = next.then(() => undefined, () => undefined);
+  remoteLocks.set(key, tail);
+  void tail.finally(() => {
+    if (remoteLocks.get(key) === tail) remoteLocks.delete(key);
+  });
+  return next;
+}
+
+function isUnavailableError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === 'ENOENT' || code === 'ECONNREFUSED';
+}
+
+async function restartLaunchAgent(
+  run: (file: string, args: string[]) => Promise<string>,
+  domain: string,
+  plist: string,
+): Promise<void> {
+  const target = `${domain}/${LABEL}`;
+  try {
+    await run('/bin/launchctl', ['kickstart', '-k', target]);
+  } catch {
+    try { await run('/bin/launchctl', ['bootout', target]); } catch { /* ignore */ }
+    try { await run('/bin/launchctl', ['bootstrap', domain, plist]); } catch (error) {
+      try { await run('/bin/launchctl', ['print', target]); } catch { throw error; }
+    }
+  }
 }
 
 function installPlist(home: string): void {
@@ -192,42 +270,129 @@ export async function prepareCodexDesktopRemote(options: DesktopRemoteOptions): 
   }
   const serverHelp = await run(options.executable, ['app-server', '--help']);
   if (!serverHelp.includes('unix://')) return;
-  const installation = installFiles(home, options, codexHome);
-  if (installation.codexHome !== codexHome) {
-    throw new Error('共享 app-server 使用另一份 CODEX_HOME；未覆盖已有 Desktop 会话环境。');
-  }
-  // Upgrade only our old URL spelling; retain the original backend executable and snapshot.
-  const startup = fs.readFileSync(files.script, 'utf8');
-  const oldAddress = quote(`ws+unix://${files.socket}:/`);
-  const newAddress = quote(appServerWebSocketUrl(ownEndpoint));
-  const updated = startup.replace(`/bin/launchctl setenv ${DESKTOP_URL_ENV} ${oldAddress}`,
-    `/bin/launchctl setenv ${DESKTOP_URL_ENV} ${newAddress}`);
-  if (updated !== startup) {
-    const stage = fs.mkdtempSync(path.join(files.root, 'startup-upgrade-'));
-    try {
-      const script = path.join(stage, 'start.sh');
-      fs.writeFileSync(script, updated, { mode: 0o700 });
-      fs.renameSync(script, files.script);
-    } finally { fs.rmSync(stage, { recursive: true, force: true }); }
-  }
-  installPlist(home);
-  const domain = `gui/${os.userInfo().uid}`;
-  try { await run('/bin/launchctl', ['print', `${domain}/${LABEL}`]); } catch {
-    try { await run('/bin/launchctl', ['bootstrap', domain, files.plist]); } catch (error) {
-      // A concurrent Bridge may have installed this same complete service.
-      try { await run('/bin/launchctl', ['print', `${domain}/${LABEL}`]); } catch { throw error; }
+
+  return withDesktopLock(files.root, async () => {
+    const installedVersion = parseCodexCliVersion(await run(options.executable, ['--version']).catch(() => ''));
+    const alreadyInstalled = fs.existsSync(files.metadata);
+    const installation = installFiles(home, options, codexHome, installedVersion);
+    if (installation.codexHome !== codexHome) {
+      throw new Error('共享 app-server 使用另一份 CODEX_HOME；未覆盖已有 Desktop 会话环境。');
     }
-  }
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    try { await check(ownEndpoint, codexHome); lastError = undefined; break; } catch (error) { lastError = error; }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  if (lastError) throw new Error(`共享 Codex app-server 未就绪；请查看 ${path.join(files.root, 'app-server.log')}。`, { cause: lastError });
-  const wsUrl = appServerWebSocketUrl(ownEndpoint);
-  await run('/bin/launchctl', ['setenv', DESKTOP_URL_ENV, wsUrl]);
-  if (await launchctlValue(run, DESKTOP_URL_ENV) !== wsUrl) throw new Error('macOS 未保存 Desktop app-server 地址。');
-  return { endpoint: ownEndpoint, managed: true, desktopEnvironmentChanged: desktopUrl !== wsUrl };
+    const wsUrl = appServerWebSocketUrl(ownEndpoint);
+    // Upgrade only our old URL spelling; retain the original backend executable and snapshot.
+    const startup = fs.readFileSync(files.script, 'utf8');
+    const oldAddress = quote(`ws+unix://${files.socket}:/`);
+    const updated = startup.replace(`/bin/launchctl setenv ${DESKTOP_URL_ENV} ${oldAddress}`,
+      `/bin/launchctl setenv ${DESKTOP_URL_ENV} ${quote(wsUrl)}`);
+    if (updated !== startup) {
+      writeAtomic(files.root, files.script, updated, 0o700, 'startup-upgrade-');
+    }
+    const syncFilesToCurrentExecutable = () => {
+      const nextInstallation = buildInstallation(codexHome, options.executable, installedVersion);
+      writeAtomic(files.root, files.metadata, JSON.stringify(nextInstallation), 0o600, 'metadata-upgrade-');
+      writeAtomic(files.root, files.script, buildStartScript(files, options, wsUrl), 0o700, 'startup-upgrade-');
+    };
+
+    const executableChanged = alreadyInstalled && installation.executable !== options.executable;
+    const recordedVersionMismatch = Boolean(
+      alreadyInstalled && installedVersion && installation.codexVersion && installation.codexVersion !== installedVersion,
+    );
+
+    installPlist(home);
+    const domain = `gui/${os.userInfo().uid}`;
+    let bootstrapped = false;
+    try { await run('/bin/launchctl', ['print', `${domain}/${LABEL}`]); } catch {
+      if (executableChanged || recordedVersionMismatch) syncFilesToCurrentExecutable();
+      try { await run('/bin/launchctl', ['bootstrap', domain, files.plist]); bootstrapped = true; } catch (error) {
+        // A concurrent Bridge may have installed this same complete service.
+        try { await run('/bin/launchctl', ['print', `${domain}/${LABEL}`]); } catch { throw error; }
+      }
+    }
+
+    let serverRestarted = false;
+    let deferredDueToActiveTurns = false;
+    let needsReadyPoll = bootstrapped;
+    let requireVersionMatch = false;
+
+    if (!bootstrapped) {
+      try {
+        const probeResult = await check(ownEndpoint, codexHome);
+        const runningVersion = parseCodexServerVersion(probeResult?.userAgent);
+        const staleVersion = Boolean(
+          installedVersion && (runningVersion ? runningVersion !== installedVersion : recordedVersionMismatch),
+        );
+        if (executableChanged || staleVersion) {
+          const active = options.hasActiveTurns
+            ? await options.hasActiveTurns(ownEndpoint)
+            : (!options.probe ? await hasActiveCodexServerTurns(ownEndpoint).catch(() => false) : false);
+          if (active) {
+            deferredDueToActiveTurns = true;
+            console.warn('[codex-desktop] 检测到 Codex CLI 已更新，但当前仍有活动轮次，暂缓重启共享 app-server。');
+          } else {
+            syncFilesToCurrentExecutable();
+            await restartLaunchAgent(run, domain, files.plist);
+            serverRestarted = true;
+            needsReadyPoll = true;
+            requireVersionMatch = Boolean(installedVersion && runningVersion);
+          }
+        } else if (installedVersion && installation.codexVersion !== installedVersion) {
+          writeAtomic(
+            files.root,
+            files.metadata,
+            JSON.stringify(buildInstallation(codexHome, options.executable, installedVersion)),
+            0o600,
+            'metadata-upgrade-',
+          );
+        }
+      } catch (error) {
+        needsReadyPoll = true;
+        if (isUnavailableError(error) && (executableChanged || recordedVersionMismatch)) {
+          syncFilesToCurrentExecutable();
+          await restartLaunchAgent(run, domain, files.plist);
+          serverRestarted = true;
+        }
+      }
+    }
+
+    if (needsReadyPoll) {
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+          const probeResult = await check(ownEndpoint, codexHome);
+          const runningVersion = parseCodexServerVersion(probeResult?.userAgent);
+          if (requireVersionMatch && runningVersion && runningVersion !== installedVersion) {
+            lastError = new Error(`共享 Codex app-server 仍在运行旧版本 ${runningVersion}，等待升级到 ${installedVersion}。`);
+          } else {
+            lastError = undefined;
+            break;
+          }
+        } catch (error) { lastError = error; }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      if (lastError) throw new Error(`共享 Codex app-server 未就绪；请查看 ${path.join(files.root, 'app-server.log')}。`, { cause: lastError });
+      if (!deferredDueToActiveTurns && installedVersion) {
+        const currentMeta = JSON.parse(fs.readFileSync(files.metadata, 'utf8')) as Installation;
+        if (currentMeta.executable !== options.executable || currentMeta.codexVersion !== installedVersion) {
+          writeAtomic(
+            files.root,
+            files.metadata,
+            JSON.stringify(buildInstallation(codexHome, options.executable, installedVersion)),
+            0o600,
+            'metadata-upgrade-',
+          );
+        }
+      }
+    }
+
+    await run('/bin/launchctl', ['setenv', DESKTOP_URL_ENV, wsUrl]);
+    if (await launchctlValue(run, DESKTOP_URL_ENV) !== wsUrl) throw new Error('macOS 未保存 Desktop app-server 地址。');
+    return {
+      endpoint: ownEndpoint,
+      managed: true,
+      desktopEnvironmentChanged: desktopUrl !== wsUrl,
+      ...(serverRestarted ? { serverRestarted: true } : {}),
+    };
+  });
 }
 
 export function codexDesktopRemoteNotice(remote: CodexDesktopRemote): string {

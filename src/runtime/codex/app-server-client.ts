@@ -82,6 +82,44 @@ export function appServerCliUrl(endpoint: string): string {
   return socket ? `unix://${socket}` : endpoint;
 }
 
+const SEMVER_PATTERN = '[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?';
+const CLI_VERSION_RE = new RegExp(`^(?:codex[^\\s]*\\s+)?v?(${SEMVER_PATTERN})$`);
+const SERVER_VERSION_RE = new RegExp(`^[^\\s/]+\\/v?(${SEMVER_PATTERN})(?:\\s|$)`);
+
+export function parseCodexCliVersion(output?: string): string | undefined {
+  const trimmed = output?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.match(CLI_VERSION_RE)?.[1];
+}
+
+export function parseCodexServerVersion(userAgent?: string): string | undefined {
+  const trimmed = userAgent?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.match(SERVER_VERSION_RE)?.[1];
+}
+
+export async function hasActiveCodexServerTurns(endpoint: string, connectTimeoutMs = 2_000): Promise<boolean> {
+  const client = await CodexAppServerClient.connect(endpoint, { connectTimeoutMs, requestTimeoutMs: 5_000 });
+  try {
+    const loaded = await client.request<{ data?: string[] }>('thread/loaded/list');
+    const threadIds = Array.isArray(loaded?.data) ? loaded.data : [];
+    for (const threadId of threadIds) {
+      try {
+        const read = await client.request<{ thread?: { status?: { type?: string } } }>('thread/read', {
+          threadId,
+          includeTurns: false,
+        });
+        if (read?.thread?.status?.type === 'active') return true;
+      } catch {
+        // Ignore single thread read failures (e.g. thread closed concurrently).
+      }
+    }
+    return false;
+  } finally {
+    client.close();
+  }
+}
+
 /** A connection owns subscriptions, never the server process or its thread writer locks. */
 export class CodexAppServerClient {
   serverInfo: { codexHome?: string; userAgent?: string } = {};

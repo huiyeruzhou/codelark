@@ -127,6 +127,13 @@ export class CodexAppServerLifecycle {
     if (!state) return { threadId, attached: false, connection: 'disconnected', activity: 'unknown', requests: [] };
     return { ...state, requests: [...state.requests] };
   }
+  hasActiveTurns(): boolean {
+    for (const state of this.threads.values()) {
+      if (state.snapshot.submission || state.snapshot.turnId) return true;
+      if (state.snapshot.activity === 'active' || state.snapshot.activity === 'waiting') return true;
+    }
+    return false;
+  }
   item(threadId: string, turnId: string, itemId: string): AppServerItem | undefined {
     const item = this.threads.get(threadId)?.items.get(`${turnId}:${itemId}`);
     return item ? structuredClone(item) : undefined;

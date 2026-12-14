@@ -6,7 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { CODELARK_HOME } from '../../configuration/paths.js';
-import { CodexAppServerClient, isCodexActiveWriterError, isCodexServerDrainingError } from './app-server-client.js';
+import {
+  CodexAppServerClient,
+  hasActiveCodexServerTurns,
+  isCodexActiveWriterError,
+  isCodexServerDrainingError,
+  parseCodexCliVersion,
+  parseCodexServerVersion,
+} from './app-server-client.js';
 
 const execFileAsync = promisify(execFile);
 function canonical(value: string): string {
@@ -73,6 +80,7 @@ export function localAppServerInvocation(executable: string, platform = process.
 
 interface OwnedBackend {
   child: ChildProcess;
+  executable: string;
   status: CodexLocalAppServerStatus;
   exited: Promise<void>;
   stop?: Promise<void>;
@@ -125,14 +133,30 @@ function unavailable(error: unknown): boolean {
   return ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException)?.code || '');
 }
 
-async function probe(endpoint: string, codexHome: string): Promise<void> {
+async function probe(endpoint: string, codexHome: string): Promise<{ codexHome: string; userAgent?: string }> {
   const client = await CodexAppServerClient.connect(endpoint, { connectTimeoutMs: 2_000 });
   try {
     if (!client.serverInfo.codexHome || canonical(client.serverInfo.codexHome) !== canonical(codexHome)) {
       throw new Error('本地 app-server 地址已被另一份 CODEX_HOME 使用，未启动或接管后端。');
     }
     await client.request('thread/loaded/list');
+    return { codexHome: client.serverInfo.codexHome, userAgent: client.serverInfo.userAgent };
   } finally { client.close(); }
+}
+
+async function readCodexCliVersion(
+  invocation: { command: string; args: string[] },
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  try {
+    const result = await execFileAsync(invocation.command, [...invocation.args, '--version'], {
+      cwd, env, timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true,
+    });
+    return parseCodexCliVersion(result.stdout);
+  } catch {
+    return undefined;
+  }
 }
 
 function privateSocketDirectory(endpoint: string): string | undefined {
@@ -359,14 +383,38 @@ export function prepareCodexLocalAppServer(options: {
     if (previous?.stop || (previous && (previous.child.exitCode !== null || previous.child.signalCode !== null))) await previous.exited;
     assertCurrent();
     const socket = privateSocketDirectory(endpoint);
-    try { await probe(endpoint, codexHome); assertCurrent(); return reused(); }
-    catch (error) { if (!unavailable(error)) throw error; }
-    if (previous) {
+    let activeOwned = previous && !previous.stop && previous.child.exitCode === null && previous.child.signalCode === null
+      ? previous : undefined;
+    try {
+      const probeResult = await probe(endpoint, codexHome);
+      assertCurrent();
+      const runningVersion = parseCodexServerVersion(probeResult.userAgent);
+      const executableChanged = Boolean(activeOwned && activeOwned.executable !== options.executable);
+      let versionMismatch = false;
+      if (runningVersion) {
+        const installedVersion = await readCodexCliVersion(localAppServerInvocation(options.executable), serviceCwd, options.env);
+        assertCurrent();
+        versionMismatch = Boolean(installedVersion && runningVersion !== installedVersion);
+      }
+      if ((executableChanged || versionMismatch) && !await hasActiveCodexServerTurns(endpoint).catch(() => false)) {
+        assertCurrent();
+        if (activeOwned) {
+          await stopOwned(activeOwned, 1_500);
+          activeOwned = undefined;
+        } else {
+          await terminateOrphanPrivateAppServer(endpoint, 1_500);
+        }
+        assertCurrent();
+      } else {
+        return reused();
+      }
+    } catch (error) { if (!unavailable(error)) throw error; }
+    if (activeOwned) {
       // Socket close can arrive before ChildProcess.exit. Wait for that known
       // child and its inode cleanup; never launch a second writer beside it.
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([previous.exited, new Promise<never>((_, reject) => {
+        await Promise.race([activeOwned.exited, new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('自有 app-server 不可连接且尚未退出，未启动第二个后端。')), 5_000);
         })]);
       } finally { clearTimeout(timer); }
@@ -418,7 +466,7 @@ export function prepareCodexLocalAppServer(options: {
     let failure: Error | undefined;
     let stderr = '';
     child.stderr!.on('data', (data: Buffer) => { stderr = (stderr + data.toString()).slice(-8_000); });
-    const backend: OwnedBackend = { child, status, exited: new Promise<void>((resolve) => {
+    const backend: OwnedBackend = { child, executable: options.executable, status, exited: new Promise<void>((resolve) => {
       child.once('exit', (code, signal) => {
         status.state = backend.stop || code === 0 ? 'stopped' : 'failed';
         status.updatedAt = new Date().toISOString();

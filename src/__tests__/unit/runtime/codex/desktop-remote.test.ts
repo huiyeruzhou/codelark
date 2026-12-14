@@ -6,8 +6,19 @@ import { execFileSync } from 'node:child_process';
 import { test, describe, type TestContext } from 'node:test';
 import { WebSocketServer } from 'ws';
 
-import { prepareCodexDesktopRemote, codexDesktopRemoteNotice, disableCodexDesktopRemote } from '../../../../runtime/codex/desktop-remote.js';
-import { appServerWebSocketUrl, appServerCliUrl } from '../../../../runtime/codex/app-server-client.js';
+import {
+  prepareCodexDesktopRemote,
+  codexDesktopRemoteNotice,
+  disableCodexDesktopRemote,
+  type DesktopRemoteOptions,
+} from '../../../../runtime/codex/desktop-remote.js';
+import {
+  appServerWebSocketUrl,
+  appServerCliUrl,
+  parseCodexCliVersion,
+  parseCodexServerVersion,
+  hasActiveCodexServerTurns,
+} from '../../../../runtime/codex/app-server-client.js';
 
 function fixture(t: TestContext) {
   const home = fs.mkdtempSync('/tmp/clk-d-');
@@ -37,7 +48,11 @@ function fixture(t: TestContext) {
     HOME: home, CODEX_HOME: path.join(home, '.codex'), PATH: '/usr/bin:/bin',
     OPENAI_API_KEY: 'fixture-only-key', CODELARK_CHAT_ID: 'must-not-be-shared', TMUX: 'must-not-be-shared',
   };
-  const options = { home, env, platform: 'darwin' as const, executable: "/Applications/My ' Codex/bin/codex", run,
+  const options: DesktopRemoteOptions & {
+    home: string;
+    env: typeof env;
+    run: NonNullable<DesktopRemoteOptions['run']>;
+  } = { home, env, platform: 'darwin' as const, executable: "/Applications/My ' Codex/bin/codex", run,
     probe: async (url: string) => { probes.push(url); } };
   return { home, info, calls, launchEnv, probes, options, root: path.join(home, '.codelark/codex-desktop') };
 }
@@ -202,6 +217,163 @@ test('disable preserves an independently configured Desktop endpoint', async (t)
   f.launchEnv.set('CODEX_APP_SERVER_WS_URL', 'ws://localhost:4321');
   await disableCodexDesktopRemote(f.options);
   assert.equal(f.launchEnv.get('CODEX_APP_SERVER_WS_URL'), 'ws://localhost:4321');
+});
+
+test('version parsers and active turn inspection handle real Codex formats', async (t) => {
+  assert.equal(parseCodexCliVersion('codex-cli 0.177.4\n'), '0.177.4');
+  assert.equal(parseCodexCliVersion('0.163.0-alpha.2'), '0.163.0-alpha.2');
+  assert.equal(parseCodexCliVersion('--remote unix://'), undefined);
+  assert.equal(parseCodexServerVersion('codex-tui/0.177.4 (Mac OS 26.5.1; arm64) (codelark; 0.6.0)'), '0.177.4');
+  assert.equal(parseCodexServerVersion('codelark/0.163.0'), '0.163.0');
+  assert.equal(parseCodexServerVersion(undefined), undefined);
+
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  t.after(async () => {
+    for (const socket of server.clients) socket.terminate();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  let threadStatus = 'idle';
+  server.on('connection', (socket) => socket.on('message', (data) => {
+    const message = JSON.parse(String(data));
+    if (message.method === 'initialize') socket.send(JSON.stringify({ id: message.id, result: { codexHome: '/tmp/home', userAgent: 'codex-tui/0.177.4' } }));
+    else if (message.method === 'thread/loaded/list') socket.send(JSON.stringify({ id: message.id, result: { data: ['thread-1'] } }));
+    else if (message.method === 'thread/read') socket.send(JSON.stringify({ id: message.id, result: { thread: { id: 'thread-1', status: { type: threadStatus } } } }));
+  }));
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const endpoint = `ws://127.0.0.1:${address.port}`;
+  assert.equal(await hasActiveCodexServerTurns(endpoint), false);
+  threadStatus = 'active';
+  assert.equal(await hasActiveCodexServerTurns(endpoint), true);
+});
+
+test('automatically restarts managed Desktop backend when CLI upgrades in-place while preserving snapshot', async (t) => {
+  const f = fixture(t);
+  let diskVersion = '0.163.0';
+  let serverVersion = '0.163.0';
+  let probePollsAfterKickstart = 0;
+  const baseRun = f.options.run;
+  f.options.run = async (file, args) => {
+    if (file === f.options.executable && args.includes('--version')) {
+      f.calls.push([file, args]);
+      return `codex-cli ${diskVersion}`;
+    }
+    if (file.endsWith('/launchctl') && args[0] === 'kickstart') {
+      f.calls.push([file, args]);
+      probePollsAfterKickstart = 0;
+      return '';
+    }
+    return baseRun(file, args);
+  };
+  f.options.probe = async (url) => {
+    f.probes.push(url);
+    if (diskVersion === '0.177.4' && serverVersion === '0.163.0' && f.calls.some(([, a]) => a[0] === 'kickstart')) {
+      probePollsAfterKickstart += 1;
+      if (probePollsAfterKickstart >= 2) serverVersion = '0.177.4';
+    }
+    return { userAgent: `codex-tui/${serverVersion} (Mac OS; arm64)` };
+  };
+
+  const first = await prepareCodexDesktopRemote(f.options);
+  assert.equal(first?.managed, true);
+  assert.equal(first?.serverRestarted, undefined);
+  const snapshotBefore = fs.readFileSync(path.join(f.root, 'environment.sh'), 'utf8');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.163.0');
+
+  diskVersion = '0.177.4';
+  f.calls.length = 0;
+  const upgraded = await prepareCodexDesktopRemote(f.options);
+  assert.equal(upgraded?.serverRestarted, true);
+  assert.equal(serverVersion, '0.177.4');
+  assert.equal(f.calls.filter(([, a]) => a[0] === 'kickstart' && a[1] === '-k').length, 1);
+  assert.equal(fs.readFileSync(path.join(f.root, 'environment.sh'), 'utf8'), snapshotBefore);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.177.4');
+
+  f.calls.length = 0;
+  const steady = await prepareCodexDesktopRemote(f.options);
+  assert.equal(steady?.serverRestarted, undefined);
+  assert(!f.calls.some(([, a]) => ['kickstart', 'bootout', 'bootstrap'].includes(a[0]!)));
+});
+
+test('detects stale legacy installation without codexVersion and updates changed executable paths', async (t) => {
+  const f = fixture(t);
+  let diskVersion = '0.163.0';
+  let serverVersion = '0.163.0';
+  const baseRun = f.options.run;
+  f.options.run = async (file, args) => {
+    if (args.includes('--version')) {
+      f.calls.push([file, args]);
+      return `codex-cli ${diskVersion}`;
+    }
+    if (file.endsWith('/launchctl') && args[0] === 'kickstart') {
+      f.calls.push([file, args]);
+      serverVersion = diskVersion;
+      return '';
+    }
+    return baseRun(file, args);
+  };
+  f.options.probe = async (url) => {
+    f.probes.push(url);
+    return { userAgent: `codex-tui/${serverVersion}` };
+  };
+
+  await prepareCodexDesktopRemote(f.options);
+  // Strip codexVersion to mimic an older pre-fix installation.json on disk.
+  const metaPath = path.join(f.root, 'installation.json');
+  const legacyMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  delete legacyMeta.codexVersion;
+  fs.writeFileSync(metaPath, JSON.stringify(legacyMeta));
+
+  diskVersion = '0.177.4';
+  const legacyUpgrade = await prepareCodexDesktopRemote(f.options);
+  assert.equal(legacyUpgrade?.serverRestarted, true);
+  assert.equal(JSON.parse(fs.readFileSync(metaPath, 'utf8')).codexVersion, '0.177.4');
+
+  // Switching executable path (e.g. nvm Node version change) updates start.sh and restarts.
+  const nextExecutable = path.join(f.home, 'nvm/v24.12.0/bin/codex');
+  f.calls.length = 0;
+  const pathSwitched = await prepareCodexDesktopRemote({ ...f.options, executable: nextExecutable });
+  assert.equal(pathSwitched?.serverRestarted, true);
+  assert.equal(JSON.parse(fs.readFileSync(metaPath, 'utf8')).executable, nextExecutable);
+  const startSh = fs.readFileSync(path.join(f.root, 'start.sh'), 'utf8');
+  assert(startSh.includes(nextExecutable));
+  assert(startSh.includes(path.dirname(nextExecutable)));
+  execFileSync('/bin/sh', ['-n', path.join(f.root, 'start.sh')]);
+});
+
+test('defers managed Desktop restart while an active turn is running, then upgrades once idle', async (t) => {
+  const f = fixture(t);
+  let diskVersion = '0.163.0';
+  let serverVersion = '0.163.0';
+  let active = false;
+  const baseRun = f.options.run;
+  f.options.run = async (file, args) => {
+    if (args.includes('--version')) return `codex-cli ${diskVersion}`;
+    if (file.endsWith('/launchctl') && args[0] === 'kickstart') {
+      f.calls.push([file, args]);
+      serverVersion = diskVersion;
+      return '';
+    }
+    return baseRun(file, args);
+  };
+  f.options.probe = async () => ({ userAgent: `codex-tui/${serverVersion}` });
+  f.options.hasActiveTurns = async () => active;
+
+  await prepareCodexDesktopRemote(f.options);
+  diskVersion = '0.177.4';
+  active = true;
+  f.calls.length = 0;
+  const deferred = await prepareCodexDesktopRemote(f.options);
+  assert.equal(deferred?.serverRestarted, undefined);
+  assert(!f.calls.some(([, a]) => ['kickstart', 'bootout'].includes(a[0]!)));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.163.0');
+
+  active = false;
+  const completed = await prepareCodexDesktopRemote(f.options);
+  assert.equal(completed?.serverRestarted, true);
+  assert.equal(serverVersion, '0.177.4');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'installation.json'), 'utf8')).codexVersion, '0.177.4');
 });
 
 });

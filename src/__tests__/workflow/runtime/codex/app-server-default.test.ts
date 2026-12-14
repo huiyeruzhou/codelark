@@ -576,3 +576,68 @@ process.kill(process.pid, 'SIGKILL');`;
     assert.equal(resumed.thread.id, original.thread.id);
   } finally { freshClient.close(); }
 });
+
+test('prepareCodexLocalAppServer auto-restarts idle private backend on CLI version upgrade and defers while active', { skip: process.platform === 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codelark-local-upgrade-'));
+  const executable = path.join(root, 'codex.mjs');
+  const versionFile = path.join(root, 'version.txt');
+  const activeFlag = path.join(root, 'active.flag');
+  fs.writeFileSync(versionFile, '0.163.0');
+  const source = `import fs from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+const { WebSocketServer } = createRequire(import.meta.url)(${JSON.stringify(createRequire(import.meta.url).resolve('ws'))});
+const args = process.argv.slice(2);
+const bootedVersion = fs.readFileSync(${JSON.stringify(versionFile)}, 'utf8').trim();
+if (args.includes('--version')) {
+  console.log('codex-cli ' + bootedVersion);
+  process.exit(0);
+}
+if (args.includes('--help')) {
+  console.log('Usage: codex app-server [OPTIONS]\\n  --listen <URL>');
+  process.exit(0);
+}
+const endpoint = args[args.indexOf('--listen') + 1];
+const server = http.createServer();
+const wss = new WebSocketServer({ server });
+wss.on('connection', (socket) => socket.on('message', (data) => {
+  const m = JSON.parse(String(data));
+  if (m.id === undefined) return;
+  const reply = (result) => socket.send(JSON.stringify({ id: m.id, result }));
+  if (m.method === 'initialize') reply({ codexHome: process.env.CODEX_HOME, userAgent: 'codex-tui/' + bootedVersion });
+  else if (m.method === 'thread/loaded/list') reply({ data: fs.existsSync(${JSON.stringify(activeFlag)}) ? ['thread-active'] : [] });
+  else if (m.method === 'thread/read') reply({ thread: { id: m.params.threadId, status: { type: fs.existsSync(${JSON.stringify(activeFlag)}) ? 'active' : 'idle' } } });
+  else reply({});
+}));
+server.listen(endpoint.slice(7));
+process.on('SIGTERM', () => { for (const s of wss.clients) s.terminate(); server.close(() => process.exit(0)); });
+`;
+  fs.writeFileSync(executable, source);
+  const env: NodeJS.ProcessEnv = { ...process.env, CODELARK_CODEX_DESKTOP_REMOTE: '0', CODELARK_CODEX_CLI_PATH: executable };
+  const endpoint = codexLocalAppServerEndpoint(root);
+  t.after(async () => {
+    await closeCodexAppServerSessions();
+    if (endpoint.startsWith('unix://')) fs.rmSync(path.dirname(endpoint.slice(7)), { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await prepareCodexLocalAppServer({ executable, env, codelarkHome: root });
+  const initialPid = getCodexLocalAppServerStatuses().find((s) => s.endpoint === endpoint)?.pid;
+  assert(initialPid);
+
+  // Upgrade CLI version on disk while a thread is active -> defer restart.
+  fs.writeFileSync(versionFile, '0.177.4');
+  fs.writeFileSync(activeFlag, '1');
+  await prepareCodexLocalAppServer({ executable, env, codelarkHome: root });
+  assert.equal(getCodexLocalAppServerStatuses().find((s) => s.endpoint === endpoint)?.pid, initialPid);
+
+  // Once idle, prepareCodexLocalAppServer restarts with the upgraded CLI version.
+  fs.unlinkSync(activeFlag);
+  await prepareCodexLocalAppServer({ executable, env, codelarkHome: root });
+  const upgradedPid = getCodexLocalAppServerStatuses().find((s) => s.endpoint === endpoint)?.pid;
+  assert(upgradedPid && upgradedPid !== initialPid);
+  const client = await CodexAppServerClient.connect(endpoint);
+  try {
+    assert.equal(client.serverInfo.userAgent, 'codex-tui/0.177.4');
+  } finally { client.close(); }
+});
