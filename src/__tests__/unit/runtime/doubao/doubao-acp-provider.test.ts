@@ -2,6 +2,9 @@ import '../../../setup/test-setup.js';
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
   DOUBAO_ACP_REQUEST_TIMEOUT_MS,
@@ -15,6 +18,10 @@ import {
   restartDoubaoAcpSession,
 } from '../../../../runtime/doubao/acp-provider.js';
 import type { AcpConnection, AcpMessage } from '../../../../runtime/acp/client.js';
+import {
+  findBrokenDoubaoSharedProcesses,
+  reclaimBrokenDoubaoSharedProcesses,
+} from '../../../../runtime/doubao/service-recovery.js';
 import {
   parseDoubaoModelListOutput,
   resolveDoubaoModelChoice,
@@ -872,5 +879,190 @@ describe('Doubao models and session-index parsers', () => {
     assert.equal(getCachedDoubaoSessions().length, 2);
     assert.equal(findCachedDoubaoSessionById('db-1', '/tmp/a')?.title, 'First');
     assert.equal(findCachedDoubaoSessionById('nonexistent'), null);
+  });
+});
+
+describe('Doubao shared service recovery', () => {
+  it('detects and reclaims doubao service/crashpad processes whose /tmp socket dir was deleted', async () => {
+    const procRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-doubao-proc-'));
+    try {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+      const makeProc = (pid: number, argv: string[], fds: Record<string, string>) => {
+        const dir = path.join(procRoot, String(pid));
+        fs.mkdirSync(path.join(dir, 'fd'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'cmdline'), `${argv.join('\0')}\0`);
+        for (const [fd, target] of Object.entries(fds)) {
+          fs.symlinkSync(target, path.join(dir, 'fd', fd));
+        }
+      };
+
+      // Broken service & crashpad-handler holding deleted /tmp/c71c-<uid>
+      makeProc(41001, ['/home/u/.codelark/runtime/doubao-acp/abc/doubao', '--type=service'], {
+        '16': `/tmp/c71c-${uid} (deleted)`,
+      });
+      makeProc(41002, ['/home/u/.codelark/runtime/doubao-acp/abc/doubao', '--type=crashpad-handler'], {
+        '14': `/tmp/c71c-${uid} (deleted)`,
+      });
+      // Healthy service whose socket dir still exists on disk
+      makeProc(41003, ['/usr/bin/doubao', '--type=service'], {
+        '16': `/tmp/dcli-${uid} (deleted)`,
+      });
+      // Unrelated process
+      makeProc(41004, ['/usr/bin/node', 'daemon.mjs'], {
+        '16': `/tmp/c71c-${uid} (deleted)`,
+      });
+
+      const found = findBrokenDoubaoSharedProcesses({
+        platform: 'linux',
+        procRoot,
+        getuid: () => uid,
+        existsSync: (target) => target === `/tmp/dcli-${uid}`,
+      });
+      assert.deepEqual(
+        found.map((entry) => ({ pid: entry.pid, role: entry.role, deletedSocketDirs: entry.deletedSocketDirs })),
+        [
+          { pid: 41001, role: 'service', deletedSocketDirs: [`/tmp/c71c-${uid}`] },
+          { pid: 41002, role: 'crashpad-handler', deletedSocketDirs: [`/tmp/c71c-${uid}`] },
+        ],
+      );
+
+      const alive = new Set([41001, 41002]);
+      const signals: Array<{ pid: number; signal: string | number }> = [];
+      const reclaimed = await reclaimBrokenDoubaoSharedProcesses({
+        platform: 'linux',
+        procRoot,
+        getuid: () => uid,
+        existsSync: (target) => target === `/tmp/dcli-${uid}`,
+        sleep: async () => {},
+        kill: (pid, signal) => {
+          signals.push({ pid, signal });
+          if (signal === 0) {
+            if (!alive.has(pid)) {
+              const err = new Error('ESRCH') as NodeJS.ErrnoException;
+              err.code = 'ESRCH';
+              throw err;
+            }
+            return;
+          }
+          if (signal === 'SIGTERM' && pid === 41001) {
+            alive.delete(41001);
+          }
+          if (signal === 'SIGKILL') {
+            alive.delete(pid);
+          }
+        },
+      });
+      assert.equal(reclaimed.length, 2);
+      assert.equal(alive.size, 0);
+      assert.ok(signals.some((s) => s.pid === 41001 && s.signal === 'SIGTERM'));
+      assert.ok(signals.some((s) => s.pid === 41002 && s.signal === 'SIGKILL'));
+    } finally {
+      fs.rmSync(procRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('retries hosted Doubao ensureSession after exit code=3 and completes once recovered', async () => {
+    let ensureCalls = 0;
+    let reclaimCalls = 0;
+    const turnListeners = new Map<string, Set<(evt: any) => void>>();
+    const emitTurnEvent = (turnId: string, evt: any) => {
+      for (const listener of turnListeners.get(turnId) || []) {
+        listener(evt);
+      }
+    };
+    const hostClient = {
+      ensureSession: async () => {
+        ensureCalls += 1;
+        if (ensureCalls === 1) {
+          throw new Error('Doubao ACP 进程已退出（code=3, signal=none）。');
+        }
+        return {
+          reused: false,
+          session: {
+            sessionKey: 'doubao:retry-code3',
+            runtime: 'doubao' as const,
+            bridgeSessionId: 'retry-code3',
+            nativeSessionId: 'native-db-ok',
+            cwd: '/tmp/db',
+            state: 'ready' as const,
+            connected: true,
+            configOptions: [],
+            modes: { currentModeId: 'default' },
+          },
+        };
+      },
+      closeSession: async () => ({ closed: true }),
+      startTurn: async () => ({
+        turn: {
+          turnId: 'turn-1',
+          sessionKey: 'doubao:retry-code3',
+          runtime: 'doubao' as const,
+          bridgeSessionId: 'retry-code3',
+          nativeSessionId: 'native-db-ok',
+          status: 'running' as const,
+          startedAt: Date.now(),
+          lastSeq: 0,
+          lastEventAt: Date.now(),
+          meta: { runtime: 'doubao' as const, bridgeSessionId: 'retry-code3' },
+          pendingRequests: [],
+        },
+      }),
+      subscribeTurn: async () => {
+        queueMicrotask(() => {
+          emitTurnEvent('turn-1', {
+            seq: 1,
+            timestamp: Date.now(),
+            kind: 'turn_end',
+            status: 'completed',
+            stopReason: 'end_turn',
+            nativeSessionId: 'native-db-ok',
+          });
+        });
+        return {
+          turn: {
+            turnId: 'turn-1',
+            sessionKey: 'doubao:retry-code3',
+            runtime: 'doubao' as const,
+            bridgeSessionId: 'retry-code3',
+            nativeSessionId: 'native-db-ok',
+            status: 'completed' as const,
+            stopReason: 'end_turn',
+            startedAt: Date.now(),
+            endedAt: Date.now(),
+            lastSeq: 1,
+            lastEventAt: Date.now(),
+            meta: { runtime: 'doubao' as const, bridgeSessionId: 'retry-code3' },
+            pendingRequests: [],
+          },
+        };
+      },
+      unsubscribeTurn: async () => ({ ok: true }),
+      onTurnEvent: (turnId: string, listener: (evt: any) => void) => {
+        const set = turnListeners.get(turnId) || new Set();
+        set.add(listener);
+        turnListeners.set(turnId, set);
+        return () => { set.delete(listener); };
+      },
+      onDisconnect: () => () => {},
+      ackTurn: async () => ({ ok: true }),
+    } as any;
+
+    const provider = new DoubaoAcpProvider(undefined, {
+      hostClient,
+      useHost: true,
+      retryDelayMs: 0,
+      reclaimBrokenSharedProcesses: async () => {
+        reclaimCalls += 1;
+        return [];
+      },
+    });
+    const events = await collect(provider.streamChat({
+      sessionId: 'retry-code3',
+      prompt: 'hi',
+      workingDirectory: '/tmp/db',
+    }));
+    assert.equal(ensureCalls, 2);
+    assert.equal(reclaimCalls, 2);
+    assert.equal(events.find((e) => e.type === 'result')?.data.outcome, 'completed');
   });
 });

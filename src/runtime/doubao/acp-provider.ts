@@ -24,6 +24,7 @@ import {
 import { consumeHostedAcpTurn } from '../acp/hosted-session.js';
 import { resolveDoubaoExecutable } from './models.js';
 import { doubaoAcpSteeringOptions } from './acp-steering-patch.js';
+import { reclaimBrokenDoubaoSharedProcesses } from './service-recovery.js';
 import { formatUserPromptForDisplay } from '../../shared/user-prompt-display.js';
 
 export type DoubaoAcpModeId = 'default' | 'plan' | 'bypass_permissions';
@@ -39,6 +40,7 @@ export interface DoubaoAcpProviderOptions {
   requestTimeoutMs?: number;
   cancelTimeoutMs?: number;
   retryDelayMs?: number;
+  reclaimBrokenSharedProcesses?: () => Promise<unknown>;
 }
 
 function shouldUseDoubaoAcpHost(options: DoubaoAcpProviderOptions): boolean {
@@ -93,8 +95,8 @@ function errorMessage(error: unknown): string {
   if (/getDeviceInfo did not respond within/iu.test(raw)) {
     return `${raw}（豆包本地共享服务响应超时，可重试或发送 \`/p acp\` 重启拉起）`;
   }
-  if (/请求超时：initialize/u.test(raw)) {
-    return `${raw}（豆包冷启动或旧版共享服务 \`doubao --type=service\` 仍占用控制锁时可能超时；请在空闲后清理旧私有 service 再重试或发送 \`/p acp\`）`;
+  if (/请求超时：initialize|进程已退出（code=3\b/u.test(raw)) {
+    return `${raw}（豆包冷启动或旧版共享服务 \`doubao --type=service\` 的 /tmp socket 目录失效且仍占用控制锁时可能失败；请在空闲后清理异常共享服务再重试或发送 \`/p acp\`）`;
   }
   return raw;
 }
@@ -160,19 +162,22 @@ export function buildDoubaoHostSessionEnsureParams(params: {
 
 function retryableEnsureSessionError(error: unknown): boolean {
   const raw = error instanceof Error ? error.message : String(error);
-  return /getDeviceInfo did not respond within|与共享服务断开|ServiceIPC|econnreset|etimedout/iu.test(raw);
+  return /getDeviceInfo did not respond within|与共享服务断开|ServiceIPC|econnreset|etimedout|进程已退出（code=3\b|请求超时：initialize/iu.test(raw);
 }
 
 async function ensureDoubaoHostSessionWithRetry(
   host: AcpHostClient,
   params: Parameters<AcpHostClient['ensureSession']>[0],
   retryDelayMs = 600,
+  reclaimBrokenSharedProcessesFn: () => Promise<unknown> = reclaimBrokenDoubaoSharedProcesses,
 ): Promise<Awaited<ReturnType<AcpHostClient['ensureSession']>>> {
+  await reclaimBrokenSharedProcessesFn().catch(() => {});
   try {
     return await host.ensureSession(params);
   } catch (error) {
     if (!retryableEnsureSessionError(error)) throw error;
     await host.closeSession(params.sessionKey).catch(() => {});
+    await reclaimBrokenSharedProcessesFn().catch(() => {});
     if (retryDelayMs > 0) {
       await new Promise(resolve => setTimeout(resolve, retryDelayMs));
     }
@@ -516,6 +521,9 @@ async function prepareSession(params: StreamChatParams, options: DoubaoAcpProvid
   };
   sessions.set(params.sessionId, session);
   session.ready = (async () => {
+    if (!options.clientFactory) {
+      await (options.reclaimBrokenSharedProcesses || reclaimBrokenDoubaoSharedProcesses)().catch(() => {});
+    }
     const launchArgs = [
       'acp', 'serve',
       '-C', cwd,
@@ -1162,7 +1170,7 @@ export class DoubaoAcpProvider implements LLMProvider {
               env: options.env,
               requestTimeoutMs: options.requestTimeoutMs,
               resetFingerprint: clearedModelOverride || clearedEffortOverride,
-            }), options.retryDelayMs ?? 600);
+            }), options.retryDelayMs ?? 600, options.reclaimBrokenSharedProcesses ?? (options.hostClient ? async () => [] : reclaimBrokenDoubaoSharedProcesses));
             if (clearedModelOverride) hostedDoubaoAppliedModel.delete(params.sessionId);
             if (clearedEffortOverride) hostedDoubaoAppliedEffort.delete(params.sessionId);
 
