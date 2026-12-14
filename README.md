@@ -8,7 +8,7 @@
 
 - 代码仓库：[GitHub](https://github.com/huiyeruzhou/codelark)
 - 文档站：[使用文档](https://huiyeruzhou.github.io/site/codelark/)
-- 当前 npm 版本：`codelark@0.6.0`
+- 当前项目版本：`codelark@0.7.0` · [npm 最新版](https://www.npmjs.com/package/codelark)
 
 ## 核心能力
 
@@ -96,6 +96,14 @@ npx --yes --package=npm@11.6.2 -c 'codelark_pkg=$(npm pack "git+https://github.c
 ```
 
 命令临时使用 npm 11.6.2，在当前目录生成源码构建包后全局安装；不会替换系统 npm。先打包可以避免 Git 依赖准备阶段继承全局安装配置的问题，也兼容系统 npm 12 默认禁止直接安装 Git 来源的行为。
+
+## v0.7.0
+
+新增豆包 CLI 和 Google Antigravity CLI，发送 `/runtime doubao` 或 `/runtime agy` 即可切换。其他支持 ACP 的工具可以通过 `/acp` 或 Web 工作台注册，再用 `/runtime <id>` 切换。[接入指南](docs/guide/acp-agents.md)
+
+Cursor 支持中途补充指令、`//compact` 压缩上下文和 `//goal` 按目标续跑。用 `/loop` 可以在每轮结束后继续任务，`/loop-until` 可设置截止时间。[完整更新日志](docs/guide/release-notes.md)
+
+升级提示卡和完成卡新增「本次更新」。从旧版一键升级到 `0.7.0` 时，重启后的完成卡会先显示摘要；以后的升级提示卡也会展示新版亮点。
 
 ## v0.6.0
 

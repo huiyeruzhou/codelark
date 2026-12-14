@@ -80,7 +80,7 @@ export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbe
     client = await (input.clientFactory ? input.clientFactory(clientOptions) : AcpClient.start(clientOptions));
     const initialized = await client.request<Record<string, unknown>>('initialize', {
       protocolVersion: 1,
-      clientInfo: { name: 'codelark', version: '0.6.0' },
+      clientInfo: { name: 'codelark', version: '0.7.0' },
     });
     const capabilities = normalizeAcpCapabilities(initialized);
     const rawInfo = asRecord(initialized.agentInfo);

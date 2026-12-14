@@ -189,7 +189,7 @@ export async function listGenericAcpSessions(
     client = await (options.clientFactory ? options.clientFactory(clientOpts) : AcpClient.start(clientOpts));
     await client.request('initialize', {
       protocolVersion: 1,
-      clientInfo: { name: 'codelark', version: '0.6.0' },
+      clientInfo: { name: 'codelark', version: '0.7.0' },
     }, timeoutMs);
     if (agent.authenticateMethodId) {
       await client.request('authenticate', { methodId: agent.authenticateMethodId }, timeoutMs).catch(() => {});

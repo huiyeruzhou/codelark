@@ -100,7 +100,7 @@ export class GenericAcpPlugin implements AcpRuntimePlugin {
       },
       initializeParams: {
         protocolVersion: 1,
-        clientInfo: { name: 'codelark', version: '0.6.0' },
+        clientInfo: { name: 'codelark', version: '0.7.0' },
       },
       ...(this.agent.authenticateMethodId
         ? { authenticateParams: { methodId: this.agent.authenticateMethodId } }

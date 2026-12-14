@@ -194,7 +194,7 @@ export async function listDoubaoSessions(options: {
       }));
       await client.request('initialize', {
         protocolVersion: 1,
-        clientInfo: { name: 'codelark', version: '0.5.1' },
+        clientInfo: { name: 'codelark', version: '0.7.0' },
         clientCapabilities: {},
       }, timeoutMs);
       const listResult = await client.request('session/list', {}, timeoutMs);

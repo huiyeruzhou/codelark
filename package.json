@@ -1,10 +1,14 @@
 {
   "name": "codelark",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "codelarkHighlights": [
-    "发送 /runtime agy 即可切换到 Google Antigravity。",
-    "通过 /acp 或 Web 工作台接入其他 ACP 工具。",
-    "Bridge 重启后，常驻 ACP 会话的待审批请求不再丢失。"
+    "新增豆包 CLI，可跨设备续接云会话，在飞书里跟进任务进度。",
+    "用 /runtime agy 切换到 Google Antigravity，也能通过 /acp 或 Web 工作台接入更多 ACP 工具。",
+    "Cursor 支持中途补充指令，用 //compact 压缩上下文，或用 //goal 让任务按目标持续推进。",
+    "用 /loop 循环执行任务，/loop-until 设置截止时间。上一轮失败后，/then 队列仍会继续。",
+    "飞书引用回复会显示原文，公式和表格渲染更快，待办列表只保留在最新一张卡片上。",
+    "改善 ACP 断线重连和 Codex 崩溃恢复，修复 Kimi 全屏模式下的会话识别问题。",
+    "升级提示卡和完成卡新增「本次更新」，方便查看版本亮点。"
   ],
   "description": "Installable CodeLark bridge with local setup UI and background service",
   "license": "MIT",

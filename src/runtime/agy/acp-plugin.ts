@@ -75,7 +75,7 @@ export class AgyAcpPlugin implements AcpRuntimePlugin {
       },
       initializeParams: {
         protocolVersion: 1,
-        clientInfo: { name: 'codelark', version: '0.6.0' },
+        clientInfo: { name: 'codelark', version: '0.7.0' },
       },
       requireLoadCapability: true,
       loadUnsupportedMessage: '当前 Antigravity CLI (agy) 版本不支持恢复会话，未创建替代会话。',

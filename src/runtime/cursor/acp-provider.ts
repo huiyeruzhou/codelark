@@ -488,7 +488,7 @@ async function prepareSession(params: StreamChatParams, options: CursorAcpProvid
     });
     try {
       const initialized = await client.request<Record<string, unknown>>('initialize', {
-        protocolVersion: 1, clientInfo: { name: 'codelark', version: '0.6.0' },
+        protocolVersion: 1, clientInfo: { name: 'codelark', version: '0.7.0' },
         clientCapabilities: { _meta: { parameterizedModelPicker: true } },
       });
       session.supportsSteer = record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;
@@ -1089,7 +1089,7 @@ export class CursorAcpProvider implements LLMProvider {
               }),
               initializeParams: {
                 protocolVersion: 1,
-                clientInfo: { name: 'codelark', version: '0.6.0' },
+                clientInfo: { name: 'codelark', version: '0.7.0' },
                 clientCapabilities: { _meta: { parameterizedModelPicker: true } },
               },
               authenticateParams: { methodId: 'cursor_login' },

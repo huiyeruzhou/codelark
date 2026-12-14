@@ -155,7 +155,7 @@ export function buildDoubaoHostSessionEnsureParams(params: {
     }),
     initializeParams: {
       protocolVersion: 1,
-      clientInfo: { name: 'codelark', version: '0.6.0' },
+      clientInfo: { name: 'codelark', version: '0.7.0' },
       clientCapabilities: {},
     },
     ...(params.nativeSessionId ? { nativeSessionId: params.nativeSessionId } : {}),
@@ -554,7 +554,7 @@ async function prepareSession(params: StreamChatParams, options: DoubaoAcpProvid
     try {
       const initialized = await client.request<Record<string, unknown>>('initialize', {
         protocolVersion: 1,
-        clientInfo: { name: 'codelark', version: '0.6.0' },
+        clientInfo: { name: 'codelark', version: '0.7.0' },
         clientCapabilities: {},
       });
       session.supportsSteer = record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;

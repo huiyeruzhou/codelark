@@ -108,7 +108,7 @@ export async function listAgySessions(options: {
       client = await (options.clientFactory ? options.clientFactory(opts) : AcpClient.start(opts));
       await client.request('initialize', {
         protocolVersion: 1,
-        clientInfo: { name: 'codelark', version: '0.6.0' },
+        clientInfo: { name: 'codelark', version: '0.7.0' },
       }, timeoutMs);
       const listResult = await client.request('session/list', {
         ...(options.cwd ? { cwd: options.cwd } : {}),
