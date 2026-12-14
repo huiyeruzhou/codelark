@@ -16,10 +16,7 @@ export function readCodelarkRelease(manifest: unknown): CodelarkRelease | null {
     for (const item of codelarkHighlights) {
       if (typeof item !== 'string') continue;
       const line = item.replace(/\s+/gu, ' ').trim();
-      if (!line) continue;
-      const chars = Array.from(line);
-      highlights.push(chars.length > 60 ? `${chars.slice(0, 59).join('')}…` : line);
-      if (highlights.length === 3) break;
+      if (line) highlights.push(line);
     }
   }
   return { version: version.trim(), ...(highlights.length ? { highlights } : {}) };

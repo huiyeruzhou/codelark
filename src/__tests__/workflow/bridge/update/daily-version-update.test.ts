@@ -130,14 +130,17 @@ describe('daily version update user stories', () => {
     // An old receipt has no highlights, and npm latest may change before installation.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-release-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const installedHighlights = ['修复了会话恢复问题', '支持豆包', '新增循环任务', '优化升级卡片'.repeat(12)];
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
-      name: 'codelark', version: '1.3.1', codelarkHighlights: ['修复了会话恢复问题'],
+      name: 'codelark', version: '1.3.1', codelarkHighlights: installedHighlights,
     }));
     const installed = resolveInstalledCodelarkRelease({ entrypoint: path.join(dir, 'dist', 'daemon.mjs') });
     const done = buildVersionUpdateCompletedCard('chat-1', '1.3.0', card.updateKey, installed);
     assert.equal(done.updateKey, card.updateKey);
     assert.equal(done.title, 'CodeLark v1.3.1 更新完成');
-    assert.match(buildRichCardContent(done), /本次更新.*修复了会话恢复问题/);
+    const content = buildRichCardContent(done);
+    assert.match(content, /本次更新/);
+    for (const line of installedHighlights) assert.ok(content.includes(line));
     assert.equal(buildVersionUpdateCompletedCard('chat-1', '1.4.0', undefined, installed).sections.length, 2);
     assert.equal(buildVersionUpdateCompletedCard('chat-1', '1.3.0', undefined, null).sections.length, 2);
   });

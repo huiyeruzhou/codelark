@@ -38,17 +38,18 @@ const emptyState = (): VersionCheckState => ({
 });
 
 describe('daily CodeLark version check', () => {
-  it('reads up to three compact highlights in the same npm request and keeps the old cache format', async (t) => {
+  it('preserves all valid highlights in the same npm request and keeps the old cache format', async (t) => {
+    const longLine = '🚀'.repeat(61);
     const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
       version: '1.3.0',
-      codelarkHighlights: [null, '  ', '支持\n agy ', '🚀'.repeat(61), '接入 ACP', '多余项'],
+      codelarkHighlights: [null, '  ', '支持\n agy ', longLine, '接入 ACP', '恢复会话'],
     }));
     const store = new MemoryStateStore(emptyState());
     const checker = createDailyVersionChecker({ currentVersion: '1.2.3', stateStore: store, disabled: () => false });
     assert.deepEqual(await checker.checkOnFirstMessage(), {
       currentVersion: '1.2.3',
       latestVersion: '1.3.0',
-      highlights: ['支持 agy', `${'🚀'.repeat(59)}…`, '接入 ACP'],
+      highlights: ['支持 agy', longLine, '接入 ACP', '恢复会话'],
     });
     assert.equal(fetch.mock.callCount(), 1);
     assert.equal('highlights' in store.state, false);
