@@ -632,6 +632,14 @@ export async function resolveKimiDeferredSession(params: {
       if (summary?.filePath) {
         return { sessionId: summary.sessionId, sessionFilePath: summary.filePath, cwd: summary.cwd || params.cwd };
       }
+    } else if (params.cwd) {
+      // Kimi 2.10.0+ defaults to fullscreen TUI mode, so the banner containing
+      // `Session:` may no longer be visible in capture-pane; fall back to the
+      // newly created workspace wire file on disk.
+      const latest = findLatestKimiSessionFile(params.cwd);
+      if (latest?.filePath && latest.filePath !== params.previousSessionFilePath) {
+        return { sessionId: latest.sessionId, sessionFilePath: latest.filePath, cwd: latest.cwd || params.cwd };
+      }
     }
     await sleep(DEFAULT_KIMI_POLL_INTERVAL_MS);
   }

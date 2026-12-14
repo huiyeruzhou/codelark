@@ -7,7 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-import { findKimiSessionFileById } from '../../../../runtime/kimi/session-index.js';
+import {
+  findKimiSessionFileById,
+  findLatestKimiSessionFile,
+} from '../../../../runtime/kimi/session-index.js';
 import { kimiSessionLogFilePath } from '../../../../runtime/kimi/runtime-log.js';
 import {
   kimiTmuxSessionName,
@@ -174,9 +177,11 @@ describe('real Kimi Code tmux provider e2e', () => {
         'tmux',
         ['capture-pane', '-p', '-t', `${tmuxSessionName}:0.0`, '-S', '-120'],
       )).stdout;
-      const kimiSessionId = parseKimiSessionIdFromScreen(runningScreen);
-      assert.match(kimiSessionId || '', /^session_[0-9a-f-]+$/i);
-      const sessionFile = findKimiSessionFileById(kimiSessionId!, workDir);
+      const kimiSessionId = parseKimiSessionIdFromScreen(runningScreen)
+        || findLatestKimiSessionFile(workDir)?.sessionId
+        || '';
+      assert.match(kimiSessionId, /^session_[0-9a-f-]+$/i);
+      const sessionFile = findKimiSessionFileById(kimiSessionId, workDir);
       assert.ok(sessionFile?.filePath);
 
       const steerText = `STEER_${process.pid}_${Date.now()}`;

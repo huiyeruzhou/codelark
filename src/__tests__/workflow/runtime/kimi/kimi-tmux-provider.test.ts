@@ -11,6 +11,7 @@ import { computeKimiWorkspaceDirName } from '../../../../runtime/kimi/session-in
 import {
   buildKimiTmuxLaunchCommand,
   isKimiWorkspaceTrustPrompt,
+  resolveKimiDeferredSession,
   restartKimiTmuxInputSession,
   streamKimiTmuxTui,
 } from '../../../../runtime/kimi/tmux-provider.js';
@@ -788,5 +789,40 @@ describe('kimi-tmux-provider workflow', () => {
       ].join('\n')),
       true,
     );
+  });
+
+  it('resolves a deferred Kimi session from workspace files when fullscreen TUI omits the Session header', async () => {
+    const kimiHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-kimi-deferred-home-'));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-kimi-deferred-cwd-'));
+    const sessionId = 'session_dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const wirePath = path.join(
+      kimiHome,
+      'sessions',
+      computeKimiWorkspaceDirName(cwd),
+      sessionId,
+      'agents',
+      'main',
+      'wire.jsonl',
+    );
+    fs.mkdirSync(path.dirname(wirePath), { recursive: true });
+    fs.writeFileSync(wirePath, `${JSON.stringify({ type: 'metadata' })}\n`, 'utf8');
+    const restoreTmux = patchTmuxCore({
+      async capturePane() {
+        return { screen: '│ > \ncontext: 0%', command: 'tmux capture-pane' };
+      },
+    });
+    try {
+      const resolved = await withEnv({ KIMI_CODE_HOME: kimiHome }, () => resolveKimiDeferredSession({
+        sessionName: 'clk-kimi-deferred-fullscreen',
+        cwd,
+        timeoutMs: 500,
+      }));
+      assert.equal(resolved?.sessionId, sessionId);
+      assert.equal(resolved?.sessionFilePath, wirePath);
+    } finally {
+      restoreTmux();
+      fs.rmSync(kimiHome, { recursive: true, force: true });
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
