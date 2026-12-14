@@ -11,6 +11,7 @@ import {
   closeAllAgyAcpSessions,
 } from '../../../../runtime/agy/acp-provider.js';
 import { BRIDGE_SHUTDOWN_REASON } from '../../../../runtime/contracts.js';
+import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
 import { connectAcpHostAt } from '../../../../runtime/acp/host-client.js';
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
@@ -18,19 +19,14 @@ import { processMessage } from '../../../../bridge/turn/interactive/sdk-conversa
 import { consumeSseEvents } from '../../../../runtime/sse-stream-decoder.js';
 import { normalizeReasoningEffort, normalizeSandboxMode } from '../../../../runtime/options.js';
 import { initBridgeTestContext, resetBridgeTestState } from '../../../helpers/bridge/test-bridge-utils.js';
+import { installFakeAgyCli } from '../../../helpers/runtime/fake-agy-cli.js';
 import { createConfigService } from '../../../../configuration/service.js';
 
-function createFakeAgyCliScript(dir: string): string {
-  const scriptPath = path.join(dir, 'fake-agy.mjs');
-  const script = `#!/usr/bin/env node
-import readline from 'node:readline';
+function createFakeAgyCli(dir: string): string {
+  return installFakeAgyCli(dir, `
+const readline = require('node:readline');
 
 const args = process.argv.slice(2);
-if (args[0] !== 'acp') {
-  process.stderr.write('unexpected args: ' + args.join(' ') + '\\n');
-  process.exit(2);
-}
-
 const hasDangerouslySkip = args.includes('--dangerously-skip-permissions');
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let modeId = 'default';
@@ -193,9 +189,7 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { stopReason: 'end_turn' } });
   }
 });
-`;
-  fs.writeFileSync(scriptPath, script, { mode: 0o755 });
-  return scriptPath;
+`);
 }
 
 afterEach(async () => {
@@ -206,7 +200,7 @@ afterEach(async () => {
 describe('Antigravity (agy) ACP local-process E2E', () => {
   it('keeps pending approval on bridge shutdown and leaves final acknowledgement to the reattached runner', { timeout: 15_000 }, async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-agy-host-'));
-    const socketPath = path.join(dir, 'host.sock');
+    const socketPath = acpHostEndpoint(dir);
     const server = await startAcpHostServer({ socketPath });
     const hostClient = await connectAcpHostAt(socketPath);
     const permissions = new PendingPermissions();
@@ -216,7 +210,7 @@ describe('Antigravity (agy) ACP local-process E2E', () => {
       await server.close(true);
       fs.rmSync(dir, { recursive: true, force: true });
     });
-    const options = { hostClient, executable: createFakeAgyCliScript(dir) };
+    const options = { hostClient, executable: createFakeAgyCli(dir) };
     const abortController = new AbortController();
     const params = { sessionId: 'bridge-agy', workingDirectory: dir, prompt: 'NEED_PERM' };
     const observed: string[] = [];
@@ -246,13 +240,13 @@ describe('Antigravity (agy) ACP local-process E2E', () => {
 
   it('runs multi-turn conversation, hot-updates mode/model/effort, handles permission approval, cancels cleanly, and resumes in yolo mode without replay', { timeout: 20_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-agy-e2e-'));
-    const scriptPath = createFakeAgyCliScript(tmpDir);
+    const executable = createFakeAgyCli(tmpDir);
     let permissions: PendingPermissions | undefined;
     let provider: AgyAcpProvider | undefined;
     try {
       permissions = new PendingPermissions();
       provider = new AgyAcpProvider(permissions, {
-        executable: scriptPath,
+        executable,
         cancelTimeoutMs: 1_000,
         useHost: false,
       });

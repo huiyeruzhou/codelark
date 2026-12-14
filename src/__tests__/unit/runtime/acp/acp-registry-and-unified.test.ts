@@ -8,6 +8,7 @@ import { afterEach, describe, it } from 'node:test';
 
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
 import { connectAcpHostAt } from '../../../../runtime/acp/host-client.js';
+import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
 import { GenericAcpProvider, syncGenericAcpApprovalPolicy } from '../../../../runtime/acp/generic-provider.js';
 import { probeAcpAgent } from '../../../../runtime/acp/probe.js';
@@ -493,8 +494,7 @@ describe('ACP registry cache, redaction, and doubao/cursor/agy registry instance
   it('runs GenericAcpProvider on persistent acp-host and live-syncs yolo approvalPolicy to resolve waiting permissions', async () => {
     const home = makeTempDir('clk-acp-host-yolo-');
     const scriptDir = makeTempDir('clk-acp-host-script-');
-    const sockDir = makeTempDir('clk-acp-sock-');
-    const socketPath = path.join(sockDir, 'acp-host.sock');
+    const socketPath = acpHostEndpoint(home);
     const agentScript = writeMockAcpAgentScript(scriptDir);
 
     upsertRegisteredAcpAgent({

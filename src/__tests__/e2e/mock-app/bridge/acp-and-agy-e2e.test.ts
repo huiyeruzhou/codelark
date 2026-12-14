@@ -18,23 +18,17 @@ import { getSessionAcpSessionId, getSessionAgySessionId } from '../../../../doma
 import {
   inboundMessage,
   initBridgeTestContext,
-  makeBridgeSettings,
   RecordingAdapter,
   resetBridgeTestState,
 } from '../../../helpers/bridge/test-bridge-utils.js';
 import { waitForCondition } from '../../../helpers/runtime/real-codex-e2e-utils.js';
+import { installFakeAgyCli } from '../../../helpers/runtime/fake-agy-cli.js';
 
-function createFakeAgyCliScript(dir: string): string {
-  const scriptPath = path.join(dir, 'fake-agy.mjs');
-  const script = `#!/usr/bin/env node
-import readline from 'node:readline';
+function createFakeAgyCli(dir: string): string {
+  return installFakeAgyCli(dir, `
+const readline = require('node:readline');
 
 const args = process.argv.slice(2);
-if (args[0] !== 'acp') {
-  process.stderr.write('unexpected args: ' + args.join(' ') + '\\n');
-  process.exit(2);
-}
-
 const hasDangerouslySkip = args.includes('--dangerously-skip-permissions');
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let modeId = 'default';
@@ -190,14 +184,12 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { stopReason: 'end_turn' } });
   }
 });
-`;
-  fs.writeFileSync(scriptPath, script, { mode: 0o755 });
-  return scriptPath;
+`);
 }
 
 function createFakeGenericAcpScript(dir: string): string {
   const scriptPath = path.join(dir, 'fake-generic-acp.mjs');
-  const script = `#!/usr/bin/env node
+  const script = `
 import readline from 'node:readline';
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -308,7 +300,7 @@ rl.on('line', (line) => {
   }
 });
 `;
-  fs.writeFileSync(scriptPath, script, { mode: 0o755 });
+  fs.writeFileSync(scriptPath, script);
   return scriptPath;
 }
 
@@ -373,6 +365,7 @@ function findAllowCallbackInMessages(messages: OutboundMessage[]): string | unde
 describe('Mock Feishu app E2E for agy and generic ACP', () => {
   const savedAgyExe = process.env.CODELARK_AGY_EXECUTABLE;
   const savedHostDisable = process.env.CODELARK_ACP_HOST_DISABLE;
+  const savedWorkspace = process.env.CODELARK_DEFAULT_WORKSPACE_ROOT;
 
   afterEach(async () => {
     await closeAllAgyAcpSessions();
@@ -386,19 +379,20 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
     else process.env.CODELARK_AGY_EXECUTABLE = savedAgyExe;
     if (savedHostDisable === undefined) delete process.env.CODELARK_ACP_HOST_DISABLE;
     else process.env.CODELARK_ACP_HOST_DISABLE = savedHostDisable;
+    if (savedWorkspace === undefined) delete process.env.CODELARK_DEFAULT_WORKSPACE_ROOT;
+    else process.env.CODELARK_DEFAULT_WORKSPACE_ROOT = savedWorkspace;
   });
 
   it('runs agy end-to-end through Mock Feishu app: commands, card permission approval, yolo auto-allow, stop, and restart resume', { timeout: 30_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-mock-agy-e2e-'));
-    const scriptPath = createFakeAgyCliScript(tmpDir);
-    process.env.CODELARK_AGY_EXECUTABLE = scriptPath;
+    process.env.CODELARK_DEFAULT_WORKSPACE_ROOT = tmpDir;
+    process.env.CODELARK_AGY_EXECUTABLE = createFakeAgyCli(tmpDir);
     process.env.CODELARK_ACP_HOST_DISABLE = '1';
 
     const permissions = new PendingPermissions();
     try {
       const store = initBridgeTestContext({
         dynamicSettings: true,
-        settings: makeBridgeSettings({ bridge_default_work_dir: tmpDir }),
         permissions: { resolvePendingPermission: (id, res) => permissions.resolve(id, res) },
         llm: new CodexRoutingProvider(permissions),
       });
@@ -475,6 +469,7 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
 
   it('runs generic ACP end-to-end through Mock Feishu app: /acp add, /runtime <id>, live /yolo release on pending permission, and /acp rm', { timeout: 30_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-mock-generic-acp-e2e-'));
+    process.env.CODELARK_DEFAULT_WORKSPACE_ROOT = tmpDir;
     const scriptPath = createFakeGenericAcpScript(tmpDir);
     process.env.CODELARK_ACP_HOST_DISABLE = '1';
 
@@ -482,7 +477,6 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
     try {
       const store = initBridgeTestContext({
         dynamicSettings: true,
-        settings: makeBridgeSettings({ bridge_default_work_dir: tmpDir }),
         permissions: { resolvePendingPermission: (id, res) => permissions.resolve(id, res) },
         llm: new CodexRoutingProvider(permissions),
       });
@@ -493,7 +487,7 @@ describe('Mock Feishu app E2E for agy and generic ACP', () => {
 
       const address = { channelType: 'feishu', chatId: 'chat-mock-acp-e2e', userId: 'ou-mock-acp' } as const;
 
-      await _testOnly.handleMessage(adapter, inboundMessage(address, `/acp add demo-acp ${scriptPath} acp`, 'msg-acp-add'));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, `/acp add demo-acp '${process.execPath}' '${scriptPath}' acp`, 'msg-acp-add'));
       assert.match(adapter.sent.at(-1)?.text || '', /已保存 ACP 框架|demo-acp/);
 
       await _testOnly.handleMessage(adapter, inboundMessage(address, '/runtime demo-acp', 'msg-rt-demo'));

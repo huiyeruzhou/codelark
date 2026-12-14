@@ -173,7 +173,7 @@ describe('/acp centralized commands, /runtime <id>, /runtime agy, and Operator U
       diagnoseAllActiveSessions: async () => [],
     };
 
-    const scriptDir = makeTempDir('clk-acp-cmd-script-');
+    const scriptDir = makeTempDir('clk-acp cmd-script-');
     const agentScript = writeProbeableAgentScript(scriptDir);
 
     // 1. `/acp` shows empty list card + add button
@@ -182,7 +182,7 @@ describe('/acp centralized commands, /runtime <id>, /runtime agy, and Operator U
     assert.equal(sent.at(-1)?.richCard?.actions?.[0]?.[0]?.text, '新增 ACP 框架');
 
     // 2. `/acp add` one-liner with args, env, --concurrent, --auto-allow
-    const addCmd = `/acp add my-opencode ${process.execPath} ${agentScript} API_KEY=sk-top-secret-9999 --concurrent --auto-allow`;
+    const addCmd = `/acp add my-opencode '${process.execPath}' '${agentScript}' API_KEY=sk-top-secret-9999 --concurrent --auto-allow`;
     await handleBridgeCommand(adapter, { address, text: addCmd, messageId: 'm2' } as any, addCmd, deps);
     const addReply = sent.at(-1)?.text || '';
     assert.match(addReply, /已注册并探测 ACP 框架/);
@@ -191,7 +191,7 @@ describe('/acp centralized commands, /runtime <id>, /runtime agy, and Operator U
     assert.match(addReply, /sk-\*\*\*999/);
 
     // 3. `/acp add` second agent and verify `/runtime <id>` maintains independent session per acp agent
-    const addSecond = `/acp add doubao-custom ${process.execPath} ${agentScript} TOKEN=tok-abc-1234 --stdin-pipe`;
+    const addSecond = `/acp add doubao-custom '${process.execPath}' '${agentScript}' TOKEN=tok-abc-1234 --stdin-pipe`;
     await handleBridgeCommand(adapter, { address, text: addSecond, messageId: 'm3' } as any, addSecond, deps);
 
     await handleBridgeCommand(adapter, { address, text: '/runtime my-opencode', messageId: 'm4' } as any, '/runtime my-opencode', deps);
@@ -242,7 +242,7 @@ describe('/acp centralized commands, /runtime <id>, /runtime agy, and Operator U
                 acp_id: 'my-opencode',
                 acp_name: 'My OpenCode Updated',
                 acp_command: process.execPath,
-                acp_args: agentScript,
+                acp_args: `'${agentScript}'`,
                 acp_approval: 'prompt',
                 acp_steer: 'concurrent_prompt',
                 acp_env: envField?.defaultValue || '',

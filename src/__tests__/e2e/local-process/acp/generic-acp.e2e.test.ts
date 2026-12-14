@@ -18,6 +18,7 @@ import {
   upsertRegisteredAcpAgent,
 } from '../../../../runtime/acp/registry.js';
 import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
+import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
 import { connectAcpHostAt } from '../../../../runtime/acp/host-client.js';
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
 import { processMessage } from '../../../../bridge/turn/interactive/sdk-conversation-engine.js';
@@ -28,7 +29,7 @@ import { createConfigService } from '../../../../configuration/service.js';
 
 function createFakeGenericAcpCli(dir: string): string {
   const scriptPath = path.join(dir, 'fake-acp-cli.mjs');
-  const script = `#!/usr/bin/env node
+  const script = `
 import readline from 'node:readline';
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -142,7 +143,7 @@ rl.on('line', (line) => {
   }
 });
 `;
-  fs.writeFileSync(scriptPath, script, { mode: 0o755 });
+  fs.writeFileSync(scriptPath, script);
   return scriptPath;
 }
 
@@ -157,7 +158,7 @@ describe('Generic ACP local-process + persistent acp-host E2E', () => {
   for (const hosted of [false, true]) {
     it(`keeps a no-load agent live across turns, but never resends after close (host=${hosted})`, { timeout: 15_000 }, async (t) => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-noload-'));
-      const socketPath = path.join(dir, 'host.sock');
+      const socketPath = acpHostEndpoint(dir);
       const server = hosted ? await startAcpHostServer({ socketPath }) : undefined;
       const hostClient = hosted ? await connectAcpHostAt(socketPath) : undefined;
       const provider = new GenericAcpProvider(undefined, { useHost: hosted, hostClient });
@@ -189,7 +190,7 @@ describe('Generic ACP local-process + persistent acp-host E2E', () => {
 
   it('runs multi-turn conversation on persistent acp-host, live-syncs yolo to release waiting permissions, survives client detach, and resumes cleanly', { timeout: 25_000 }, async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-generic-acp-e2e-'));
-    const sockPath = path.join(tmpDir, 'acp-host.sock');
+    const sockPath = acpHostEndpoint(tmpDir);
     const scriptPath = createFakeGenericAcpCli(tmpDir);
     const hostServer = await startAcpHostServer({ socketPath: sockPath });
     let client1 = await connectAcpHostAt(sockPath);
@@ -200,8 +201,8 @@ describe('Generic ACP local-process + persistent acp-host E2E', () => {
         id: 'e2e-acp',
         name: 'E2E Generic ACP',
         enabled: true,
-        command: scriptPath,
-        args: ['acp'],
+        command: process.execPath,
+        args: [scriptPath, 'acp'],
         approvalPolicy: 'prompt',
         steerStrategy: 'queue',
         requestTimeoutMs: 15_000,

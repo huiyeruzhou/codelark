@@ -14,6 +14,7 @@ import { resolveAgyExecutable } from '../../../../runtime/agy/executable.js';
 import { extractAgyModelsFromConfigOptions, resolveAgyModelChoice } from '../../../../runtime/agy/models.js';
 import { parseAgyAcpSessionList } from '../../../../runtime/agy/session-index.js';
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
+import { installFakeAgyCli } from '../../../helpers/runtime/fake-agy-cli.js';
 
 function parseSseLines(lines: string[]): Array<{ event: string; data: unknown }> {
   const events: Array<{ event: string; data: unknown }> = [];
@@ -48,12 +49,9 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function writeFakeAgyBinary(dir: string): string {
-  const scriptPath = path.join(dir, 'fake-agy.mjs');
-  fs.writeFileSync(
-    scriptPath,
-    `#!/usr/bin/env node
-import readline from 'node:readline';
+function createFakeAgyCli(dir: string): string {
+  return installFakeAgyCli(dir, `
+const readline = require('node:readline');
 
 const argv = process.argv.slice(2);
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -137,10 +135,7 @@ rl.on('line', (raw) => {
   }
   send({ jsonrpc: '2.0', id, result: {} });
 });
-`,
-    { encoding: 'utf-8', mode: 0o755 },
-  );
-  return scriptPath;
+`);
 }
 
 async function collectSse(stream: ReadableStream<string>) {
@@ -220,7 +215,7 @@ describe('Antigravity (agy) ACP runtime, plugin, models, and setup wizard', () =
 
   it('executes AgyAcpProvider end-to-end against a stdio ACP server', async () => {
     const dir = makeTempDir('clk-agy-exec-');
-    const fakeBin = writeFakeAgyBinary(dir);
+    const fakeBin = createFakeAgyCli(dir);
 
     const plugin = new AgyAcpPlugin();
     assert.equal(plugin.steerMode, 'concurrent_prompt');
@@ -242,6 +237,7 @@ describe('Antigravity (agy) ACP runtime, plugin, models, and setup wizard', () =
         }),
       );
 
+      assert.deepEqual(events.filter((e) => e.event === 'error'), []);
       const text = events.filter((e) => e.event === 'text').map((e) => String(e.data)).join('');
       assert.match(text, /agy:claude-sonnet-4-6:medium:plan:/);
       assert.match(text, /--process-per-session/);
