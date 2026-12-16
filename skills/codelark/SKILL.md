@@ -127,6 +127,8 @@ codelark send agent \
   --idempotency-key stable-unique-send-id
 ```
 
+Optional topic routing: `--reply-to <om_...>` and `--thread-key <key>` (with optional `--thread-title <title>`) are optional and automatically activate only when the target group has `/thread-mode on` (if `/thread-mode` is off, deliveries stay in the main timeline). Omit them for ordinary one-off messages; when sending recurring or multi-refresh Agent updates to a group with `/thread-mode on` (`"thread_mode": true` in `codelark sessions --json`), automatically enable `--thread-key <key>` so CodeLark creates one root post on the first delivery and routes every later refresh with the same `--thread-key` into that same thread, or pass `--reply-to <om_...>` to continue an existing topic.
+
 Copy `--source` and `--target` exactly from their selected `codelark sessions --json` results, or copy `--source` from the incoming message's `当前会话 ID`. Do not construct either value from a platform chat ID, card ID, Home path, or list position. CodeLark sends only after the destination resolves to exactly one live session. The target receives the text unchanged, so `/stop`, `/model`, and other commands keep their normal CodeLark meaning.
 
 Use one fresh `--idempotency-key` for each logical message and preserve that same key if the identical send must be retried.

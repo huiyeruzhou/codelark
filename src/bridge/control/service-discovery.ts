@@ -131,6 +131,36 @@ function respond(response: http.ServerResponse, status: number, payload: unknown
   response.end(JSON.stringify(payload));
 }
 
+function hasValidOptionalTopicFields(request: {
+  replyToMessageId?: unknown;
+  threadKey?: unknown;
+  threadTitle?: unknown;
+}): boolean {
+  const replyTo = request.replyToMessageId;
+  const threadKey = request.threadKey;
+  const threadTitle = request.threadTitle;
+  const validReplyTo = replyTo === undefined || (
+    typeof replyTo === 'string'
+    && Boolean(replyTo.trim())
+    && !replyTo.trim().startsWith('manual:')
+  );
+  const validThreadKey = threadKey === undefined || (
+    typeof threadKey === 'string'
+    && Boolean(threadKey.trim())
+    && threadKey.trim().length <= 200
+  );
+  const validThreadTitle = threadTitle === undefined || (
+    typeof threadTitle === 'string'
+    && Boolean(threadTitle.trim())
+    && threadTitle.trim().length <= 200
+  );
+  if (!validReplyTo || !validThreadKey || !validThreadTitle) return false;
+  if (typeof replyTo === 'string' && (typeof threadKey === 'string' || typeof threadTitle === 'string')) {
+    return false;
+  }
+  return true;
+}
+
 function isManualInputRequest(value: unknown): value is ManualInputRequest {
   if (!value || typeof value !== 'object') return false;
   const request = value as Partial<ManualInputRequest>;
@@ -143,8 +173,7 @@ function isManualInputRequest(value: unknown): value is ManualInputRequest {
     && ['codelarkHome', 'internalChatId', 'platformChatId', 'bridgeSessionId', 'chatName', 'botName']
       .every((key) => typeof source?.[key as keyof AgentMessageSource] === 'string')
     && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string')
-    && (request.replyToMessageId === undefined || (typeof request.replyToMessageId === 'string'
-      && Boolean(request.replyToMessageId.trim()) && !request.replyToMessageId.startsWith('manual:')));
+    && hasValidOptionalTopicFields(request);
 }
 
 function isAgentInputRequest(value: unknown): value is AgentInputRequest {
@@ -157,7 +186,8 @@ function isAgentInputRequest(value: unknown): value is AgentInputRequest {
     && (typeof request.target === 'string'
       ? Boolean(request.target.trim())
       : Boolean(request.target && typeof request.target === 'object'))
-    && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string');
+    && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string')
+    && hasValidOptionalTopicFields(request);
 }
 
 function isPlatformMessageRequest(value: unknown): value is PlatformMessageRequest {
@@ -571,6 +601,9 @@ export async function deliverManualInput(options: {
   text: string;
   source: AgentMessageSource;
   idempotencyKey?: string;
+  replyToMessageId?: string;
+  threadKey?: string;
+  threadTitle?: string;
   codelarkHome?: string;
   discoveryDirectory?: string;
 }): Promise<DiscoveredBridgeSession & { accepted: boolean }> {
@@ -588,6 +621,9 @@ export async function deliverManualInput(options: {
       text: options.text,
       source: options.source,
       idempotencyKey: options.idempotencyKey,
+      ...(options.replyToMessageId ? { replyToMessageId: options.replyToMessageId } : {}),
+      ...(options.threadKey ? { threadKey: options.threadKey } : {}),
+      ...(options.threadTitle ? { threadTitle: options.threadTitle } : {}),
     }),
   });
   return { ...target, accepted: response.accepted !== false };
@@ -681,6 +717,9 @@ export async function deliverAgentInputFromSession(options: {
   targetHome?: string;
   text: string;
   idempotencyKey?: string;
+  replyToMessageId?: string;
+  threadKey?: string;
+  threadTitle?: string;
   discoveryDirectory?: string;
 }): Promise<DiscoveredBridgeSession> {
   const source = await resolveBridgeSessionTarget({
@@ -703,6 +742,9 @@ export async function deliverAgentInputFromSession(options: {
       codelarkHome: target.codelarkHome,
       text: options.text,
       idempotencyKey: options.idempotencyKey,
+      ...(options.replyToMessageId ? { replyToMessageId: options.replyToMessageId } : {}),
+      ...(options.threadKey ? { threadKey: options.threadKey } : {}),
+      ...(options.threadTitle ? { threadTitle: options.threadTitle } : {}),
     }),
   });
   return target;

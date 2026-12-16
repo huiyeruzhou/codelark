@@ -1,12 +1,27 @@
 import path from 'node:path';
 
+import { listConfiguredChannelInstances } from '../../channels/adapter-runtime/channel-runtime.js';
 import type { BaseChannelAdapter } from '../../channels/contracts.js';
+import { parseTopicConversationId } from '../../channels/feishu/customer-service.js';
 import type { BridgeStore, ChannelChat } from '../../domain/index.js';
 import { getSessionActiveRuntime, getSessionWorkingDirectory } from '../../domain/session-runtime.js';
 import type { AgentMessageSource, DiscoveredBridgeSession } from './contracts.js';
 
 function sessionName(binding: ChannelChat, storedName?: string): string {
   return storedName?.trim() || binding.chatId;
+}
+
+function buildThreadModeChatLookup(): Map<string, Set<string>> {
+  const byChannel = new Map<string, Set<string>>();
+  for (const instance of listConfiguredChannelInstances()) {
+    if (instance.provider !== 'feishu' || !Array.isArray(instance.config.threadReplyChats)) continue;
+    const chatIds = new Set(instance.config.threadReplyChats);
+    byChannel.set(instance.id, chatIds);
+    if (!byChannel.has(instance.provider)) {
+      byChannel.set(instance.provider, chatIds);
+    }
+  }
+  return byChannel;
 }
 
 export function listDiscoveredBridgeSessions(options: {
@@ -18,11 +33,16 @@ export function listDiscoveredBridgeSessions(options: {
   const query = options.query?.trim().toLocaleLowerCase() || '';
   const codelarkHome = path.resolve(options.codelarkHome);
   const sessions = new Map(options.store.listSessions().map(session => [session.id, session]));
+  const threadReplyChatsByChannel = buildThreadModeChatLookup();
   return options.store.listChannelChats().flatMap((binding) => {
     const adapter = options.getAdapter(binding.channelType);
     const session = sessions.get(binding.bridgeSessionId);
     if (!adapter?.isRunning() || !session) return [];
     const chatName = sessionName(binding, session.name);
+    const threadMode = !parseTopicConversationId(binding.chatId)
+      && (threadReplyChatsByChannel.get(binding.channelType)?.has(binding.chatId)
+        || threadReplyChatsByChannel.get(adapter.provider)?.has(binding.chatId)
+        || false);
     const item: DiscoveredBridgeSession = {
       codelarkHome,
       internalChatId: binding.id,
@@ -33,6 +53,7 @@ export function listDiscoveredBridgeSessions(options: {
       channelType: binding.channelType,
       runtime: getSessionActiveRuntime(session) || 'codex',
       runtimeStatus: session.runtime_status || 'idle',
+      ...(threadMode ? { threadMode: true } : {}),
       cwd: getSessionWorkingDirectory(session),
       updatedAt: binding.lastActivityAt || binding.updatedAt,
     };

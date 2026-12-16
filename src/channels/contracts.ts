@@ -104,6 +104,7 @@ export abstract class BaseChannelAdapter {
   pinMessage?(_chatId: string, _messageId: string): Promise<SendResult>;
   unpinMessage?(_chatId: string, _messageId: string): Promise<SendResult>;
   urgentMessage?(_chatId: string, _messageId: string, _userIds: string[]): Promise<SendResult>;
+  verifyThreadReplyTarget?(_chatId: string, _messageId: string): Promise<'valid' | 'missing' | 'unknown'>;
   getLatestOutboundMessageId?(_chatId: string): string | null;
   resolveUrgentUserIds?(_chatId: string): Promise<string[]>;
   addMessageReaction?(_messageId: string, _emojiType: string): Promise<string | null>;

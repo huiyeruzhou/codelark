@@ -27,7 +27,9 @@ SOURCE_TARGET = OWNER_TARGET
 SOURCE_HOME = OWNER_HOME
 AGENT_TEXT = "The monitored condition is now satisfied."
 
-REPLY_TO_MESSAGE_ID = ""  # 话题通知填写目标群中本次发起消息的 om_ ID
+REPLY_TO_MESSAGE_ID = ""  # 可选：回复目标群指定已有消息/话题时填写其真实 om_ ID（勿与 THREAD_KEY 同用）
+THREAD_KEY = ""  # 可选（目标群 thread_mode=true 且多次刷新时推荐自动开启）：固定键可将同一批 Agent 刷新聚合并复用到同一个话题；未开 /thread-mode 时自动回落到主时间线
+THREAD_TITLE = ""  # 可选：配合 THREAD_KEY 首次创建话题时的自定义标题
 MESSAGE_TYPE = "interactive"
 MESSAGE_CONTENT: dict[str, Any] = {
     "schema": "2.0",
@@ -57,6 +59,9 @@ def validate_configuration() -> None:
     assert DELIVERY_KIND in {"agent", "message"}
     if DELIVERY_KIND == "agent":
         assert SOURCE_TARGET and SOURCE_HOME and AGENT_TEXT
+        assert not (REPLY_TO_MESSAGE_ID and THREAD_KEY), (
+            "Choose either REPLY_TO_MESSAGE_ID or THREAD_KEY, not both"
+        )
     else:
         assert MESSAGE_TYPE and isinstance(MESSAGE_CONTENT, dict)
         rendered = json.dumps(MESSAGE_CONTENT, ensure_ascii=False)
@@ -86,8 +91,14 @@ def send_notification() -> None:
             "--source", SOURCE_TARGET, "--source-home", SOURCE_HOME,
             "--target", TARGET, "--home", TARGET_HOME,
             "--text", AGENT_TEXT,
-            "--idempotency-key", monitor_id,
         ]
+        if REPLY_TO_MESSAGE_ID:
+            arguments.extend(["--reply-to", REPLY_TO_MESSAGE_ID])
+        elif THREAD_KEY:
+            arguments.extend(["--thread-key", THREAD_KEY])
+            if THREAD_TITLE:
+                arguments.extend(["--thread-title", THREAD_TITLE])
+        arguments.extend(["--idempotency-key", monitor_id])
     else:
         arguments = [
             "send", "message",

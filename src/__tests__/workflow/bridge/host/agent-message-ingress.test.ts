@@ -352,5 +352,63 @@ describe('agent message manual ingress', () => {
       ['错误', '没有找到目标：missing-target'],
     ]);
     assert.match(adapter.sentMessages.at(-1)?.richCard?.sections[2]?.markdown || '', /hello/u);
+
+    await deliverAgentInputFromSession({
+      source: source.bridgeSessionId,
+      sourceHome: CODELARK_HOME,
+      target: target.bridgeSessionId,
+      targetHome: CODELARK_HOME,
+      text: '按 threadKey 复用话题',
+      idempotencyKey: 'agent-thread-key-id',
+      threadKey: 'exp28-guard',
+      threadTitle: 'EXP-28 守护',
+    });
+    const threadKeyInput = await adapter.consumeOne();
+    await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+    assert.equal(threadKeyInput?.messageId, 'manual:agent-thread-key-id');
+    assert.equal(threadKeyInput?.outputReplyToMessageId, undefined);
+    assert.deepEqual(
+      (threadKeyInput?.raw as { threadKey?: string; threadTitle?: string } | undefined),
+      {
+        manualIngress: true,
+        source: {
+          codelarkHome: CODELARK_HOME,
+          internalChatId: source.id,
+          platformChatId: source.chatId,
+          bridgeSessionId: source.bridgeSessionId,
+          chatName: '来源群',
+          botName: 'qaq',
+        },
+        threadKey: 'exp28-guard',
+        threadTitle: 'EXP-28 守护',
+      },
+    );
+
+    await deliverAgentInputFromSession({
+      source: source.bridgeSessionId,
+      sourceHome: CODELARK_HOME,
+      target: target.bridgeSessionId,
+      targetHome: CODELARK_HOME,
+      text: '按 replyTo 复用已有话题',
+      idempotencyKey: 'agent-reply-to-id',
+      replyToMessageId: 'om_existing_agent_topic',
+    });
+    const agentReplyInput = await adapter.consumeOne();
+    await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+    assert.equal(agentReplyInput?.messageId, 'manual:agent-reply-to-id');
+    assert.equal(agentReplyInput?.outputReplyToMessageId, 'om_existing_agent_topic');
+
+    const conflictingAgentInput = await fetch(`${service.descriptor.endpoint}/v1/agent-input`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${service.descriptor.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sourceInternalChatId: source.id,
+        target: target.bridgeSessionId,
+        text: '冲突请求',
+        replyToMessageId: 'om_existing',
+        threadKey: 'dup-key',
+      }),
+    });
+    assert.equal(conflictingAgentInput.status, 400);
   });
 });

@@ -417,6 +417,7 @@ export function formatSessionsJson(sessions: DiscoveredBridgeSession[]): string 
     codelark_home: session.codelarkHome,
     runtime: session.runtime,
     runtime_status: session.runtimeStatus,
+    ...(session.threadMode ? { thread_mode: true } : {}),
     ...(session.cwd ? { cwd: session.cwd } : {}),
   })), null, 2) + '\n';
 }
@@ -505,10 +506,11 @@ function rejectUnknownNamedArgs(
 
 export function buildSendHelpText(): string {
   return [
-    `Usage: ${PRIMARY_CLI_NAME} send agent --source <target> --target <target> --text <message> [--source-home <path>] [--home <path>] [--idempotency-key <key>]`,
+    `Usage: ${PRIMARY_CLI_NAME} send agent --source <target> --target <target> --text <message> [--source-home <path>] [--home <path>] [--idempotency-key <key>] [--reply-to <message-id> | --thread-key <key> [--thread-title <title>]]`,
     `       ${PRIMARY_CLI_NAME} send message --target <target> --msg-type <type> --content <json> [--home <path>] [--idempotency-key <key>] [--reply-to <message-id>]`,
     '',
     'agent 会把普通输入送入目标 Agent lane，并在源群与目标群显示发送/接收卡片。',
+    '--reply-to 与 --thread-key 均为可选参数，且仅在目标群开启 /thread-mode on 时自动生效（未开启时仍直接发到群主时间线）：传 --reply-to <om_...> 可续接已有话题；传 --thread-key <key>（可配 --thread-title）会自动创建一次话题根消息并在后续同名刷新中复用到同一个 thread。持续守护/多次刷新若检测到目标群已开启 /thread-mode on（如 sessions --json 返回 thread_mode=true），建议自动开启 --thread-key。',
     '发送成功时输出包含 ok=true、target 和 chat_name 的 JSON；失败时以非零状态退出。调用方必须检查结果后再宣称送达。',
     'message 会按飞书官方 msg_type + content 直接发送用户可见消息；text、post、interactive 与 @ 均由 content 表达。',
     '当前 Cursor 群的普通回答自动进入对话卡片。仅用户明确要求独立消息时，才使用 --separate-message 另发 text/post。',
@@ -526,7 +528,16 @@ export interface ParsedSendCommand {
   content?: unknown;
   separateMessage?: boolean;
   replyToMessageId?: string;
+  threadKey?: string;
+  threadTitle?: string;
   idempotencyKey?: string;
+}
+
+function optionalTrimmedFlag(values: Map<string, string>, name: string): string | undefined {
+  if (!values.has(name)) return undefined;
+  const trimmed = values.get(name)?.trim() || '';
+  if (!trimmed) throw new Error(`${name} 不能为空。`);
+  return trimmed;
 }
 
 export function parseSendArgs(args: string[]): ParsedSendCommand {
@@ -539,8 +550,21 @@ export function parseSendArgs(args: string[]): ParsedSendCommand {
   if (mode === 'agent') {
     rejectUnknownNamedArgs(parsed, [
       '--source', '--source-home', '--target', '--home', '--text', '--idempotency-key',
+      '--reply-to', '--thread-key', '--thread-title',
     ]);
     const idempotencyKey = parsed.values.get('--idempotency-key')?.trim();
+    const replyToMessageId = optionalTrimmedFlag(parsed.values, '--reply-to');
+    if (replyToMessageId?.startsWith('manual:')) {
+      throw new Error('--reply-to 必须是真实的平台消息 ID（不能以 manual: 开头）。');
+    }
+    const threadKey = optionalTrimmedFlag(parsed.values, '--thread-key');
+    const threadTitle = optionalTrimmedFlag(parsed.values, '--thread-title');
+    if (replyToMessageId && threadKey) {
+      throw new Error('--reply-to 与 --thread-key 不能同时使用；复用已有话题请传 --reply-to，按键自动创建并复用请传 --thread-key。');
+    }
+    if (replyToMessageId && threadTitle) {
+      throw new Error('--reply-to 与 --thread-title 不能同时使用。');
+    }
     return {
       mode,
       source: requiredArg(parsed.values, '--source'),
@@ -548,6 +572,9 @@ export function parseSendArgs(args: string[]): ParsedSendCommand {
       target,
       targetHome,
       text: requiredTextArg(parsed.values, '--text'),
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(threadKey ? { threadKey } : {}),
+      ...(threadTitle ? { threadTitle } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
     };
   }
@@ -585,6 +612,9 @@ async function runSendCommand(args: string[]): Promise<void> {
         targetHome: command.targetHome,
         text: command.text!,
         idempotencyKey: command.idempotencyKey,
+        replyToMessageId: command.replyToMessageId,
+        threadKey: command.threadKey,
+        threadTitle: command.threadTitle,
       })
     : await deliverPlatformMessageToSession({
         target: command.target,
@@ -595,7 +625,11 @@ async function runSendCommand(args: string[]): Promise<void> {
         separateMessage: command.separateMessage,
         replyToMessageId: command.replyToMessageId,
       });
-  process.stdout.write(formatSendResult(target, command.mode));
+  process.stdout.write(formatSendResult({
+    ...target,
+    ...(command.replyToMessageId ? { replyToMessageId: command.replyToMessageId } : {}),
+    ...(command.threadKey ? { threadKey: command.threadKey } : {}),
+  }, command.mode));
 }
 
 async function currentTmuxSession(): Promise<string | undefined> {
@@ -607,7 +641,11 @@ async function currentTmuxSession(): Promise<string | undefined> {
 }
 
 export function formatSendResult(
-  target: Pick<DiscoveredBridgeSession, 'bridgeSessionId' | 'chatName'> & { messageId?: string },
+  target: Pick<DiscoveredBridgeSession, 'bridgeSessionId' | 'chatName'> & {
+    messageId?: string;
+    replyToMessageId?: string;
+    threadKey?: string;
+  },
   delivery: ParsedSendCommand['mode'],
 ): string {
   return JSON.stringify({
@@ -616,6 +654,8 @@ export function formatSendResult(
     chat_name: target.chatName,
     delivery,
     ...(target.messageId ? { message_id: target.messageId } : {}),
+    ...(target.replyToMessageId ? { reply_to: target.replyToMessageId } : {}),
+    ...(target.threadKey ? { thread_key: target.threadKey } : {}),
   }) + '\n';
 }
 

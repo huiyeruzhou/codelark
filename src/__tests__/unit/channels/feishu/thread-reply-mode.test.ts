@@ -425,3 +425,38 @@ it('moves a restored legacy non-thread-mode card off its inherited thread withou
     await f.adapter.stop();
   }
 });
+
+it('replies multiple distinct cards into the same thread when turns share the same root replyToMessageId', async () => {
+  const f = fixture();
+  f.adapter.onMessageStart(chatId, 'sess:manual:1', 'om_shared_root');
+  await f.a.cardCreatePromises.get('sess:manual:1');
+  f.adapter.onMessageEnd(chatId, 'sess:manual:1');
+
+  f.adapter.onMessageStart(chatId, 'sess:manual:2', 'om_shared_root');
+  await f.a.cardCreatePromises.get('sess:manual:2');
+  f.adapter.onMessageEnd(chatId, 'sess:manual:2');
+
+  assert.equal(f.sent.length, 2);
+  assert.deepEqual(f.sent.map(s => ({ method: s.method, path: s.path, reply_in_thread: s.data.reply_in_thread })), [
+    { method: 'reply', path: { message_id: 'om_shared_root' }, reply_in_thread: true },
+    { method: 'reply', path: { message_id: 'om_shared_root' }, reply_in_thread: true },
+  ]);
+});
+
+it('verifies thread reply targets as valid, missing, or unknown', async () => {
+  const f = fixture();
+  f.a.restClient.im.message.get = async () => ({ code: 0, data: { items: [{ message_id: 'om_ok', chat_id: chatId }] } });
+  assert.equal(await f.adapter.verifyThreadReplyTarget(chatId, 'om_ok'), 'valid');
+
+  f.a.restClient.im.message.get = async () => ({ code: 0, data: { items: [{ message_id: 'om_del', chat_id: chatId, deleted: true }] } });
+  assert.equal(await f.adapter.verifyThreadReplyTarget(chatId, 'om_del'), 'missing');
+
+  f.a.restClient.im.message.get = async () => ({ code: 0, data: { items: [{ message_id: 'om_other', chat_id: 'oc_other' }] } });
+  assert.equal(await f.adapter.verifyThreadReplyTarget(chatId, 'om_other'), 'missing');
+
+  f.a.restClient.im.message.get = async () => ({ code: 230011, data: {} });
+  assert.equal(await f.adapter.verifyThreadReplyTarget(chatId, 'om_recalled'), 'missing');
+
+  f.a.restClient.im.message.get = async () => { throw new Error('network timeout'); };
+  assert.equal(await f.adapter.verifyThreadReplyTarget(chatId, 'om_flaky'), 'unknown');
+});

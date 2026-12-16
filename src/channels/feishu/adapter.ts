@@ -7638,6 +7638,29 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return { ...message, message_id: message.message_id };
   }
 
+  async verifyThreadReplyTarget(chatId: string, messageId: string): Promise<'valid' | 'missing' | 'unknown'> {
+    if (!this.restClient) return 'unknown';
+    const physicalChatId = parseTopicConversationId(chatId)?.chatId || chatId;
+    try {
+      const response = await this.withFeishuRequestTimeout(
+        physicalChatId,
+        'im.message.get:verifyThreadReplyTarget',
+        () => this.restClient!.im.message.get({ path: { message_id: messageId } }),
+      );
+      if (response.code === 230001 || response.code === 230011) return 'missing';
+      if (response.code) return 'unknown';
+      const item = response.data?.items?.[0] as (TopicMessage & { deleted?: boolean }) | undefined;
+      if (!item?.message_id || item.deleted) return 'missing';
+      if (item.chat_id && item.chat_id !== physicalChatId) return 'missing';
+      return 'valid';
+    } catch (error) {
+      const code = (error as { code?: unknown; response?: { data?: { code?: unknown } } } | undefined)?.response?.data?.code
+        ?? (error as { code?: unknown } | undefined)?.code;
+      if (code === 230001 || code === 230011) return 'missing';
+      return 'unknown';
+    }
+  }
+
   private resolveCustomerServiceTopic(chatId: string, message: TopicMessage) {
     return resolveTopicAddress(chatId, message, (id) => this.getTopicMessage(id), async (threadId) => {
       const response = await this.restClient!.im.message.list({ params: {

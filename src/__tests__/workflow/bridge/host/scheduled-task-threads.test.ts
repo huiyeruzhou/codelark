@@ -15,6 +15,7 @@ import { _testOnly, registerAdapter } from '../../../../bridge/host/manager.js';
 import { listThenTasks, updateThenTask, finishLoopIteration, createThenTask, claimNextPendingThenTaskForSession } from '../../../../bridge/automation/then-tasks.js';
 import { listEveryTasks } from '../../../../bridge/automation/every-tasks.js';
 import { parseLoopDeadline } from '../../../../bridge/automation/loop-deadline.js';
+import { ensureScheduledTaskReplyTarget } from '../../../../bridge/automation/task-reply-target.js';
 
 const address = { channelType: 'feishu-scheduled', channelProvider: 'feishu', chatId: 'oc_scheduled', userId: 'ou_test' };
 class Adapter extends BaseChannelAdapter {
@@ -26,10 +27,16 @@ class Adapter extends BaseChannelAdapter {
   ends: Array<{ status: string; text: string }> = [];
   titleResult?: SendResult;
   titleCount = 0;
+  verifyTargetResult: 'valid' | 'missing' | 'unknown' = 'valid';
+  verifyTargetCalls: string[] = [];
   async start() {} async stop() {} isRunning() { return true; }
   consumeOne(): Promise<InboundMessage | null> { return Promise.resolve(null); }
   validateConfig() { return null; } isAuthorized() { return true; }
   supportsStructuredStreamingUi() { return true; }
+  async verifyThreadReplyTarget(_chatId: string, messageId: string) {
+    this.verifyTargetCalls.push(messageId);
+    return this.verifyTargetResult;
+  }
   async send(message: OutboundMessage) {
     this.sent.push(message);
     if (message.startNewThread) return this.titleResult || { ok: true, messageId: `om_generated_title_${++this.titleCount}` };
@@ -508,4 +515,84 @@ it('rejects automatic titles in isolated customer-service topics before sending 
   assert.equal(f.adapter.sent.filter(m => m.startNewThread).length, 0);
   assert.equal(f.store.getChannelChat(address.channelType, originalTopic)?.bridgeSessionId, f.binding.bridgeSessionId);
   assert(f.adapter.sent.some(m => m.text.includes('隔离客服话题暂不支持自动创建新话题')));
+});
+
+it('reuses one topic root across manual inputs sharing the same threadKey and supports custom threadTitle', async () => {
+  const f = fixture();
+  const concurrentTargets = await Promise.all([
+    ensureScheduledTaskReplyTarget({
+      adapter: f.adapter,
+      address,
+      bridgeSessionId: f.binding.bridgeSessionId,
+      source: 'manual',
+      prompt: '并发提醒 #1',
+      threadKey: 'exp28-concurrent',
+      threadTitle: 'EXP-28A/28B 并发守护',
+    }),
+    ensureScheduledTaskReplyTarget({
+      adapter: f.adapter,
+      address,
+      bridgeSessionId: f.binding.bridgeSessionId,
+      source: 'manual',
+      prompt: '并发提醒 #2',
+      threadKey: 'exp28-concurrent',
+      threadTitle: 'EXP-28A/28B 并发守护',
+    }),
+  ]);
+  assert.deepEqual(concurrentTargets, ['om_generated_title_1', 'om_generated_title_1']);
+  assert.equal(f.adapter.sent.filter(m => m.startNewThread).length, 1);
+
+  await f.send('【守护提醒 #1】首轮状态', {
+    messageId: 'manual:guard-1',
+    raw: { manualIngress: true, threadKey: 'exp28-guard', threadTitle: 'EXP-28A/28B 实验守护' },
+  });
+  await f.send('【守护提醒 #2】二轮状态', {
+    messageId: 'manual:guard-2',
+    raw: { manualIngress: true, threadKey: 'exp28-guard', threadTitle: 'EXP-28A/28B 实验守护' },
+  });
+  await f.send('【守护提醒 #3】后续刷新', {
+    messageId: 'manual:guard-3',
+    raw: { manualIngress: true, threadKey: 'exp28-guard' },
+  });
+
+  const roots = f.adapter.sent.filter(m => m.startNewThread);
+  assert.equal(roots.length, 2);
+  assert.equal(roots[1]?.text, 'Agent 消息：EXP-28A/28B 实验守护');
+  assert.deepEqual(f.adapter.starts.map(s => s.target), ['om_generated_title_2', 'om_generated_title_2', 'om_generated_title_2']);
+  assert.deepEqual(
+    f.adapter.sent.filter(m => m.text.includes('result: ')).map(m => m.replyToMessageId),
+    ['om_generated_title_2', 'om_generated_title_2', 'om_generated_title_2'],
+  );
+
+  // Transient verification errors preserve the existing topic root.
+  f.adapter.verifyTargetResult = 'unknown';
+  await f.send('【守护提醒 #4】瞬时校验未知', {
+    messageId: 'manual:guard-4',
+    raw: { manualIngress: true, threadKey: 'exp28-guard' },
+  });
+  assert.equal(f.adapter.sent.filter(m => m.startNewThread).length, 2);
+  assert.equal(f.adapter.starts.at(-1)?.target, 'om_generated_title_2');
+
+  // When the stored topic root was deleted, create and persist a fresh root.
+  f.adapter.verifyTargetResult = 'missing';
+  await f.send('【守护提醒 #5】原根消息已删重建', {
+    messageId: 'manual:guard-5',
+    raw: { manualIngress: true, threadKey: 'exp28-guard', threadTitle: 'EXP-28A/28B 实验守护' },
+  });
+  assert.equal(f.adapter.sent.filter(m => m.startNewThread).length, 3);
+  assert.equal(f.adapter.starts.at(-1)?.target, 'om_generated_title_3');
+});
+
+it('keeps ordinary timeline delivery when threadKey is used with thread mode off', async () => {
+  const f = fixture(false);
+  await f.send('ordinary refresh #1', {
+    messageId: 'manual:off-1',
+    raw: { manualIngress: true, threadKey: 'exp28-guard', threadTitle: 'EXP-28 守护' },
+  });
+  await f.send('ordinary refresh #2', {
+    messageId: 'manual:off-2',
+    raw: { manualIngress: true, threadKey: 'exp28-guard' },
+  });
+  assert.equal(f.adapter.sent.filter(m => m.startNewThread).length, 0);
+  assert.deepEqual(f.adapter.sent.filter(m => m.text.includes('result: ')).map(m => m.replyToMessageId), [undefined, undefined]);
 });

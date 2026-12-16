@@ -138,6 +138,31 @@ describe('condition monitor lifecycle', () => {
     const args = JSON.parse(fs.readFileSync(argumentsPath, 'utf8')) as string[];
     assert.deepEqual(args.slice(-2), ['--idempotency-key', 'stable-monitor-uuid']);
     assert.deepEqual(args.slice(0, 2), ['send', 'message']);
+
+    const agentScriptPath = path.join(root, 'template-agent-thread.py');
+    fs.writeFileSync(
+      agentScriptPath,
+      fs.readFileSync(templatePath, 'utf8')
+        .replace('DELIVERY_KIND = "message"', 'DELIVERY_KIND = "agent"')
+        .replace('THREAD_KEY = ""', 'THREAD_KEY = "exp28-guard"')
+        .replace('THREAD_TITLE = ""', 'THREAD_TITLE = "EXP-28 守护"')
+        .replace('raise NotImplementedError("Replace with a read-only condition check")', 'return True'),
+    );
+    const agentTick = spawnSync(python, [agentScriptPath, '--tick'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CODELARK_BIN: fakeCodelark,
+        CODELARK_MONITOR_ID: 'agent-monitor-uuid',
+      },
+    });
+    assert.equal(agentTick.status, 0, agentTick.stderr);
+    const agentArgs = JSON.parse(fs.readFileSync(argumentsPath, 'utf8')) as string[];
+    assert.deepEqual(agentArgs.slice(0, 2), ['send', 'agent']);
+    assert.ok(agentArgs.includes('--thread-key'));
+    assert.equal(agentArgs[agentArgs.indexOf('--thread-key') + 1], 'exp28-guard');
+    assert.equal(agentArgs[agentArgs.indexOf('--thread-title') + 1], 'EXP-28 守护');
+    assert.deepEqual(agentArgs.slice(-2), ['--idempotency-key', 'agent-monitor-uuid']);
   });
 
   it('treats exit 1 as a silent pending poll and exit 0 as notification success', async () => {

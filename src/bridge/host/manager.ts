@@ -286,6 +286,7 @@ import {
   updateThenTask,
   type ThenTask,
 } from '../automation/then-tasks.js';
+import { resetManualThreadLocksForTests } from '../automation/manual-threads.js';
 import {
   createInteractiveRuntime,
   type BridgeInteractiveRuntimeState,
@@ -1479,14 +1480,22 @@ function enqueueManualInput(request: ManualInputRequest): boolean {
   });
   const idempotencyKey = request.idempotencyKey?.trim();
   if (idempotencyKey && !claimAgentInputReceipt(idempotencyKey)) return false;
+  const replyToMessageId = request.replyToMessageId?.trim() || undefined;
+  const threadKey = request.threadKey?.trim() || undefined;
+  const threadTitle = request.threadTitle?.trim() || undefined;
   adapter.enqueueManualInboundMessage({
     messageId: idempotencyKey ? `manual:${idempotencyKey}` : `manual:${crypto.randomUUID()}`,
-    outputReplyToMessageId: request.replyToMessageId,
+    outputReplyToMessageId: replyToMessageId,
     address: targetAddress,
     text: request.text,
     contextText: formatAgentSourceXml(request.source, target.bridgeSessionId),
     timestamp: Date.now(),
-    raw: { manualIngress: true, source: request.source },
+    raw: {
+      manualIngress: true,
+      source: request.source,
+      ...(threadKey ? { threadKey } : {}),
+      ...(threadTitle ? { threadTitle } : {}),
+    },
   });
   return true;
 }
@@ -1501,6 +1510,9 @@ export async function receiveAgentInput(request: AgentInputRequest): Promise<voi
     text: request.text,
     codelarkHome: request.codelarkHome,
     idempotencyKey: request.idempotencyKey,
+    replyToMessageId: request.replyToMessageId,
+    threadKey: request.threadKey,
+    threadTitle: request.threadTitle,
   });
 }
 
@@ -1688,6 +1700,9 @@ export async function sendAgentMessageFromBinding(
       text: instruction.text,
       source,
       idempotencyKey: instruction.idempotencyKey,
+      replyToMessageId: instruction.replyToMessageId,
+      threadKey: instruction.threadKey,
+      threadTitle: instruction.threadTitle,
     });
     return;
   }
@@ -1698,6 +1713,9 @@ export async function sendAgentMessageFromBinding(
       source,
       codelarkHome: instruction.codelarkHome,
       idempotencyKey: instruction.idempotencyKey,
+      replyToMessageId: instruction.replyToMessageId,
+      threadKey: instruction.threadKey,
+      threadTitle: instruction.threadTitle,
     });
     if (!target.accepted) return;
     if (target.internalChatId === sourceBinding.id) return;
@@ -5369,13 +5387,20 @@ async function handleMessage(
   acpInputBatch?: InboundMessage[],
 ): Promise<void> {
   const { store } = getBridgeContext();
-  if ((msg.raw as { manualIngress?: boolean } | undefined)?.manualIngress
+  const manualRaw = msg.raw as { manualIngress?: boolean; threadKey?: string; threadTitle?: string } | undefined;
+  if (manualRaw?.manualIngress
     && !msg.outputReplyToMessageId && !isBridgeCommandText(msg.text) && !msg.callbackData) {
     const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
     if (binding) {
       try {
-        const target = await ensureScheduledTaskReplyTarget({ adapter, address: msg.address,
-          bridgeSessionId: binding.bridgeSessionId, source: 'manual', prompt: msg.text,
+        const target = await ensureScheduledTaskReplyTarget({
+          adapter,
+          address: msg.address,
+          bridgeSessionId: binding.bridgeSessionId,
+          source: 'manual',
+          prompt: msg.text,
+          threadKey: manualRaw.threadKey,
+          threadTitle: manualRaw.threadTitle,
         });
         if (target) msg = { ...msg, outputReplyToMessageId: target };
       } catch (error) {
@@ -6702,6 +6727,7 @@ function resetStateForTests(): void {
   state.mirrorIgnoredTurnIds.clear();
   INTERACTIVE_RUNTIME.resetSessionExecutor();
   TURN_COORDINATOR.clear();
+  resetManualThreadLocksForTests();
   state.mirrorSyncInFlight = false;
   state.claudeMirrorSyncInFlight = false;
   state.kimiMirrorSyncInFlight = false;

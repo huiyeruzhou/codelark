@@ -23,6 +23,8 @@ import {
 } from '../../../bridge/control/service-discovery.js';
 import { UrgentRateLimitError } from '../../../bridge/control/urgent-rate-limiter.js';
 import { formatAgentSourceXml, listDiscoveredBridgeSessions } from '../../../bridge/control/session-catalog.js';
+import { CODELARK_HOME } from '../../../configuration/paths.js';
+import { createConfigService } from '../../../configuration/service.js';
 import type { BridgeStore, BridgeSession } from '../../../domain/index.js';
 
 it('reads one fresh session snapshot per control query instead of reloading it for every chat', () => {
@@ -41,6 +43,41 @@ it('reads one fresh session snapshot per control query instead of reloading it f
   sessions = sessions.map(session => session.id === 'a' ? { ...session, runtime_status: 'idle' } : session);
   assert.equal(query()[0]?.runtimeStatus, 'idle', 'the next request observes external session updates');
   assert.equal(reads, 2);
+});
+
+it('surfaces threadMode only for non-isolated chats configured in threadReplyChats', () => {
+  const configPath = path.join(CODELARK_HOME, 'config.toml');
+  try {
+    createConfigService({ migrate: false, env: {} }).set({ kind: 'home' }, {
+      channels: [{
+        id: 'feishu-main',
+        provider: 'feishu',
+        alias: 'Feishu',
+        enabled: true,
+        config: { threadReplyChats: ['oc_threaded'] },
+      }],
+    });
+    const sessions = [
+      { id: 's1', name: 'Threaded', runtime: { activeRuntime: 'cursor' }, runtime_status: 'idle' },
+      { id: 's2', name: 'Main', runtime: { activeRuntime: 'cursor' }, runtime_status: 'idle' },
+      { id: 's3', name: 'Topic', runtime: { activeRuntime: 'cursor' }, runtime_status: 'idle' },
+    ] as BridgeSession[];
+    const store = {
+      listSessions: () => sessions,
+      listChannelChats: () => [
+        { id: 'c1', bridgeSessionId: 's1', chatId: 'oc_threaded', channelType: 'feishu-main' },
+        { id: 'c2', bridgeSessionId: 's2', chatId: 'oc_plain', channelType: 'feishu-main' },
+        { id: 'c3', bridgeSessionId: 's3', chatId: 'feishu-topic:oc_threaded:om_root', channelType: 'feishu-main' },
+      ],
+    } as unknown as BridgeStore;
+    const getAdapter = () => ({ isRunning: () => true, provider: 'feishu', getBotDisplayName: () => 'Bot' }) as any;
+    const discovered = listDiscoveredBridgeSessions({ store, getAdapter, codelarkHome: CODELARK_HOME });
+    assert.equal(discovered.find((item) => item.bridgeSessionId === 's1')?.threadMode, true);
+    assert.equal(discovered.find((item) => item.bridgeSessionId === 's2')?.threadMode, undefined);
+    assert.equal(discovered.find((item) => item.bridgeSessionId === 's3')?.threadMode, undefined);
+  } finally {
+    fs.rmSync(configPath, { force: true });
+  }
 });
 
 describe('bridge control service', () => {

@@ -64,4 +64,7 @@ codelark monitor cancel "<stable-task-id>" --home "<owner-codelark-home>"
 
 Report the script path, stable task ID, interval, exact target, notification shape, mention choice, and dry-check result to the user.
 
-话题通知：`DELIVERY_KIND="message"` 时，把目标群中本次发起消息的真实 `om_` ID 固定到 `REPLY_TO_MESSAGE_ID`，模板通过 `codelark send message --reply-to` 传递。在目标群启用 `/thread-mode on` 后，通知会进入该消息的话题。不要使用监控 UUID、会话 ID、其他群消息或运行时最新消息作为目标；跨群通知必须单独指定目标群的话题来源。`agent` 通知是向模型提交任务，不代表平台话题回复。
+话题通知（可选；在 `/thread-mode on` 群聊里自动开启）：
+- 话题参数（`REPLY_TO_MESSAGE_ID`、`THREAD_KEY`、`THREAD_TITLE`）均为**可选**；普通主时间线群聊或单次通知可留空。即使配置了 `THREAD_KEY`，目标群未开启 `/thread-mode on` 时也会自动按普通主时间线发送，不会建帖。
+- `DELIVERY_KIND="message"` 时，仅当需要将通知回复到指定话题时，才把目标群中本次发起消息的真实 `om_` ID 固定到 `REPLY_TO_MESSAGE_ID`（模板通过 `codelark send message --reply-to` 传递）。在目标群启用 `/thread-mode on` 后，通知会进入该消息的话题。不要使用监控 UUID、会话 ID、其他群消息或运行时最新消息作为目标；跨群通知必须单独指定目标群的话题来源。
+- `DELIVERY_KIND="agent"` 时，**特别是在目标群已开启 `/thread-mode on`（例如 `codelark sessions --json` 返回 `"thread_mode": true`）的群聊里**，持续守护/多次刷新应**自动开启**稳定的 `THREAD_KEY`（可选配 `THREAD_TITLE`），通过 `codelark send agent --thread-key` 在目标群首次触发时自动创建一次话题根消息并在后续所有刷新中复用同一 thread，避免主时间线刷屏（若用户明确要求每次唤醒单独开帖或指定了已有 `REPLY_TO_MESSAGE_ID`，则按用户要求留空或传 `--reply-to <om_...>`）。`agent` 通知仍是向模型提交任务，不代表直接发送静态平台通知。

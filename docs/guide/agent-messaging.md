@@ -81,7 +81,13 @@ codelark sessions --home /home/user/.codelark --chat-name "项目群" --bot-name
 <clk-input>{"target":"target-from-codelark-sessions","text":"请检查训练状态并回复我"}</clk-input>
 ```
 
-复合筛选只用于 CLI 发现阶段；发送阶段只使用唯一结果的 `target`，不再要求模型理解或拼接内部 binding、平台群 ID 和 CodeLark Home。目标 Bridge 明确接受后，源群当前对话卡的历史区追加一条 `✉️ 已发送 · <目标群聊> — <正文摘要>` 事件；默认收起，展开后只显示未截断的完整正文，不重复目标群聊或 Bot 名。目标群直接在接收 Agent 的常规对话卡中看到输入，不再额外插入一张“收到 Agent 消息”卡。若源群没有可合并的活动对话卡，则发送紧凑的独立成功回执，避免后台发送静默无记录。离线、无匹配或多匹配仍在源群显示独立失败卡，不会假报成功。
+复合筛选只用于 CLI 发现阶段；发送阶段只使用唯一结果的 `target`，不再要求模型理解或拼接内部 binding、平台群 ID 和 CodeLark Home。当目标群开启了 `/thread-mode on` 时，`codelark sessions --json` 会额外返回 `"thread_mode": true`。目标 Bridge 明确接受后，源群当前对话卡的历史区追加一条 `✉️ 已发送 · <目标群聊> — <正文摘要>` 事件；默认收起，展开后只显示未截断的完整正文，不重复目标群聊或 Bot 名。目标群直接在接收 Agent 的常规对话卡中看到输入，不再额外插入一张“收到 Agent 消息”卡。若源群没有可合并的活动对话卡，则发送紧凑的独立成功回执，避免后台发送静默无记录。离线、无匹配或多匹配仍在源群显示独立失败卡，不会假报成功。
+
+对于通过 CLI 发起的跨 Agent / 监控通知（`codelark send agent`），还支持一组**可选**的话题参数（仅在目标群开启 `/thread-mode on` 时自动生效；目标群未开启时自动回落到群主时间线）：
+
+- `--reply-to <om_...>`：直接回复并续接目标群的指定已有话题（与 `--thread-key` / `--thread-title` 互斥，且不能传 `manual:` 合成 ID）。
+- `--thread-key <key>`（可选配 `--thread-title <title>`）：按稳定键在目标群自动首次创建一条话题根消息（标题默认取正文首行，指定 `--thread-title` 时格式化为 `Agent 消息：<title>`），映射持久化在 `<CODELARK_HOME>/data/manual-threads.json`；后续携带同一 `--thread-key` 的刷新会在同群锁保护与 `im.message.get` 根消息存活校验后复用同一个 thread，若原根消息已被删除/撤回则自动重建并更新映射（瞬时权限或网络异常时保留原映射不误覆盖）。
+- 持续守护或多次刷新的 `condition-monitor` 若目标群已开启 `/thread-mode on`（`"thread_mode": true`），应自动开启稳定的 `THREAD_KEY`，把同一批唤醒与回复收拢到同一个 thread 中；单次通知或普通主时间线群聊保持留空即可。
 
 输出保持单一：discovery 只展示 canonical Bridge/session UUID。输入保持兼容：如果调用方已有 binding UUID、飞书 `oc_...` 群 ID 或 Bridge/session UUID，三者都可以原样作为同一个字符串 `target`；resolver 在内部统一收敛到当前 binding。
 

@@ -12,6 +12,7 @@ export interface DiscoveredBridgeSession {
   channelType: string;
   runtime: string;
   runtimeStatus: string;
+  threadMode?: boolean;
   cwd?: string;
   updatedAt?: string;
 }
@@ -32,6 +33,10 @@ export interface ManualInputRequest {
   idempotencyKey?: string;
   /** Real platform message that owns this input's output topic. */
   replyToMessageId?: string;
+  /** Stable key used to create once and reuse one topic root per target chat. */
+  threadKey?: string;
+  /** Optional custom root title when creating a manual/thread-key topic. */
+  threadTitle?: string;
 }
 
 export interface AgentSendInstruction {
@@ -39,6 +44,9 @@ export interface AgentSendInstruction {
   text: string;
   codelarkHome?: string;
   idempotencyKey?: string;
+  replyToMessageId?: string;
+  threadKey?: string;
+  threadTitle?: string;
 }
 
 export interface AgentInputRequest {
@@ -47,6 +55,9 @@ export interface AgentInputRequest {
   text: string;
   codelarkHome?: string;
   idempotencyKey?: string;
+  replyToMessageId?: string;
+  threadKey?: string;
+  threadTitle?: string;
 }
 
 export interface PlatformMessageRequest {

@@ -69,6 +69,36 @@ describe('cli entrypoint', () => {
       idempotencyKey: 'monitor-uuid',
     });
     assert.deepEqual(parseSendArgs([
+      'agent', '--source', 'source-session', '--target', 'target-session', '--text', 'refresh #1',
+      '--thread-key', 'exp28-guard', '--thread-title', 'EXP-28 守护',
+    ]), {
+      mode: 'agent', source: 'source-session', sourceHome: undefined,
+      target: 'target-session', targetHome: undefined, text: 'refresh #1',
+      threadKey: 'exp28-guard', threadTitle: 'EXP-28 守护',
+    });
+    assert.deepEqual(parseSendArgs([
+      'agent', '--source', 'source-session', '--target', 'target-session', '--text', 'refresh #2',
+      '--reply-to', 'om_existing_topic',
+    ]), {
+      mode: 'agent', source: 'source-session', sourceHome: undefined,
+      target: 'target-session', targetHome: undefined, text: 'refresh #2',
+      replyToMessageId: 'om_existing_topic',
+    });
+    assert.throws(() => parseSendArgs([
+      'agent', '--source', 's', '--target', 't', '--text', 'x',
+      '--reply-to', 'om_1', '--thread-key', 'k',
+    ]), /不能同时使用/u);
+    assert.throws(() => parseSendArgs([
+      'agent', '--source', 's', '--target', 't', '--text', 'x',
+      '--reply-to', 'om_1', '--thread-title', 'title',
+    ]), /不能同时使用/u);
+    assert.throws(() => parseSendArgs([
+      'agent', '--source', 's', '--target', 't', '--text', 'x', '--reply-to', 'manual:abc',
+    ]), /manual:/u);
+    assert.throws(() => parseSendArgs([
+      'agent', '--source', 's', '--target', 't', '--text', 'x', '--thread-key', '   ',
+    ]), /--thread-key 不能为空/u);
+    assert.deepEqual(parseSendArgs([
       'message', '--target', 'target-session', '--msg-type', 'interactive',
       '--content', '{"header":{"template":"green"}}', '--reply-to', 'om_monitor_origin',
     ]), {
@@ -76,6 +106,8 @@ describe('cli entrypoint', () => {
       msgType: 'interactive', content: { header: { template: 'green' } }, replyToMessageId: 'om_monitor_origin',
     });
     assert.match(buildSendHelpText(), /msg_type \+ content/u);
+    assert.match(buildSendHelpText(), /--thread-key/u);
+    assert.match(buildSendHelpText(), /可选.*\/thread-mode on/u);
     assert.match(buildSendHelpText(), /ok=true.*非零状态.*检查结果/su);
     assert.deepEqual(JSON.parse(formatSendResult({
       bridgeSessionId: 'target-session',
@@ -85,6 +117,17 @@ describe('cli entrypoint', () => {
       target: 'target-session',
       chat_name: '目标群',
       delivery: 'agent',
+    });
+    assert.deepEqual(JSON.parse(formatSendResult({
+      bridgeSessionId: 'target-session',
+      chatName: '目标群',
+      threadKey: 'exp28-guard',
+    }, 'agent')), {
+      ok: true,
+      target: 'target-session',
+      chat_name: '目标群',
+      delivery: 'agent',
+      thread_key: 'exp28-guard',
     });
   });
 
@@ -157,6 +200,16 @@ describe('cli entrypoint', () => {
       codelark_home: '/srv/qaq',
       runtime: 'codex',
       runtime_status: 'idle',
+      cwd: '/workspace/gamma',
+    }]);
+    assert.deepEqual(JSON.parse(formatSessionsJson([{ ...sessions[0], threadMode: true }])), [{
+      target: 'bridge-1',
+      chat_name: '[qaq]diffusion-gamma-rl',
+      bot_name: 'gamma',
+      codelark_home: '/srv/qaq',
+      runtime: 'codex',
+      runtime_status: 'idle',
+      thread_mode: true,
       cwd: '/workspace/gamma',
     }]);
     assert.match(buildSessionsHelpText(), /--chat-name/u);
