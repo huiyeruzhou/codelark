@@ -7,6 +7,7 @@ import { cursorCliModel } from '../cursor/acp-commands.js';
 import { withCursorCompaction } from '../cursor/compact-client.js';
 import { withCursorGoalContinuation } from '../cursor/goal-continuation.js';
 import { cursorAcpSteeringOptions } from '../cursor/acp-steering-patch.js';
+import { clearCursorParentSessionEnv } from '../cursor/environment.js';
 import { doubaoAcpSteeringOptions } from '../doubao/acp-steering-patch.js';
 import {
   ACP_HOST_PROTOCOL_VERSION,
@@ -464,11 +465,11 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
 
     session.ready = (async () => {
       const sanitizedEnv = sanitizeEnv(params.env);
-      if (
-        (hostProfile === 'cursor' || params.authenticateParams?.methodId === 'cursor_login')
-        && sanitizedEnv.NO_OPEN_BROWSER === undefined
-      ) {
-        sanitizedEnv.NO_OPEN_BROWSER = '1';
+      if (hostProfile === 'cursor' || params.authenticateParams?.methodId === 'cursor_login') {
+        clearCursorParentSessionEnv(sanitizedEnv, params.env);
+        if (sanitizedEnv.NO_OPEN_BROWSER === undefined) {
+          sanitizedEnv.NO_OPEN_BROWSER = '1';
+        }
       }
       const startOptions: AcpClientOptions = {
         executable: params.executable,

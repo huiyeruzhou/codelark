@@ -1,4 +1,5 @@
 import { AcpClient, type AcpClientOptions, type AcpConnection } from './client.js';
+import { clearCursorParentSessionEnv } from '../cursor/environment.js';
 import { hasAcpSessionCapability } from './host-protocol.js';
 import { redactAcpDiagnostic, type AcpCapabilitiesSnapshot, type AcpProbeSnapshot } from './registry.js';
 
@@ -65,8 +66,11 @@ export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbe
       else mergedEnv[k] = v;
     }
   }
-  if (input.authenticateMethodId === 'cursor_login' && mergedEnv.NO_OPEN_BROWSER === undefined) {
-    mergedEnv.NO_OPEN_BROWSER = '1';
+  if (input.authenticateMethodId === 'cursor_login') {
+    clearCursorParentSessionEnv(mergedEnv, input.env);
+    if (mergedEnv.NO_OPEN_BROWSER === undefined) {
+      mergedEnv.NO_OPEN_BROWSER = '1';
+    }
   }
   const clientOptions: AcpClientOptions = {
     executable: input.command,

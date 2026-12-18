@@ -1099,3 +1099,77 @@ it('sets NO_OPEN_BROWSER=1 for hosted Cursor ACP and recovers when authenticate 
   assert.equal(events.find(e => e.type === 'text')?.data, '登录恢复成功');
   assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
 });
+
+it('strips inherited Cursor worker AGENT_CLI_CREDENTIAL_STORE=memory and worker CURSOR_DATA_DIR from hosted ACP and login', async t => {
+  const { CursorLoginManager } = await import('../../../../runtime/cursor/login.js');
+  const { EventEmitter } = await import('node:events');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-worker-env-'));
+  const observedHostEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+  const prevKeys = [
+    'AGENT_CLI_CREDENTIAL_STORE',
+    'CURSOR_AGENT',
+    'CURSOR_AGENT_WORKER_EXTENSION',
+    'CURSOR_AGENT_WORKER_ID',
+    'CURSOR_DATA_DIR',
+  ] as const;
+  const saved = new Map(prevKeys.map((k) => [k, process.env[k]]));
+  process.env.AGENT_CLI_CREDENTIAL_STORE = 'memory';
+  process.env.CURSOR_AGENT = '1';
+  process.env.CURSOR_AGENT_WORKER_EXTENSION = '1';
+  process.env.CURSOR_AGENT_WORKER_ID = 'worker-abc';
+  process.env.CURSOR_DATA_DIR = '/tmp/anysphere.cursor-agent-worker/worker-data/worker-abc';
+
+  const server = await startAcpHostServer({
+    socketPath: acpHostEndpoint(home),
+    clientFactory: async (opts) => {
+      observedHostEnvs.push(opts.env);
+      const client = new FakeAcp();
+      client.onPrompt = () => {
+        client.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } });
+        client.end();
+      };
+      return client;
+    },
+  });
+  const host = await tryConnectExistingAcpHost(home);
+  assert(host);
+  t.after(async () => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    host.detach();
+    await server.close(true);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const provider = new CursorAcpProvider(undefined, { useHost: true, hostClient: host });
+  const events = await collect(provider.streamChat({
+    sessionId: `bridge-${randomUUID()}`,
+    workingDirectory: home,
+    prompt: 'hello',
+  }));
+  assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
+  assert.equal(observedHostEnvs.length, 1);
+  assert.equal(observedHostEnvs[0]?.AGENT_CLI_CREDENTIAL_STORE, undefined);
+  assert.equal(observedHostEnvs[0]?.CURSOR_AGENT_WORKER_EXTENSION, undefined);
+  assert.equal(observedHostEnvs[0]?.CURSOR_DATA_DIR, undefined);
+
+  let loginEnv: NodeJS.ProcessEnv | undefined;
+  const loginMgr = new CursorLoginManager((_exec, env) => {
+    loginEnv = env;
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      exitCode: 0,
+      signalCode: null,
+      kill: () => true,
+    });
+    queueMicrotask(() => child.emit('close', 0));
+    return child as any;
+  });
+  await loginMgr.wait('agent', () => {}, undefined, process.env);
+  assert.equal(loginEnv?.AGENT_CLI_CREDENTIAL_STORE, undefined);
+  assert.equal(loginEnv?.CURSOR_AGENT_WORKER_EXTENSION, undefined);
+  assert.equal(loginEnv?.CURSOR_DATA_DIR, undefined);
+});

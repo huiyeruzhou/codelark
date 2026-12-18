@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CODELARK_HOME } from '../../configuration/paths.js';
+import { clearCursorParentSessionEnv } from '../cursor/environment.js';
 import { AcpRpcError } from './client.js';
 import {
   ACP_HOST_PROTOCOL_VERSION,
@@ -344,7 +345,7 @@ function currentHome(): string {
 }
 
 function buildHostChildEnv(home: string, socketPath: string, codeHash: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = clearCursorParentSessionEnv({ ...process.env });
   delete env.NODE_OPTIONS;
   env.CODELARK_HOME = home;
   env.CODELARK_ACP_HOST_SOCKET = socketPath;

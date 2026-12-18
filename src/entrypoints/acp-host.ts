@@ -11,6 +11,7 @@ import path from 'node:path';
 import { CODELARK_HOME } from '../configuration/paths.js';
 import { acpHostEndpoint, acpHostStateFile } from '../runtime/acp/host-protocol.js';
 import { startAcpHostServer } from '../runtime/acp/host-server.js';
+import { clearCursorParentSessionEnv } from '../runtime/cursor/environment.js';
 import { applyStandardLarkCliEnv } from '../shared/lark-cli-env.js';
 
 function writeHostState(filePath: string, payload: Record<string, unknown>): void {
@@ -35,6 +36,7 @@ function removeHostState(filePath: string): void {
 
 async function main(): Promise<void> {
   applyStandardLarkCliEnv();
+  clearCursorParentSessionEnv(process.env);
   // Never die when the launching bridge or terminal exits.
   process.on('SIGHUP', () => {});
 

@@ -12,6 +12,7 @@ import { feishuSetupUserAuthScopeArgument } from '../channels/feishu/permissions
 import { createConfigService } from '../configuration/service.js';
 import type { ConfigPatch, ConfigV2 } from '../configuration/schema.js';
 import { buildStandardLarkCliEnv } from '../shared/lark-cli-env.js';
+import { clearCursorParentSessionEnv } from '../runtime/cursor/environment.js';
 import {
   clearStaleBridgeInstanceLock,
   readBridgeInstanceLock,
@@ -653,6 +654,7 @@ function buildDaemonEnv(
   }
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_CHILD_SESSION;
+  clearCursorParentSessionEnv(env);
   return env;
 }
 

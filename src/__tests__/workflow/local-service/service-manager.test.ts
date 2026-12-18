@@ -239,6 +239,11 @@ describe('service-manager startup config and daemon env', () => {
       'PATH',
       'CLAUDECODE',
       'CLAUDE_CODE_CHILD_SESSION',
+      'AGENT_CLI_CREDENTIAL_STORE',
+      'CURSOR_AGENT',
+      'CURSOR_AGENT_WORKER_EXTENSION',
+      'CURSOR_AGENT_WORKER_ID',
+      'CURSOR_DATA_DIR',
     ];
     const previousEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 
@@ -247,6 +252,11 @@ describe('service-manager startup config and daemon env', () => {
       process.env.CODELARK_AGENT = 'user-env-agent';
       process.env.CLAUDECODE = 'legacy-flag';
       process.env.CLAUDE_CODE_CHILD_SESSION = '1';
+      process.env.AGENT_CLI_CREDENTIAL_STORE = 'memory';
+      process.env.CURSOR_AGENT = '1';
+      process.env.CURSOR_AGENT_WORKER_EXTENSION = '1';
+      process.env.CURSOR_AGENT_WORKER_ID = 'worker-123';
+      process.env.CURSOR_DATA_DIR = '/tmp/anysphere.cursor-agent-worker/worker-data/worker-123';
       process.env.LARK_CHANNEL = '1';
       process.env.LARK_CHANNEL_HOME = home;
       process.env.LARK_CHANNEL_CONFIG = path.join(home, 'runtime', 'lark-cli-source', 'config.json');
@@ -307,6 +317,11 @@ describe('service-manager startup config and daemon env', () => {
       assert.notEqual(pathEntries[0], runtimeBinDir);
       assert.equal(env.CLAUDECODE, undefined);
       assert.equal(env.CLAUDE_CODE_CHILD_SESSION, undefined);
+      assert.equal(env.AGENT_CLI_CREDENTIAL_STORE, undefined);
+      assert.equal(env.CURSOR_AGENT, undefined);
+      assert.equal(env.CURSOR_AGENT_WORKER_EXTENSION, undefined);
+      assert.equal(env.CURSOR_AGENT_WORKER_ID, undefined);
+      assert.equal(env.CURSOR_DATA_DIR, undefined);
     } finally {
       if (previousToml === null) fs.rmSync(configTomlPath, { force: true });
       else fs.writeFileSync(configTomlPath, previousToml, 'utf-8');

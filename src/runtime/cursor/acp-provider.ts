@@ -10,6 +10,7 @@ import type { PendingPermissions } from '../permission-gateway.js';
 import { sseEvent } from '../sse.js';
 import { consumeSseEvents } from '../sse-stream-decoder.js';
 import { CURSOR_ACP_AUTH_FAILURE, cursorLoginManager } from './login.js';
+import { clearCursorParentSessionEnv } from './environment.js';
 import {
   assertCursorAcpRestrictiveResume,
   cursorAcpSessionStorePath,
@@ -582,7 +583,7 @@ export class CursorAcpProvider implements LLMProvider {
               notice('Cursor 登录已失效，正在发起官方登录。授权后会恢复原会话继续；停止按钮可取消等待。');
               await cursorLoginManager.wait(provider.options.executable || resolveCursorAcpExecutable(), url => {
                 notice(`Cursor 登录已失效：[点击登录 Cursor](${url})。完成网页授权后会自动继续；停止按钮可取消等待。`);
-              }, abort.signal, { ...process.env, ...provider.options.env });
+              }, abort.signal, clearCursorParentSessionEnv({ ...process.env, ...provider.options.env }, provider.options.env));
               abort.signal.throwIfAborted();
               if (result.hosted_turn_id) {
                 const host = provider.options.hostClient || peekSharedAcpHostClient();

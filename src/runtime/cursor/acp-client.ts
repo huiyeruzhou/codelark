@@ -6,6 +6,7 @@ import { cursorCliModel } from './acp-commands.js';
 import { withCursorCompaction } from './compact-client.js';
 import { withCursorGoalContinuation } from './goal-continuation.js';
 import { cursorAcpSteeringOptions } from './acp-steering-patch.js';
+import { clearCursorParentSessionEnv } from './environment.js';
 
 export type CursorAcpMessage = AcpMessage;
 
@@ -33,7 +34,7 @@ export function resolveCursorAcpExecutable(): string {
 /** Owns only its ACP process and the temporary CLI compactor it starts. */
 export class CursorAcpClient extends AcpClient {
   static override async start(options: CursorAcpClientOptions): Promise<CursorAcpClient> {
-    const baseEnv = options.env || process.env;
+    const baseEnv = clearCursorParentSessionEnv({ ...(options.env || process.env) }, options.env);
     // Prevent cursor-agent `authenticate` from silently launching a browser and blocking until RPC timeout when logged out.
     const env: NodeJS.ProcessEnv = { ...baseEnv, NO_OPEN_BROWSER: baseEnv.NO_OPEN_BROWSER ?? '1' };
     const start = () => AcpClient.start(cursorAcpSteeringOptions({
