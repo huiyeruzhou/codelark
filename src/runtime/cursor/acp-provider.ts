@@ -1076,7 +1076,10 @@ export class CursorAcpProvider implements LLMProvider {
               executable: options.executable || resolveCursorAcpExecutable(),
               args: [...(options.args || []), ...(model ? ['--model', model] : []), ...(params.cursorForce === true ? ['--force'] : []), 'acp'],
               cwd,
-              env: options.env as Record<string, string | undefined> | undefined,
+              env: {
+                ...(options.env as Record<string, string | undefined> | undefined),
+                NO_OPEN_BROWSER: options.env?.NO_OPEN_BROWSER ?? '1',
+              },
               requestTimeoutMs: options.requestTimeoutMs,
               label: 'Cursor ACP',
               fingerprint: JSON.stringify({

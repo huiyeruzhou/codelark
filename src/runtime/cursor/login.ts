@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 
 export const CURSOR_AUTH_FAILURE = /Authentication (?:failed|required|error)|(?:credentials|API key).*(?:invalid|expired)|Press any key to log in/i;
-export const CURSOR_ACP_AUTH_FAILURE = /\[unauthenticated\]|authentication (?:required|failed)|not logged in|login required|please sign in to continue/i;
+export const CURSOR_ACP_AUTH_FAILURE = /\[unauthenticated\]|authentication (?:required|failed)|not logged in|login required|please sign in to continue|failed to open browser for login|login failed or timed out/i;
 export class CursorLoginError extends Error {}
 
 /** Only forward the official browser challenge, never CLI output or credentials. */

@@ -1040,3 +1040,62 @@ it('does not silently create a new session on -32602 when local store.db still e
   assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'failed');
   assert.match(events.find(e => e.type === 'error')?.data || '', new RegExp(`Session "${nativeId}" not found`));
 });
+
+it('sets NO_OPEN_BROWSER=1 for hosted Cursor ACP and recovers when authenticate rejects with browser login prompt', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-host-auth-browser-'));
+  const observedEnvs: Array<string | undefined> = [];
+  let attempt = 0;
+  const server = await startAcpHostServer({
+    socketPath: acpHostEndpoint(home),
+    clientFactory: async (opts) => {
+      observedEnvs.push(opts.env?.NO_OPEN_BROWSER);
+      attempt += 1;
+      const client = new FakeAcp();
+      if (attempt === 1) {
+        const origRequest = client.request.bind(client);
+        client.request = async <T = unknown>(method: string, params?: unknown): Promise<T> => {
+          if (method === 'authenticate') {
+            throw new AcpRpcError(
+              -32602,
+              'Invalid params',
+              { message: 'Failed to open browser for login. Please visit: https://cursor.com/loginDeepControl?challenge=test&uuid=123' },
+              'Cursor ACP',
+            );
+          }
+          return origRequest(method, params);
+        };
+      } else {
+        client.onPrompt = () => {
+          client.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '登录恢复成功' } });
+          client.end();
+        };
+      }
+      return client;
+    },
+  });
+  const host = await tryConnectExistingAcpHost(home);
+  assert(host);
+  let loginCalls = 0;
+  t.mock.method(cursorLoginManager, 'wait', async (_exec: string, notify: (url: string) => void) => {
+    loginCalls += 1;
+    notify('https://cursor.com/loginDeepControl?challenge=abc&uuid=def');
+  });
+  t.after(async () => {
+    host.detach();
+    await server.close(true);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const provider = new CursorAcpProvider(undefined, { useHost: true, hostClient: host });
+  const events = await collect(provider.streamChat({
+    sessionId: `bridge-${randomUUID()}`,
+    workingDirectory: home,
+    prompt: 'hello after login',
+  }));
+
+  assert.deepEqual(observedEnvs, ['1', '1']);
+  assert.equal(loginCalls, 1);
+  assert.ok(events.some(e => e.type === 'history_item' && /点击登录 Cursor/.test(e.data.content)));
+  assert.equal(events.find(e => e.type === 'text')?.data, '登录恢复成功');
+  assert.equal(events.find(e => e.type === 'result')?.data.outcome, 'completed');
+});

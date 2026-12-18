@@ -51,7 +51,7 @@ export function isAcpAuthRequiredError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   // The host also wraps local session errors (e.g. load unsupported) in -32000.
   if (asRecord(error).code === -32000 && !msg.startsWith('ACP Host (')) return true;
-  return /\b(?:authentication required|unauthenticated|not logged in|please login|please sign in)\b/iu.test(msg);
+  return /\b(?:authentication required|unauthenticated|not logged in|please login|please sign in)\b|failed to open browser for login|login failed or timed out/iu.test(msg);
 }
 
 export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbeSnapshot> {
@@ -64,6 +64,9 @@ export async function probeAcpAgent(input: ProbeAcpAgentInput): Promise<AcpProbe
       if (v === undefined) delete mergedEnv[k];
       else mergedEnv[k] = v;
     }
+  }
+  if (input.authenticateMethodId === 'cursor_login' && mergedEnv.NO_OPEN_BROWSER === undefined) {
+    mergedEnv.NO_OPEN_BROWSER = '1';
   }
   const clientOptions: AcpClientOptions = {
     executable: input.command,

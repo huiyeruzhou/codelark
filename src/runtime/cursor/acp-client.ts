@@ -33,15 +33,18 @@ export function resolveCursorAcpExecutable(): string {
 /** Owns only its ACP process and the temporary CLI compactor it starts. */
 export class CursorAcpClient extends AcpClient {
   static override async start(options: CursorAcpClientOptions): Promise<CursorAcpClient> {
+    const baseEnv = options.env || process.env;
+    // Prevent cursor-agent `authenticate` from silently launching a browser and blocking until RPC timeout when logged out.
+    const env: NodeJS.ProcessEnv = { ...baseEnv, NO_OPEN_BROWSER: baseEnv.NO_OPEN_BROWSER ?? '1' };
     const start = () => AcpClient.start(cursorAcpSteeringOptions({
       executable: options.executable || resolveCursorAcpExecutable(),
       args: options.args || ['acp'],
       cwd: options.cwd,
-      env: options.env,
+      env,
       requestTimeoutMs: options.requestTimeoutMs,
       label: 'Cursor ACP',
     }), (code, message, data) => new CursorAcpRpcError(code, message, data));
-    const client = withCursorCompaction(await start(), start, { executable: options.executable || resolveCursorAcpExecutable(), cwd: options.cwd, env: options.env, model: cursorCliModel(options.args) });
-    return withCursorGoalContinuation(client, options.env) as CursorAcpClient;
+    const client = withCursorCompaction(await start(), start, { executable: options.executable || resolveCursorAcpExecutable(), cwd: options.cwd, env, model: cursorCliModel(options.args) });
+    return withCursorGoalContinuation(client, env) as CursorAcpClient;
   }
 }

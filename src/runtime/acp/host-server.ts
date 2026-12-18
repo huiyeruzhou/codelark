@@ -463,11 +463,18 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     broadcastSessionState(session);
 
     session.ready = (async () => {
+      const sanitizedEnv = sanitizeEnv(params.env);
+      if (
+        (hostProfile === 'cursor' || params.authenticateParams?.methodId === 'cursor_login')
+        && sanitizedEnv.NO_OPEN_BROWSER === undefined
+      ) {
+        sanitizedEnv.NO_OPEN_BROWSER = '1';
+      }
       const startOptions: AcpClientOptions = {
         executable: params.executable,
         args: params.args,
         cwd: params.cwd,
-        env: sanitizeEnv(params.env),
+        env: sanitizedEnv,
         requestTimeoutMs: params.requestTimeoutMs ?? 30_000,
         label: params.label,
         stdinPipe: params.stdinPipe,
@@ -482,7 +489,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
       };
       const connection = await start();
       const client = hostProfile === 'cursor'
-        ? withCursorGoalContinuation(withCursorCompaction(connection, start, { executable: params.executable, cwd: params.cwd, env: sanitizeEnv(params.env), model: cursorCliModel(params.args) }), sanitizeEnv(params.env))
+        ? withCursorGoalContinuation(withCursorCompaction(connection, start, { executable: params.executable, cwd: params.cwd, env: sanitizedEnv, model: cursorCliModel(params.args) }), sanitizedEnv)
         : connection;
       session.client = client;
 
