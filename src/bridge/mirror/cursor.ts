@@ -172,7 +172,14 @@ export function reconcileBridgeMirrorCursor(
     const start = records.findIndex(record => record.turnId === cursor.lastEventTurnId);
     if (start >= 0) {
       const seen = new Set(cursor.seenTurnSignatures);
-      return { nextCursor, deliverableRecords: records.slice(start).filter(record => !seen.has(record.signature)), reset: false };
+      const closedCurrentTurn = cursor.lastEventType === 'task_complete'
+        || cursor.lastEventType === 'task_aborted'
+        || seen.has(`${cursor.lastEventTurnId}:end`);
+      const deliverableRecords = records.slice(start).filter((record) => {
+        if (closedCurrentTurn && record.turnId === cursor.lastEventTurnId) return false;
+        return !seen.has(record.signature);
+      });
+      return { nextCursor, deliverableRecords, reset: false };
     }
   }
 

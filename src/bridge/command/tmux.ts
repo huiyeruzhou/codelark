@@ -84,7 +84,7 @@ import {
   pasteCursorPromptAndSubmit,
   waitForCursorInputSubmitted,
 } from '../../runtime/cursor/tmux-provider.js';
-import { listCursorDesktopThreads } from '../../runtime/cursor/desktop-bridge-client.js';
+import { getCursorDesktopModels, listCursorDesktopThreads } from '../../runtime/cursor/desktop-bridge-client.js';
 import { inspectCursorDesktopHookActivity } from '../../runtime/cursor/desktop-diagnostics.js';
 import {
   findCursorSessionFileById,
@@ -783,23 +783,39 @@ async function buildCursorDesktopStatusResponse(
       return undefined;
     });
   const summary = findCursorSessionFileById(sessionId, getSessionWorkingDirectory(session) || undefined);
+  const isCloudThread = thread?.source === 'cloud' || summary?.desktopSource === 'cloud' || sessionId.startsWith('bc-');
   const transcript = summary?.filePath ? inspectCursorTranscriptTail(summary.filePath) : null;
-  const hook = await inspectCursorDesktopHookActivity(sessionId);
+  const hook = isCloudThread ? null : await inspectCursorDesktopHookActivity(sessionId);
+  const liveDesktopModel = isCloudThread && !summary?.model && thread
+    ? await getCursorDesktopModels(sessionId).then((result) => result.selectedModels[0]).catch(() => undefined)
+    : undefined;
   const backendStatus = thread?.status || (bridgeError ? 'bridge-error' : 'not-found');
-  const actualModel = hook?.model || hook?.modelId || summary?.model || resolveDisplayedCursorModel(session, binding);
+  const actualModel = hook?.model || hook?.modelId || summary?.model || liveDesktopModel || resolveDisplayedCursorModel(session, binding);
+  const sessionTypeLabel = summary?.isProject
+    ? 'Cursor Project (Cloud)'
+    : isCloudThread
+      ? 'Cursor Cloud'
+      : 'Cursor Desktop (Local)';
   const refreshedAt = formatLocalClockTime(Date.now()) || '--:--:--';
   const text = buildCommandFields(
     'Cursor Desktop 后端状态',
     [
       ['Provider', 'tmux'],
+      ['会话类型', sessionTypeLabel],
       ['Cursor session', sessionId],
       ['后端状态', backendStatus],
       ['标题', thread?.title || summary?.title],
       ['模型', actualModel],
       ['Generation', hook?.generationId],
-      ['最新活动', describeCursorHookStep(hook?.step, hook?.toolName)],
-      ['Hook 更新时间', hook?.updatedAt],
-      ['Transcript 末项', transcript ? [transcript.recordType, transcript.status].filter(Boolean).join(' · ') : '不可用'],
+      ...(!isCloudThread ? [
+        ['最新活动', describeCursorHookStep(hook?.step, hook?.toolName)] as [string, string],
+        ['Hook 更新时间', hook?.updatedAt] as [string, string | undefined],
+      ] : []),
+      ['Transcript 末项', transcript
+        ? [transcript.recordType, transcript.status].filter(Boolean).join(' · ')
+        : isCloudThread
+          ? '云端会话（通过 Desktop Bridge 实时同步）'
+          : '不可用'],
       ['Transcript 更新时间', transcript?.updatedAt],
       ['Transcript 大小', transcript ? `${transcript.size} bytes` : undefined],
       ['工作目录', summary?.cwd || getSessionWorkingDirectory(session)],
@@ -811,7 +827,9 @@ async function buildCursorDesktopStatusResponse(
     [
       backendStatus === 'running'
         ? 'running 来自 Cursor 客户端内部 agent/composer store；即使 transcript 暂无增量，也表示后端仍在执行。'
-        : '后端状态来自 Cursor Desktop Bridge；hook 与 transcript 仅用于补充诊断。',
+        : isCloudThread
+          ? '后端状态与模型来自 Cursor Desktop Bridge（云端/项目会话无本地 hook 与 JSONL transcript）。'
+          : '后端状态来自 Cursor Desktop Bridge；hook 与 transcript 仅用于补充诊断。',
       ...(intervalSeconds ? ['发送 `/tmux-screen stop` 停止刷新。'] : []),
     ],
     markdown,

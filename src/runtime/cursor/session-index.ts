@@ -6,7 +6,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { readCursorNativeMessages, cursorNativeToolKey, cursorVisibleThinkingSummary, type CursorNativeMessage } from './cli-store.js';
 import { CODELARK_HOME } from '../../configuration/paths.js';
-import { CursorDesktopSessionSource, statCursorDesktopStore } from './desktop-session-source.js';
+import {
+  CursorDesktopBridgeSessionSource,
+  CursorDesktopSessionSource,
+  statCursorDesktopStore,
+  type CursorDesktopSnapshot,
+} from './desktop-session-source.js';
+import { listCursorDesktopThreads, readCursorDesktopEvents } from './desktop-bridge-client.js';
 import { readCursorToolActivity } from './tool-activity.js';
 
 import type {
@@ -27,6 +33,8 @@ export interface CursorSessionFileSummary {
   storePath?: string;
   filePath?: string;
   transport: 'cli' | 'desktop';
+  desktopSource?: 'local' | 'cloud';
+  isProject?: boolean;
 }
 
 export interface CursorTranscriptTailStatus {
@@ -70,6 +78,7 @@ interface CursorDesktopComposerHeaderRow {
 interface CursorDesktopConversationLocation {
   cwd: string;
   createdAt?: string;
+  updatedAt?: string;
   title?: string;
 }
 
@@ -318,7 +327,7 @@ function readCursorDesktopWorkspaceFolder(workspaceDir: string): string | undefi
   }
 }
 
-function readCursorDesktopComposerLocations(): Map<string, CursorDesktopConversationLocation> {
+function readCursorDesktopComposerLocations(requestedCwd?: string): Map<string, CursorDesktopConversationLocation> {
   const locations = new Map<string, CursorDesktopConversationLocation>();
   const statePath = path.join(cursorDesktopGlobalStorageRoot(), 'state.vscdb');
   let state: DatabaseSync | null = null;
@@ -337,6 +346,7 @@ function readCursorDesktopComposerLocations(): Map<string, CursorDesktopConversa
       locations.set(row.composerId, {
         cwd,
         ...(isoFromMs(row.createdAt) ? { createdAt: isoFromMs(row.createdAt) } : {}),
+        ...(isoFromMs(row.lastUpdatedAt) ? { updatedAt: isoFromMs(row.lastUpdatedAt) } : {}),
         ...(typeof header?.name === 'string' && header.name.trim() ? { title: header.name.trim() } : {}),
       });
     }
@@ -349,6 +359,7 @@ function readCursorDesktopComposerLocations(): Map<string, CursorDesktopConversa
   for (const workspaceDir of listDirectories(cursorDesktopWorkspaceStorageRoot())) {
     const cwd = readCursorDesktopWorkspaceFolder(workspaceDir);
     if (!cwd) continue;
+    if (requestedCwd && canonicalExistingPath(cwd) !== requestedCwd) continue;
     let database: DatabaseSync | null = null;
     try {
       database = new DatabaseSync(path.join(workspaceDir, 'state.vscdb'), { readOnly: true });
@@ -373,48 +384,130 @@ function readCursorDesktopComposerLocations(): Map<string, CursorDesktopConversa
   return locations;
 }
 
-function listCursorDesktopSessionSummaries(cwd?: string): CursorSessionFileSummary[] {
-  const indexPath = path.join(cursorDesktopGlobalStorageRoot(), 'conversation-search.db');
-  if (!fs.existsSync(indexPath)) return [];
-  let database: DatabaseSync | null = null;
+function listCursorDesktopCloudSessionSummaries(cwd?: string): CursorSessionFileSummary[] {
+  const statePath = path.join(cursorDesktopGlobalStorageRoot(), 'state.vscdb');
+  if (!fs.existsSync(statePath)) return [];
+  let state: DatabaseSync | null = null;
   try {
-    const locations = readCursorDesktopComposerLocations();
-    database = new DatabaseSync(indexPath, { readOnly: true });
-    const rows = database.prepare([
-      'SELECT id, title, updated_at, is_archived',
-      'FROM conversations',
-      "WHERE source = 'local' AND is_archived = 0",
-      'ORDER BY updated_at DESC',
-    ].join(' ')).all() as CursorDesktopConversationRow[];
+    state = new DatabaseSync(statePath, { readOnly: true });
+    const rows = state.prepare(
+      "SELECT value FROM ItemTable WHERE key LIKE 'cloudAgentRepository.agents.%'",
+    ).all() as Array<{ value?: unknown }>;
     const requestedCwd = cwd ? canonicalExistingPath(cwd) : undefined;
-    return rows.flatMap((row): CursorSessionFileSummary[] => {
-      if (typeof row.id !== 'string' || !row.id.trim()) return [];
-      const location = locations.get(row.id);
-      if (!location || !isExistingDirectory(location.cwd)) return [];
-      const sessionCwd = canonicalExistingPath(location.cwd);
-      if (requestedCwd && sessionCwd !== requestedCwd) return [];
-      const filePath = getCursorTranscriptCandidates(row.id, sessionCwd)
-        .find((candidate) => fs.existsSync(candidate));
-      const updatedAt = isoFromMs(row.updated_at);
-      const title = typeof row.title === 'string' && row.title.trim()
-        ? row.title.trim()
-        : location.title;
-      return [{
-        sessionId: row.id,
-        sessionDir: cursorDesktopGlobalStorageRoot(),
-        transport: 'desktop',
-        cwd: sessionCwd,
-        ...(title ? { title } : {}),
-        ...(location.createdAt ? { createdAt: location.createdAt } : {}),
-        ...(updatedAt ? { updatedAt } : {}),
-        ...(filePath ? { filePath } : {}),
-      }];
-    });
+    const summaries = new Map<string, CursorSessionFileSummary>();
+    for (const row of rows) {
+      if (typeof row.value !== 'string') continue;
+      let agents: unknown;
+      try { agents = JSON.parse(row.value); } catch { continue; }
+      if (!Array.isArray(agents)) continue;
+      for (const item of agents) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const entry = item as Record<string, any>;
+        const bcId = typeof entry.bcId === 'string' ? entry.bcId.trim() : '';
+        if (!bcId || entry.isArchived === true || entry.isKilled === true) continue;
+        const rawRoot = typeof entry.workspaceRootPath === 'string' ? entry.workspaceRootPath.trim() : '';
+        const sessionCwd = rawRoot && isExistingDirectory(rawRoot)
+          ? canonicalExistingPath(rawRoot)
+          : canonicalExistingPath(os.homedir());
+        if (requestedCwd && sessionCwd !== requestedCwd) continue;
+        const title = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : bcId;
+        const model = typeof entry.requestedModel?.modelId === 'string' && entry.requestedModel.modelId.trim()
+          ? entry.requestedModel.modelId.trim()
+          : typeof entry.modelDetails?.modelName === 'string' && entry.modelDetails.modelName.trim()
+            ? entry.modelDetails.modelName.trim()
+            : undefined;
+        const createdAt = isoFromMs(entry.createdAt);
+        const updatedAt = isoFromMs(entry.lastMessageActivityAtMs ?? entry.updatedAt ?? entry.createdAt);
+        summaries.set(bcId, {
+          sessionId: bcId,
+          sessionDir: cursorDesktopGlobalStorageRoot(),
+          transport: 'desktop',
+          desktopSource: 'cloud',
+          ...(entry.isProject === true ? { isProject: true } : {}),
+          cwd: sessionCwd,
+          ...(title ? { title } : {}),
+          ...(model ? { model } : {}),
+          ...(createdAt ? { createdAt } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
+        });
+      }
+    }
+    return [...summaries.values()];
   } catch {
     return [];
   } finally {
-    database?.close();
+    state?.close();
   }
+}
+
+function listCursorDesktopSessionSummaries(cwd?: string): CursorSessionFileSummary[] {
+  const results = new Map<string, CursorSessionFileSummary>();
+  const requestedCwd = cwd ? canonicalExistingPath(cwd) : undefined;
+  const locations = readCursorDesktopComposerLocations(requestedCwd);
+  const indexPath = path.join(cursorDesktopGlobalStorageRoot(), 'conversation-search.db');
+  if (fs.existsSync(indexPath)) {
+    let database: DatabaseSync | null = null;
+    try {
+      database = new DatabaseSync(indexPath, { readOnly: true });
+      const rows = database.prepare([
+        'SELECT id, title, updated_at, is_archived',
+        'FROM conversations',
+        "WHERE source = 'local' AND is_archived = 0",
+        'ORDER BY updated_at DESC',
+      ].join(' ')).all() as CursorDesktopConversationRow[];
+      for (const row of rows) {
+        if (typeof row.id !== 'string' || !row.id.trim()) continue;
+        const location = locations.get(row.id);
+        if (!location || !isExistingDirectory(location.cwd)) continue;
+        const sessionCwd = canonicalExistingPath(location.cwd);
+        if (requestedCwd && sessionCwd !== requestedCwd) continue;
+        const filePath = getCursorTranscriptCandidates(row.id, sessionCwd)
+          .find((candidate) => fs.existsSync(candidate));
+        const updatedAt = isoFromMs(row.updated_at) || location.updatedAt;
+        const title = typeof row.title === 'string' && row.title.trim()
+          ? row.title.trim()
+          : location.title;
+        results.set(row.id, {
+          sessionId: row.id,
+          sessionDir: cursorDesktopGlobalStorageRoot(),
+          transport: 'desktop',
+          desktopSource: 'local',
+          cwd: sessionCwd,
+          ...(title ? { title } : {}),
+          ...(location.createdAt ? { createdAt: location.createdAt } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
+          ...(filePath ? { filePath } : {}),
+        });
+      }
+    } catch {
+      // Fall through to composerHeaders and cloud repository entries.
+    } finally {
+      database?.close();
+    }
+  }
+  for (const [composerId, location] of locations) {
+    if (results.has(composerId) || !isExistingDirectory(location.cwd)) continue;
+    const sessionCwd = canonicalExistingPath(location.cwd);
+    if (requestedCwd && sessionCwd !== requestedCwd) continue;
+    const filePath = getCursorTranscriptCandidates(composerId, sessionCwd)
+      .find((candidate) => fs.existsSync(candidate));
+    if (!filePath && !location.title) continue;
+    results.set(composerId, {
+      sessionId: composerId,
+      sessionDir: cursorDesktopGlobalStorageRoot(),
+      transport: 'desktop',
+      desktopSource: 'local',
+      cwd: sessionCwd,
+      ...(location.title ? { title: location.title } : {}),
+      ...(location.createdAt ? { createdAt: location.createdAt } : {}),
+      ...(location.updatedAt ? { updatedAt: location.updatedAt } : {}),
+      ...(filePath ? { filePath } : {}),
+    });
+  }
+  for (const cloudSession of listCursorDesktopCloudSessionSummaries(cwd)) {
+    if (!results.has(cloudSession.sessionId)) results.set(cloudSession.sessionId, cloudSession);
+  }
+  return [...results.values()];
 }
 
 function summarizeCursorSessionDir(sessionDir: string, fallbackCwd?: string, includeEmpty = false): CursorSessionFileSummary | null {
@@ -502,16 +595,130 @@ export function listCursorSessionFileSummaries(cwd?: string, limit?: number, opt
   return visible.slice(0, bounded);
 }
 
-export function findCursorSessionFileById(sessionId: string, cwd?: string): CursorSessionFileSummary | null {
-  if (!sessionId.trim()) return null;
-  if (cwd) {
-    if (isArchivedCursorSession(sessionId, cwd)) return null;
-    const local = listCursorSessionFileSummaries(cwd).find((session) => session.sessionId === sessionId);
-    if (local) return local;
+function findCursorDesktopSessionSummaryById(sessionId: string): CursorSessionFileSummary | null {
+  const statePath = path.join(cursorDesktopGlobalStorageRoot(), 'state.vscdb');
+  if (!fs.existsSync(statePath)) return null;
+  let state: DatabaseSync | null = null;
+  try {
+    state = new DatabaseSync(statePath, { readOnly: true });
+    try {
+      const row = state.prepare(
+        'SELECT composerId, workspaceId, createdAt, lastUpdatedAt, value FROM composerHeaders WHERE composerId = ?',
+      ).get(sessionId) as CursorDesktopComposerHeaderRow | undefined;
+      if (row && typeof row.composerId === 'string') {
+        const rawCwd = cursorDesktopCwdFromHeader(row.value);
+        const sessionCwd = rawCwd && isExistingDirectory(rawCwd) ? canonicalExistingPath(rawCwd) : undefined;
+        const header = readJsonObject(row.value);
+        const filePath = sessionCwd
+          ? getCursorTranscriptCandidates(row.composerId, sessionCwd).find((candidate) => fs.existsSync(candidate))
+          : undefined;
+        const createdAt = isoFromMs(row.createdAt);
+        const updatedAt = isoFromMs(row.lastUpdatedAt) || createdAt;
+        return {
+          sessionId: row.composerId,
+          sessionDir: filePath ? path.dirname(filePath) : cursorDesktopGlobalStorageRoot(),
+          transport: 'desktop',
+          desktopSource: 'local',
+          ...(sessionCwd ? { cwd: sessionCwd } : {}),
+          ...(typeof header?.name === 'string' && header.name.trim() ? { title: header.name.trim() } : {}),
+          ...(createdAt ? { createdAt } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
+          ...(filePath ? { filePath } : {}),
+        };
+      }
+    } catch {
+      // composerHeaders may not exist on older Cursor installations.
+    }
+
+    const cloudRows = state.prepare(
+      "SELECT value FROM ItemTable WHERE key LIKE 'cloudAgentRepository.agents.%'",
+    ).all() as Array<{ value?: unknown }>;
+    for (const row of cloudRows) {
+      if (typeof row.value !== 'string') continue;
+      let agents: unknown;
+      try { agents = JSON.parse(row.value); } catch { continue; }
+      if (!Array.isArray(agents)) continue;
+      for (const item of agents) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const entry = item as Record<string, any>;
+        if (entry.bcId !== sessionId) continue;
+        const rawRoot = typeof entry.workspaceRootPath === 'string' ? entry.workspaceRootPath.trim() : '';
+        const sessionCwd = rawRoot && isExistingDirectory(rawRoot)
+          ? canonicalExistingPath(rawRoot)
+          : canonicalExistingPath(os.homedir());
+        const title = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : sessionId;
+        const model = typeof entry.requestedModel?.modelId === 'string' && entry.requestedModel.modelId.trim()
+          ? entry.requestedModel.modelId.trim()
+          : typeof entry.modelDetails?.modelName === 'string' && entry.modelDetails.modelName.trim()
+            ? entry.modelDetails.modelName.trim()
+            : undefined;
+        const createdAt = isoFromMs(entry.createdAt);
+        const updatedAt = isoFromMs(entry.lastMessageActivityAtMs ?? entry.updatedAt ?? entry.createdAt);
+        return {
+          sessionId,
+          sessionDir: cursorDesktopGlobalStorageRoot(),
+          transport: 'desktop',
+          desktopSource: 'cloud',
+          ...(entry.isProject === true ? { isProject: true } : {}),
+          cwd: sessionCwd,
+          ...(title ? { title } : {}),
+          ...(model ? { model } : {}),
+          ...(createdAt ? { createdAt } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
+        };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    state?.close();
   }
-  // A bridge /cd does not relocate an existing native chat. The UUID owns its
-  // storage identity; cwd only narrows the initial lookup for direct and mirror.
-  return listCursorSessionFileSummaries().find((session) => session.sessionId === sessionId) || null;
+}
+
+function mergeCursorSessionSummaries(
+  cli: CursorSessionFileSummary | null,
+  desktop: CursorSessionFileSummary | null,
+): CursorSessionFileSummary | null {
+  if (!cli) return desktop;
+  if (!desktop) return cli;
+  return {
+    ...cli,
+    ...desktop,
+    title: desktop.title || cli.title,
+    cwd: desktop.cwd || cli.cwd,
+    createdAt: cli.createdAt || desktop.createdAt,
+    updatedAt: [cli.updatedAt, desktop.updatedAt].filter(Boolean).sort().at(-1),
+    filePath: cli.filePath || desktop.filePath,
+    storePath: cli.storePath || desktop.storePath,
+    model: desktop.model || cli.model,
+    transport: 'desktop',
+  };
+}
+
+export function findCursorSessionFileById(sessionId: string, cwd?: string): CursorSessionFileSummary | null {
+  const trimmed = sessionId.trim();
+  if (!trimmed) return null;
+  if (cwd && isArchivedCursorSession(trimmed, cwd)) return null;
+
+  const directCli = cwd
+    ? summarizeCursorSessionDir(path.join(getCursorChatsRoot(cwd), trimmed), cwd)
+    : null;
+  const directDesktop = findCursorDesktopSessionSummaryById(trimmed);
+  const directDesktopCli = !directCli && directDesktop?.cwd
+    ? summarizeCursorSessionDir(path.join(getCursorChatsRoot(directDesktop.cwd), trimmed), directDesktop.cwd)
+    : null;
+  const direct = mergeCursorSessionSummaries(directCli || directDesktopCli, directDesktop);
+  if (direct) {
+    if (direct.cwd && isArchivedCursorSession(direct.sessionId, direct.cwd)) return null;
+    return direct;
+  }
+
+  // Fall back to full scan for legacy workspaceStorage-only Desktop threads or
+  // CLI sessions living under a different cwd than the current chat directory.
+  const listed = listCursorSessionFileSummaries().find((session) => session.sessionId === trimmed);
+  if (listed) return listed;
+  return null;
 }
 
 export function inspectCursorTranscriptTail(filePath: string): CursorTranscriptTailStatus | null {
@@ -1397,17 +1604,136 @@ export interface CursorMirrorJsonlSource extends MirrorJsonlSource {
   findByThreadId(threadId: string, cwd?: string, transport?: 'cli' | 'desktop'): MirrorJsonlSourceSummary | null;
 }
 
+const CLOUD_BRIDGE_MIRROR_PREFIX = 'cursor-desktop-bridge://';
+
+interface CloudBridgeMirrorEntry {
+  source: CursorDesktopBridgeSessionSource;
+  cursor: number;
+  lastSnapshotPayload?: unknown;
+  status?: string;
+  contentVersion?: string;
+  confirmed: boolean;
+  probedAt: number;
+  version: number;
+  lastChangedAt: number;
+  snapshot: CursorDesktopSnapshot;
+}
+
 export function createCursorMirrorJsonlSource(): CursorMirrorJsonlSource {
   const storePathsByTranscript = new Map<string, string>();
   const desktopPath = path.join(cursorDesktopGlobalStorageRoot(), 'state.vscdb');
   const desktop = new CursorDesktopSessionSource(desktopPath);
   const desktopBindings = new Map<string, { cwd?: string; nextProbeAt: number }>();
+  const cloudBridgeEntries = new Map<string, CloudBridgeMirrorEntry>();
+
+  const getOrCreateCloudEntry = (threadId: string): CloudBridgeMirrorEntry => {
+    let entry = cloudBridgeEntries.get(threadId);
+    if (!entry) {
+      if (cloudBridgeEntries.size >= 16) cloudBridgeEntries.delete(cloudBridgeEntries.keys().next().value!);
+      entry = {
+        source: new CursorDesktopBridgeSessionSource(threadId),
+        cursor: 0,
+        confirmed: false,
+        probedAt: 0,
+        version: 0,
+        lastChangedAt: Date.now(),
+        snapshot: { records: [], nextTurnId: null },
+      };
+      cloudBridgeEntries.set(threadId, entry);
+    }
+    return entry;
+  };
+
+  const refreshCloudBridge = async (threadId: string): Promise<boolean> => {
+    const entry = getOrCreateCloudEntry(threadId);
+    if (Date.now() - entry.probedAt < 1000) return false;
+    entry.probedAt = Date.now();
+    const prevRecordCount = entry.snapshot.records.length;
+    const prevLastSig = entry.snapshot.records.at(-1)?.signature;
+    const prevTurnId = entry.snapshot.nextTurnId;
+    const prevStatus = entry.status;
+    const prevContentVersion = entry.contentVersion;
+    const prevConfirmed = entry.confirmed;
+
+    let observedStatus: string | undefined;
+    const applyBatch = (batch: Awaited<ReturnType<typeof readCursorDesktopEvents>>): void => {
+      if (batch.cursor > entry.cursor) entry.cursor = batch.cursor;
+      for (const event of batch.events) {
+        if (event.status) observedStatus = event.status;
+        if (event.type === 'snapshot' && event.snapshot) {
+          entry.lastSnapshotPayload = event.snapshot;
+          const snapStatus = typeof (event.snapshot as { status?: unknown }).status === 'string'
+            ? (event.snapshot as { status: string }).status
+            : undefined;
+          if (snapStatus) observedStatus = snapStatus;
+          entry.snapshot = entry.source.applySnapshot(event.snapshot);
+        } else if (event.type === 'finished') {
+          observedStatus = 'completed';
+        } else if (event.type === 'error' || event.type === 'stopped') {
+          observedStatus = 'error';
+        }
+      }
+    };
+    try {
+      const initialProbe = entry.cursor === 0;
+      let batch = await readCursorDesktopEvents(threadId, entry.cursor, { timeoutMs: initialProbe ? 1_500 : 0 });
+      if (batch.cursor < entry.cursor) {
+        // Cursor Desktop restarted or reloaded the window, resetting renderer cursors.
+        entry.cursor = 0;
+        batch = await readCursorDesktopEvents(threadId, 0, { timeoutMs: 0 });
+      }
+      applyBatch(batch);
+      if (initialProbe && entry.snapshot.records.length === 0) {
+        const hydrated = await readCursorDesktopEvents(threadId, entry.cursor, { timeoutMs: 1_500 });
+        applyBatch(hydrated);
+      }
+    } catch {
+      // Bridge may be temporarily unavailable; fall through to thread status check.
+    }
+    if (!observedStatus) {
+      try {
+        observedStatus = (await listCursorDesktopThreads()).find((thread) => thread.id === threadId)?.status;
+      } catch {
+        // Unavailable live state must leave the current turn open.
+      }
+    }
+    const contentVersion = entry.source.getContentVersion();
+    const status = observedStatus ?? entry.status;
+    const confirmed = Boolean(
+      (status === 'completed' || status === 'error')
+      && prevStatus === status
+      && prevContentVersion === contentVersion
+      && contentVersion !== undefined,
+    );
+    entry.status = status;
+    entry.contentVersion = contentVersion;
+    entry.confirmed = confirmed;
+    if (confirmed && entry.lastSnapshotPayload && (status === 'completed' || status === 'error')) {
+      entry.snapshot = entry.source.applySnapshot(entry.lastSnapshotPayload, status);
+    }
+    const changed = entry.snapshot.records.length !== prevRecordCount
+      || entry.snapshot.records.at(-1)?.signature !== prevLastSig
+      || entry.snapshot.nextTurnId !== prevTurnId
+      || prevStatus !== status
+      || prevContentVersion !== contentVersion
+      || prevConfirmed !== confirmed;
+    if (changed) {
+      entry.version += 1;
+      entry.lastChangedAt = Date.now();
+    }
+    return changed;
+  };
+
   return {
     runtime: 'cursor' as MirrorJsonlSource['runtime'],
-    refresh: (threadId, filePath) => filePath === desktopPath ? desktop.refresh(threadId) : Promise.resolve(false),
+    refresh: (threadId, filePath) => {
+      if (filePath === desktopPath) return desktop.refresh(threadId);
+      if (filePath.startsWith(CLOUD_BRIDGE_MIRROR_PREFIX)) return refreshCloudBridge(threadId);
+      return Promise.resolve(false);
+    },
     refreshSource(threadId, filePath) {
       const binding = desktopBindings.get(threadId);
-      if (!binding || filePath === desktopPath || Date.now() < binding.nextProbeAt) return null;
+      if (!binding || filePath === desktopPath || filePath.startsWith(CLOUD_BRIDGE_MIRROR_PREFIX) || Date.now() < binding.nextProbeAt) return null;
       binding.nextProbeAt = Date.now() + 30_000;
       try {
         return desktop.read(threadId) ? { threadId, filePath: desktopPath, cwd: binding.cwd } : null;
@@ -1418,6 +1744,15 @@ export function createCursorMirrorJsonlSource(): CursorMirrorJsonlSource {
     readMode: 'snapshot',
     statSnapshot(filePath) {
       if (filePath === desktopPath) return statCursorDesktopStore(filePath);
+      if (filePath.startsWith(CLOUD_BRIDGE_MIRROR_PREFIX)) {
+        const threadId = filePath.slice(CLOUD_BRIDGE_MIRROR_PREFIX.length);
+        const entry = getOrCreateCloudEntry(threadId);
+        return {
+          size: entry.snapshot.records.length,
+          mtimeMs: entry.lastChangedAt,
+          identity: `${filePath}:${entry.version}`,
+        };
+      }
       try {
         const stat = fs.statSync(filePath);
         const storePath = storePathsByTranscript.get(filePath);
@@ -1434,6 +1769,7 @@ export function createCursorMirrorJsonlSource(): CursorMirrorJsonlSource {
     // watcher attached to the old inode stops receiving later updates, while
     // the containing directory remains stable across every replacement.
     watchPath(filePath: string): string {
+      if (filePath.startsWith(CLOUD_BRIDGE_MIRROR_PREFIX)) return '';
       return path.dirname(filePath);
     },
     findByThreadId(threadId: string, cwd?: string, transport?: 'cli' | 'desktop'): MirrorJsonlSourceSummary | null {
@@ -1459,6 +1795,14 @@ export function createCursorMirrorJsonlSource(): CursorMirrorJsonlSource {
             updatedAt: summary.updatedAt,
           };
       }
+      if (summary?.desktopSource === 'cloud') {
+        return {
+          threadId: summary.sessionId,
+          filePath: `${CLOUD_BRIDGE_MIRROR_PREFIX}${summary.sessionId}`,
+          cwd: summary.cwd,
+          updatedAt: summary.updatedAt,
+        };
+      }
       return null;
     },
     readDelta(filePath, startOffset, endOffset, trailingText, currentTurnId, currentSpecialCallIds, threadId) {
@@ -1468,6 +1812,19 @@ export function createCursorMirrorJsonlSource(): CursorMirrorJsonlSource {
         if (!snapshot) throw new Error('Cursor Desktop conversation is unavailable in its native store');
         return { revisionLedger: true, records: snapshot.records, nextOffset: endOffset, trailingText: '',
           nextTurnId: snapshot.nextTurnId, nextSpecialCallIds: [], unknownKinds: [] };
+      }
+      if (filePath.startsWith(CLOUD_BRIDGE_MIRROR_PREFIX)) {
+        const resolvedThreadId = threadId || filePath.slice(CLOUD_BRIDGE_MIRROR_PREFIX.length);
+        const entry = getOrCreateCloudEntry(resolvedThreadId);
+        return {
+          revisionLedger: true,
+          records: entry.snapshot.records,
+          nextOffset: endOffset,
+          trailingText: '',
+          nextTurnId: entry.snapshot.nextTurnId,
+          nextSpecialCallIds: [],
+          unknownKinds: [],
+        };
       }
       return readCursorSessionMirrorRecordDeltaByFilePath(
         filePath,

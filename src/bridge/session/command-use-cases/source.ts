@@ -200,7 +200,9 @@ function toCursorRuntimeSession(session: ReturnType<typeof listCursorSessionFile
     threadId: session.sessionId,
     filePath: session.filePath || session.storePath || session.sessionDir,
     cwd: session.cwd || '',
-    originator: session.transport === 'desktop' ? 'Cursor Desktop' : 'Cursor Agent',
+    originator: session.transport === 'desktop'
+      ? (session.isProject ? 'Cursor Project' : session.desktopSource === 'cloud' ? 'Cursor Cloud' : 'Cursor Desktop')
+      : 'Cursor Agent',
     source: session.transport === 'desktop' ? 'cursor-desktop' : 'cursor',
     firstSeenAt: session.createdAt || session.updatedAt || new Date(0).toISOString(),
     lastEventAt: session.updatedAt || session.createdAt || new Date(0).toISOString(),

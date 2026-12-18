@@ -21,7 +21,7 @@ import {
   readCursorSessionMirrorRecordDeltaByFilePath,
   readCursorSessionMirrorRecordStreamByFilePath,
 } from './session-index.js';
-import { CursorDesktopSessionSource } from './desktop-session-source.js';
+import { CursorDesktopBridgeSessionSource, CursorDesktopSessionSource } from './desktop-session-source.js';
 import {
   cursorToolFingerprint,
   enqueueCursorRecord,
@@ -324,11 +324,38 @@ async function pollDesktopTranscript(
     context.trailingText = delta.trailingText;
     context.nextTurnId = delta.nextTurnId;
     context.nextSpecialCallIds = delta.nextSpecialCallIds;
-    for (const record of delta.records) {
+    const hasFollowupTurnStart = (fromIndex: number): boolean => {
+      for (let j = fromIndex + 1; j < delta.records.length; j += 1) {
+        const candidate = delta.records[j]!;
+        if (candidate.type === 'task_started'
+          && candidate.turnId
+          && candidate.turnId !== targetTurnId
+          && !baselineTurnStarts.has(candidate.signature)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (let i = 0; i < delta.records.length; i += 1) {
+      const record = delta.records[i]!;
       if (!targetTurnId) {
         if (record.type === 'task_started' && !baselineTurnStarts.has(record.signature)) {
           targetTurnId = record.turnId || record.signature;
+          enqueueCursorRecord(controller, context, record);
         }
+        continue;
+      }
+      if (record.type === 'task_started'
+        && record.turnId
+        && record.turnId !== targetTurnId
+        && !baselineTurnStarts.has(record.signature)) {
+        targetTurnId = record.turnId;
+        enqueueCursorRecord(controller, context, record);
+        continue;
+      }
+      if ((record.type === 'task_complete' || record.type === 'task_aborted')
+        && record.turnId === targetTurnId
+        && hasFollowupTurnStart(i)) {
         continue;
       }
       if (record.turnId && record.turnId !== targetTurnId) continue;
@@ -349,7 +376,11 @@ async function pollDesktopTranscript(
     if (realtimeAvailable !== false && Date.now() - lastRealtimeProbeAt >= DESKTOP_REALTIME_POLL_INTERVAL_MS) {
       lastRealtimeProbeAt = Date.now();
       try {
-        const batch = await readCursorDesktopEvents(cursorSessionId, realtimeCursor, { timeoutMs: 0 });
+        let batch = await readCursorDesktopEvents(cursorSessionId, realtimeCursor, { timeoutMs: 0 });
+        if (batch.cursor < realtimeCursor) {
+          realtimeCursor = 0;
+          batch = await readCursorDesktopEvents(cursorSessionId, 0, { timeoutMs: 0 });
+        }
         realtimeAvailable = true;
         realtimeCursor = Math.max(realtimeCursor, batch.cursor);
         for (const event of batch.events) {
@@ -420,6 +451,197 @@ async function pollDesktopTranscript(
   }
 }
 
+async function probeBridgeSnapshotBaseline(
+  sessionId: string,
+): Promise<{ source: CursorDesktopBridgeSessionSource; cursor: number; baselineTurnStarts: Set<string>; baselineCount: number } | null> {
+  const source = new CursorDesktopBridgeSessionSource(sessionId);
+  let cursor = 0;
+  let baselineRecords: ReturnType<CursorDesktopBridgeSessionSource['applySnapshot']>['records'] = [];
+  try {
+    const first = await readCursorDesktopEvents(sessionId, 0, { timeoutMs: 1_500 });
+    cursor = first.cursor;
+    for (const event of first.events) {
+      if (event.type === 'snapshot' && event.snapshot) {
+        baselineRecords = source.applySnapshot(event.snapshot).records;
+      }
+    }
+    if (baselineRecords.length === 0) {
+      // Cloud/Project agents hydrate asynchronously on first loadAgent().
+      const second = await readCursorDesktopEvents(sessionId, cursor, { timeoutMs: 2_000 });
+      cursor = Math.max(cursor, second.cursor);
+      for (const event of second.events) {
+        if (event.type === 'snapshot' && event.snapshot) {
+          baselineRecords = source.applySnapshot(event.snapshot).records;
+        }
+      }
+    }
+    return {
+      source,
+      cursor,
+      baselineCount: baselineRecords.length,
+      baselineTurnStarts: new Set(
+        baselineRecords.filter((record) => record.type === 'task_started').map((record) => record.signature),
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function pollDesktopBridgeEvents(
+  controller: ReadableStreamDefaultController<string>,
+  context: CursorTurnContext,
+  abortSignal: AbortSignal | undefined,
+  bridgeSource: CursorDesktopBridgeSessionSource,
+  baselineTurnStarts: Set<string>,
+  initialCursor: number,
+  queued: boolean,
+): Promise<void> {
+  const cursorSessionId = context.sessionId;
+  if (!cursorSessionId) throw new Error('Cursor Desktop session ID 缺失。');
+  const idleTimeoutMs = positiveIntEnv(
+    queued
+      ? 'CODELARK_CURSOR_DESKTOP_QUEUED_IDLE_TIMEOUT_MS'
+      : 'CODELARK_CURSOR_DESKTOP_OUTPUT_IDLE_TIMEOUT_MS',
+    queued ? DEFAULT_QUEUED_IDLE_TIMEOUT_MS : DEFAULT_OUTPUT_IDLE_TIMEOUT_MS,
+    1_000,
+  );
+  let cursor = initialCursor;
+  let lastActivityAt = Date.now();
+  let targetTurnId: string | null = null;
+  let lastDesktopStatus: string | undefined;
+  let sawRunning = false;
+  let lastStatusProbeAt = 0;
+  let terminalCandidateCount = 0;
+  let lastRecordCount = context.nextOffset;
+
+  const flushRecords = (records: ReturnType<CursorDesktopBridgeSessionSource['applySnapshot']>['records']): boolean => {
+    if (records.length <= lastRecordCount) return false;
+    const added = records.slice(lastRecordCount);
+    lastRecordCount = records.length;
+    context.nextOffset = lastRecordCount;
+    lastActivityAt = Date.now();
+    terminalCandidateCount = 0;
+    let advancedToFollowup = false;
+    const hasFollowupTurnStart = (fromIndex: number): boolean => {
+      for (let j = fromIndex + 1; j < added.length; j += 1) {
+        const candidate = added[j]!;
+        if (candidate.type === 'task_started' && candidate.turnId && candidate.turnId !== targetTurnId) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (let i = 0; i < added.length; i += 1) {
+      const record = added[i]!;
+      if (!targetTurnId) {
+        if (record.type === 'task_started' && !baselineTurnStarts.has(record.signature)) {
+          targetTurnId = record.turnId || record.signature;
+          enqueueCursorRecord(controller, context, record);
+        }
+        continue;
+      }
+      if (record.type === 'task_started' && record.turnId && record.turnId !== targetTurnId) {
+        targetTurnId = record.turnId;
+        advancedToFollowup = true;
+        enqueueCursorRecord(controller, context, record);
+        continue;
+      }
+      if ((record.type === 'task_complete' || record.type === 'task_aborted')
+        && record.turnId === targetTurnId
+        && hasFollowupTurnStart(i)) {
+        continue;
+      }
+      if (record.turnId && record.turnId !== targetTurnId) continue;
+      enqueueCursorRecord(controller, context, record);
+    }
+    return advancedToFollowup;
+  };
+
+  while (!context.terminalSeen) {
+    if (abortSignal?.aborted) throw new Error('已停止等待；Cursor Desktop 中已提交的 turn 仍可能继续运行。');
+    let batch = await readCursorDesktopEvents(cursorSessionId, cursor, { timeoutMs: 2_000 });
+    if (batch.cursor < cursor) {
+      cursor = 0;
+      batch = await readCursorDesktopEvents(cursorSessionId, 0, { timeoutMs: 0 });
+    }
+    cursor = Math.max(cursor, batch.cursor);
+    let sawTerminalEvent: 'finished' | 'stopped' | 'error' | null = null;
+    for (const event of batch.events) {
+      lastActivityAt = Date.now();
+      if (event.status) {
+        lastDesktopStatus = event.status;
+        if (event.status === 'running') sawRunning = true;
+      }
+      if (event.type === 'snapshot' && event.snapshot) {
+        const advanced = flushRecords(bridgeSource.applySnapshot(event.snapshot).records);
+        if (advanced || event.status === 'running') sawTerminalEvent = null;
+      } else if (event.type === 'finished' || event.type === 'stopped' || event.type === 'error') {
+        sawTerminalEvent = event.type;
+      }
+    }
+    if (context.terminalSeen) return;
+    if (
+      sawTerminalEvent
+      && (targetTurnId || sawTerminalEvent === 'stopped' || (!queued && sawRunning))
+      && lastDesktopStatus !== 'running'
+    ) {
+      try {
+        const trailing = await readCursorDesktopEvents(cursorSessionId, cursor, { timeoutMs: 300 });
+        cursor = Math.max(cursor, trailing.cursor);
+        for (const event of trailing.events) {
+          if (event.status) lastDesktopStatus = event.status;
+          if (event.type === 'snapshot' && event.snapshot) {
+            const advanced = flushRecords(bridgeSource.applySnapshot(event.snapshot).records);
+            if (advanced || event.status === 'running') sawTerminalEvent = null;
+          }
+        }
+      } catch { /* best-effort drain */ }
+      if (!sawTerminalEvent || lastDesktopStatus === 'running') continue;
+      if (!context.terminalSeen) {
+        if (!targetTurnId && sawTerminalEvent === 'stopped') {
+          controller.enqueue(sseEvent('status', {
+            reasoning: 'Cursor Desktop 当前 turn 已被停止。',
+          }));
+        }
+        flushRecords(bridgeSource.finish(sawTerminalEvent === 'error' || sawTerminalEvent === 'stopped').records);
+      }
+      return;
+    }
+    if (Date.now() - lastStatusProbeAt >= DESKTOP_STATUS_POLL_INTERVAL_MS) {
+      lastStatusProbeAt = Date.now();
+      try {
+        lastDesktopStatus = (await listCursorDesktopThreads())
+          .find((thread) => thread.id === cursorSessionId)?.status;
+      } catch {
+        lastDesktopStatus = undefined;
+      }
+      if (targetTurnId && (lastDesktopStatus === 'completed' || lastDesktopStatus === 'error' || lastDesktopStatus === 'idle')) {
+        terminalCandidateCount += 1;
+        if (terminalCandidateCount >= 2) {
+          flushRecords(bridgeSource.finish(lastDesktopStatus === 'error').records);
+          return;
+        }
+      } else {
+        terminalCandidateCount = 0;
+      }
+    }
+    if (Date.now() - lastActivityAt > idleTimeoutMs) {
+      if (lastDesktopStatus === 'running') {
+        lastActivityAt = Date.now();
+        controller.enqueue(sseEvent('status', {
+          reasoning: 'Cursor Desktop 后端仍为 running；继续等待云端/项目会话输出。',
+          backend_status: 'running',
+        }));
+        continue;
+      }
+      throw new Error(targetTurnId
+        ? `Cursor Desktop 会话已 ${idleTimeoutMs}ms 没有活动，后端状态为 ${lastDesktopStatus || 'unknown'}。`
+        : `Cursor Desktop 已接收消息，但会话中未出现本次用户消息（等待 ${idleTimeoutMs}ms）。`);
+    }
+  }
+}
+
 export function streamCursorDesktop(params: StreamChatParams): ReadableStream<string> {
   return new ReadableStream<string>({
     start(controller) {
@@ -439,23 +661,30 @@ export function streamCursorDesktop(params: StreamChatParams): ReadableStream<st
           if (nativeBaseline) nativeSource = candidate;
         } catch { /* Compatibility with Desktop builds without persisted bubbles. */ }
         if (!initialFilePath && nativeSource) initialFilePath = nativeSource.filePath;
-        const baselineSnapshot = nativeSource ? null : transcriptSnapshot(initialFilePath);
+        const bridgeBaseline = !nativeSource && !initialFilePath
+          ? await probeBridgeSnapshotBaseline(sessionId)
+          : null;
+        const baselineSnapshot = nativeSource || bridgeBaseline ? null : transcriptSnapshot(initialFilePath);
         const hookSubscription = await subscribeCursorDesktopHookActivities(sessionId);
-        const baselineTurnStarts = new Set(
-          nativeBaseline ? nativeBaseline.records.filter((record) => record.type === 'task_started').map((record) => record.signature)
-            : initialFilePath
-            ? readCursorSessionMirrorRecordStreamByFilePath(initialFilePath, known?.storePath)
-              .filter((record) => record.type === 'task_started')
-              .map((record) => record.signature)
-            : [],
-        );
+        const baselineTurnStarts = bridgeBaseline
+          ? bridgeBaseline.baselineTurnStarts
+          : new Set(
+            nativeBaseline ? nativeBaseline.records.filter((record) => record.type === 'task_started').map((record) => record.signature)
+              : initialFilePath
+              ? readCursorSessionMirrorRecordStreamByFilePath(initialFilePath, known?.storePath)
+                .filter((record) => record.type === 'task_started')
+                .map((record) => record.signature)
+              : [],
+          );
         const context: CursorTurnContext = {
           sessionName: `cursor-desktop:${sessionId}`,
           sessionId,
           cwd: known?.cwd || params.workingDirectory,
           sessionFilePath: initialFilePath,
           sessionStorePath: known?.storePath,
-          nextOffset: nativeBaseline?.records.length || baselineSnapshot?.size || 0,
+          nextOffset: bridgeBaseline
+            ? bridgeBaseline.baselineCount
+            : nativeBaseline?.records.length || baselineSnapshot?.size || 0,
           trailingText: '',
           nextTurnId: null,
           nextSpecialCallIds: [],
@@ -484,6 +713,20 @@ export function streamCursorDesktop(params: StreamChatParams): ReadableStream<st
                 : `Cursor Desktop 已接收消息，正在同一对话中运行。${sent.warning ? ` ${sent.warning}` : ''}`,
             delivery: sent.actualDelivery,
           }));
+          const isCloudSession = known?.desktopSource === 'cloud' || sessionId.startsWith('bc-');
+          if (bridgeBaseline || (!nativeSource && !context.sessionFilePath && isCloudSession)) {
+            await pollDesktopBridgeEvents(
+              controller,
+              context,
+              params.abortController?.signal,
+              bridgeBaseline ? bridgeBaseline.source : new CursorDesktopBridgeSessionSource(sessionId),
+              baselineTurnStarts,
+              bridgeBaseline ? bridgeBaseline.cursor : 0,
+              sent.status === 'queued',
+            );
+            controller.close();
+            return;
+          }
           if (!context.sessionFilePath) {
             const transcript = await waitForTranscriptPath(sessionId, context.cwd, params.abortController?.signal);
             context.sessionFilePath = transcript.filePath;

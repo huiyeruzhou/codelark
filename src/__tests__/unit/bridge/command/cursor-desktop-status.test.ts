@@ -102,4 +102,78 @@ describe('Cursor Desktop /tmux-screen status', () => {
     assert.match(result.text, /定时刷新[\s\S]*5s/);
     assert.match(result.statusText, /Cursor Desktop · running/);
   });
+
+  it('shows Cloud/Projects session type, live Bridge model, and Cloud Bridge sync status for bc-* threads', async () => {
+    // Rebind mock bridge to protocol v4 with a cloud bc-* thread + getThreadModels
+    if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    const bridgeDir = process.env.CURSOR_DESKTOP_BRIDGE_DIR!;
+    const socketPath = path.join(root, 'bridge-cloud.sock');
+    const cloudThreadId = 'bc-99999999-9999-4999-8999-999999999999';
+    server = http.createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => chunks.push(chunk));
+      request.on('end', () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { type?: string };
+        response.setHeader('content-type', 'application/json');
+        if (payload.type === 'listThreads') {
+          response.end(JSON.stringify({ threads: [{
+            id: cloudThreadId,
+            title: 'Cloud Project Thread',
+            source: 'cloud',
+            status: 'idle',
+            lastUpdatedAt: Date.now(),
+            windowId: 7,
+          }] }));
+          return;
+        }
+        if (payload.type === 'getThreadModels') {
+          response.end(JSON.stringify({
+            status: 'models',
+            threadId: cloudThreadId,
+            models: [{ id: 'grok-4.7', name: 'Grok 4.7' }],
+            selectedModels: ['grok-4.7'],
+            running: false,
+          }));
+          return;
+        }
+        response.statusCode = 400;
+        response.end('{}');
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server!.once('error', reject);
+      server!.listen(socketPath, () => resolve());
+    });
+    fs.writeFileSync(path.join(bridgeDir, 'instance.json'), JSON.stringify({
+      protocolVersion: 4,
+      pid: process.pid,
+      socketPath,
+      token: 'b'.repeat(64),
+      appName: 'Cursor',
+      appVersion: '3.34.23',
+      userDataDir: root,
+      createdAt: Date.now(),
+    }), { mode: 0o600 });
+
+    const store = new JsonFileStore(makeBridgeSettings());
+    const session = store.createSession('Cursor Cloud', 'default', undefined, '/tmp/cursor-cloud-status');
+    store.updateSession(session.id, {
+      runtime: {
+        activeRuntime: 'cursor',
+        cursor: { sessionId: cloudThreadId, provider: 'desktop', cwd: '/tmp/cursor-cloud-status' },
+      },
+    });
+    const binding = store.upsertChannelChat({
+      channelType: 'feishu',
+      chatId: 'chat-cursor-cloud-status',
+      bridgeSessionId: session.id,
+    });
+
+    const result = await _testOnlyCursorDesktopStatus.build(store.getSession(session.id)!, binding, true);
+
+    assert.match(result.text, /会话类型[\s\S]*Cursor Cloud/);
+    assert.match(result.text, /模型[\s\S]*grok-4\.7/);
+    assert.match(result.text, /Transcript 末项[\s\S]*云端会话（通过 Desktop Bridge 实时同步）/);
+    assert.doesNotMatch(result.text, /暂无 hook 活动/);
+  });
 });

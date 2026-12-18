@@ -251,3 +251,214 @@ for (const glass of [false, true]) it(`${glass ? 'Glass' : 'Desktop'} model acti
   authorized = true;
   assert.equal((await run('getThreadModels', undefined, 'wrong')).outcome, 'not-found'); assert.deepEqual(calls, []);
 });
+
+it('Cursor 3.34 main bundle patches strict-mode declarations, respects userEnabled gate, and routes protocol v4 safely', async () => {
+  const main334 = `/* main 3.34 fixture */
+var gz=1,hM=256*1024;
+function fz(e){return typeof e==="object"&&e!==null}
+function pz(e){return typeof e==="string"&&e.length>0}
+function woe(e){return typeof e==="object"&&e!==null}
+function mRt(e){return e.isBuilt?e.featureGateEnabled&&e.userEnabled:!0}
+function Yft(e){return e===void 0||typeof e=="boolean"}function Zft(e){return new TextEncoder().encode(e).byteLength}function Jft(e){if(!(!fz(e)||typeof e.type!="string")){if(e.type==="listThreads")return{type:"listThreads"};if(!(e.type!=="sendMessage"||!pz(e.threadId)||typeof e.text!="string"||Zft(e.text)>hM||!Yft(e.force)))return{type:"sendMessage",threadId:e.threadId,text:e.text,...e.force===void 0?{}:{force:e.force}}}}
+var Lb,Ov,Toe,yoe,Eoe,m2,Soe,koe=(()=>{"use strict";Lb="cursor.desktopBridge.enabled",Ov="cursor/desktopBridgeUserEnabled",Toe="cursor.desktopBridge.rendererInvocationToken",yoe="composer.desktopBridge.listThreads",Eoe="composer.desktopBridge.sendMessage",m2="ready";return true})();
+function TRt(e){if(!woe(e)||typeof e.outcome!="string")return!1;switch(e.outcome){case"submitted":case"queued":return typeof e.threadTitle=="string";case"not-found":return!0;case"not-sendable":return typeof e.reason=="string";case"error":return typeof e.message=="string";default:return!1}}
+class Host{
+  constructor(){this.windows=[{id:1},{id:2}]}
+  orderedWindows(){return this.windows}
+  bridgeActionArgs(w,a){return{windowId:w,...a}}
+  async dispatch(e){switch(e.type){case"sendMessage":return this.sendMessage(e);default:return e}}
+  async sendMessage(e){let t;for(const n of this.orderedWindows()){const r=await this.nativeHostMainService.runActionInWindow(void 0,{windowId:n.id,actionId:Eoe,args:this.bridgeActionArgs(n.id,{threadId:e.threadId,text:e.text,force:e.force}),waitForResult:!0});switch(r?.outcome){case"submitted":case"queued":return{status:r.outcome,threadId:e.threadId,windowId:n.id,threadTitle:r.threadTitle};}}return t??{status:"unknown-thread"}}closeServer(){}
+}`;
+  const patched = patchCursorMainBundle(main334);
+  assert.equal(patchCursorMainBundle(patched), patched, '3.34 main patch must be idempotent');
+  const context = vm.createContext({ TextEncoder });
+  vm.runInContext(patched, context);
+  assert.equal(vm.runInContext('gz', context), 4);
+  // Gate bypass must still honor userEnabled === false
+  assert.equal(vm.runInContext('mRt({isBuilt:true,userEnabled:false,featureGateEnabled:false})', context), false);
+  assert.equal(vm.runInContext('mRt({isBuilt:true,userEnabled:true,featureGateEnabled:false})', context), true);
+  // Routing stops immediately on uncertain native throw (never retries second window)
+  const calls: number[] = [];
+  const host = vm.runInContext('new Host()', context);
+  host.nativeHostMainService = {
+    runActionInWindow: async (_: unknown, req: { windowId: number }) => {
+      calls.push(req.windowId);
+      throw new Error('ipc closed');
+    },
+  };
+  const errResult = await host.dispatch({ type: 'stopThread', threadId: 'bc-project-1' });
+  assert.equal(errResult.status, 'error');
+  assert.deepEqual(calls, [1], 'must not retry another window after uncertain native error');
+});
+
+for (const glass of [false, true]) it(`Cursor 3.34 ${glass ? 'Glass' : 'Desktop'} bundle handles Cloud/Projects direct-steer without false warning and honors ServicesAccessor lifetime`, async () => {
+  const isGlass = glass;
+  const source = isGlass
+    ? `function H$0(t){return t.isBuilt?t.featureGateEnabled&&t.userEnabled:!0}
+var W$0="composer.desktopBridge.listThreads",j$0="composer.desktopBridge.sendMessage",V$0=0;
+function Y$0(t){const n={};const i=ref({type:"sendMessage",threadId:t.threadId,text:t.text,force:t.force});if(i?.type==="sendMessage")return{...n,...i}}
+var tq0=class extends Lt{constructor(){super({id:j$0,title:{value:"Send Desktop Bridge Message",original:"Send Desktop Bridge Message"}})}},b_a=class extends Ie{};
+kt(eq0),kt(tq0),Qs();
+class Agent{abortChat(){this._withLiveAgentSync("abortChat",t=>t.abortChat())}}`
+    : `function pMg(e){return e.isBuilt?e.featureGateEnabled&&e.userEnabled:!0}
+var gMg="composer.desktopBridge.listThreads",fMg="composer.desktopBridge.sendMessage",vMg=0;
+function CMg(e){const i={};const n=uyu({type:"sendMessage",threadId:e.threadId,text:e.text,force:e.force});if(n?.type==="sendMessage")return{...i,...n}}
+var RMg=class extends Le{constructor(){super({id:fMg,title:{value:"Send Desktop Bridge Message",original:"Send Desktop Bridge Message"}})}},w$r=class extends Z{};
+Se(IMg),Se(RMg),sn();
+class Agent{abortChat(){this._withLiveAgentSync("abortChat",e=>e.abortChat())}}`;
+
+  const headers: Array<{ bubbleId: string; type: number }> = [
+    { bubbleId: 'u1', type: 1 },
+    { bubbleId: 'a1', type: 2 },
+  ];
+  const conversationMap: Record<string, unknown> = {
+    u1: { type: 1, text: 'initial task', createdAt: '2026-12-15T05:00:00.000Z' },
+    a1: { type: 2, text: 'working...', createdAt: '2026-12-15T05:00:01.000Z' },
+  };
+  let disposed = false;
+  const agent = {
+    composerDataHandle: {
+      data: {
+        status: 'generating',
+        fullConversationHeadersOnly: headers,
+        conversationMap,
+        unifiedMode: 'chat',
+        modelConfig: { modelName: 'old' },
+      },
+    },
+    isQueueSteeringAvailable: () => true,
+    getQueueItems: () => [],
+    submitMessage: async (text: string, opts?: { preferSteer?: boolean }) => {
+      assert.equal(opts?.preferSteer, true, 'steer delivery must pass preferSteer: true');
+      // Cursor 3.34 Cloud/Projects direct-steer appends directly to conversation headers instead of queueItems
+      headers.push({ bubbleId: 'u2-steered', type: 1 });
+      conversationMap['u2-steered'] = { type: 1, text, createdAt: '' };
+    },
+    desktopBridgeAbortChat: async () => undefined,
+    dispose: () => { disposed = true; },
+  };
+  const header = { source: 'cloud', status: { value: 'in_progress' }, name: { value: 'Project Thread' } };
+  const repository = {
+    getAgentHeader: (id: string) => id === 'bc-project-1' ? header : undefined,
+    getAgent: () => undefined,
+    loadAgent: async () => agent,
+  };
+  const services: Record<string, unknown> = {
+    env: { isGlass },
+    repository,
+    reactive: {
+      onChangeEffectManuallyDisposed: ({ deps, onChange, runNowToo }: { deps: Array<() => unknown>; onChange: (v: { deps: unknown[] }) => void; runNowToo?: boolean }) => {
+        if (runNowToo) onChange({ deps: deps.map((d) => d()) });
+        return { dispose: () => undefined };
+      },
+    },
+    events: {
+      onDidFinishStreamChat: () => ({ dispose: () => undefined }),
+      onDidComposerStopGenerating: () => ({ dispose: () => undefined }),
+    },
+    models: {
+      resolveModelNameToCatalog: (n: string) => n,
+      getSelectedModelsForComposer: () => [{ modelId: 'old' }],
+      setModelConfigForComposer: () => undefined,
+    },
+    settings: { getAvailableModelsWithStatus: () => [{ name: 'old', clientDisplayName: 'Old' }] },
+    admin: { forceRefresh: async () => undefined, isModelBlocked: () => false },
+  };
+
+  const context = vm.createContext({
+    Le: class { constructor(public options?: { id: string }) {} },
+    Lt: class { constructor(public options?: { id: string }) {} },
+    Z: class {}, Ie: class {}, IMg: class {}, eq0: class {},
+    Se: () => undefined, sn: () => undefined, kt: () => undefined, Qs: () => undefined,
+    uyu: (v: unknown) => v, ref: (v: unknown) => v,
+    // Desktop 3.34 identifiers
+    xi: 'env', cn: 'exp', It: 'storage', Bu: 'repository', ir: 'composer', VC: 'chat', Gt: 'log',
+    zr: 'reactive', dg: 'events', ug: 'models', hg: 'admin', sk: 'settings',
+    Lcd: () => true, Ncd: async () => true, C$r: (v: unknown) => typeof v === 'object' && v !== null,
+    KTe: () => false, k$r: () => undefined,
+    // Glass 3.34 identifiers
+    qi: 'env', Ei: 'exp', Sn: 'storage', $s: 'repository', Gs: 'composer', y_: 'chat', Bn: 'log',
+    Fr: 'reactive', zm: 'events', qu: 'models', Pp: 'admin', eb: 'settings',
+    lYm: () => true, cYm: async () => true, S_a: (v: unknown) => typeof v === 'object' && v !== null,
+    z$: () => false, y_a: () => undefined,
+    setTimeout: () => 1, clearTimeout: () => undefined,
+  });
+
+  const patched = isGlass ? patchCursorGlassRendererBundle(source) : patchCursorRendererBundle(source);
+  assert.equal(isGlass ? patchCursorGlassRendererBundle(patched) : patchCursorRendererBundle(patched), patched, '3.34 renderer patch must be idempotent');
+  vm.runInContext(patched, context);
+
+  // Verify Statsig gate bypass still honors userEnabled
+  const gateName = isGlass ? 'H$0' : 'pMg';
+  assert.equal(vm.runInContext(`${gateName}({isBuilt:true,userEnabled:false,featureGateEnabled:false})`, context), false);
+  assert.equal(vm.runInContext(`${gateName}({isBuilt:true,userEnabled:true,featureGateEnabled:false})`, context), true);
+
+  // Cloud/Projects direct-steer must report outcome: "steered" with NO false warning and retain the handle
+  const sendClassName = isGlass ? 'tq0' : 'RMg';
+  const sendAction = vm.runInContext(`new ${sendClassName}()`, context);
+  const steerResult = await sendAction.sendThroughAgentRepository({
+    args: { threadId: 'bc-project-1', text: 'change direction', delivery: 'steer' },
+    agentHeader: header,
+    agentRepositoryService: repository,
+  });
+  assert.equal(steerResult.outcome, 'steered');
+  assert.equal(steerResult.actualDelivery, 'steer');
+  assert.equal(steerResult.warning, undefined, 'Cloud direct-steer must not emit a false fallback warning');
+  assert.equal(disposed, false, 'Retained Cloud agent handle must not be immediately disposed');
+
+  // Verify ServicesAccessor lifetime across await for readThreadEvents, stopThread, getThreadModels
+  const readAction = vm.runInContext('new CL2ReadAction()', context);
+  const readResult = await invokeNative(readAction, (k: string) => services[k] || {}, { threadId: 'bc-project-1', after: 0, timeoutMs: 0 });
+  assert.equal(Array.isArray(readResult.events), true);
+  assert.equal(readResult.events.length, 1);
+  assert.equal(readResult.events[0].snapshot.messages.length, 3);
+
+  const stopAction = vm.runInContext('new CL3StopAction()', context);
+  const stopResult = await invokeNative(stopAction, (k: string) => services[k] || {}, { threadId: 'bc-project-1' });
+  assert.equal(stopResult.outcome, 'interrupt-requested');
+
+  // LocalAgent in Glass only exposes abortChat() (no desktopBridgeAbortChat); Stop must fall back cleanly
+  let localAborted = false;
+  let localDisposed = false;
+  const localHeader = { source: 'local', status: { value: 'in_progress' }, name: { value: 'Local Thread' } };
+  const localRepo = {
+    getAgentHeader: (id: string) => id === 'local-thread-1' ? localHeader : undefined,
+    getAgent: () => undefined,
+    loadAgent: async () => ({
+      composerDataHandle: { data: { status: 'generating' } },
+      abortChat: () => { localAborted = true; },
+      dispose: () => { localDisposed = true; },
+    }),
+  };
+  const localStopResult = await invokeNative(
+    stopAction,
+    (k: string) => (k === 'repository' ? localRepo : services[k] || {}),
+    { threadId: 'local-thread-1' },
+  );
+  assert.equal(localStopResult.outcome, 'interrupt-requested');
+  assert.equal(localAborted, true);
+  assert.equal(localDisposed, true);
+
+  const modelAction = vm.runInContext('new CL4ModelAction()', context);
+  const modelResult = await invokeNative(modelAction, (k: string) => services[k] || {}, { type: 'getThreadModels', threadId: 'bc-project-1' });
+  assert.equal(modelResult.outcome, 'models');
+
+  // Long turn (>120 bubbles): CL2snapshot must preserve the leading type:1 user anchor
+  const longHeaders: Array<{ bubbleId: string; type: number; createdAt: string }> = [
+    { bubbleId: 'u-long', type: 1, createdAt: '2026-12-15T06:00:00.000Z' },
+  ];
+  const longMap: Record<string, Record<string, unknown>> = {
+    'u-long': { type: 1, text: 'long turn prompt', createdAt: '2026-12-15T06:00:00.000Z' },
+  };
+  for (let idx = 0; idx < 135; idx += 1) {
+    const bid = `a-${idx}`;
+    longHeaders.push({ bubbleId: bid, type: 2, createdAt: '2026-12-15T06:00:01.000Z' });
+    longMap[bid] = { type: 2, text: idx === 134 ? 'FINAL_LONG_REPLY' : '', createdAt: '2026-12-15T06:00:01.000Z' };
+  }
+  const snapFn = vm.runInContext('CL2snapshot', context) as (h: unknown, hdr: unknown) => { messages: Array<{ id: string; body?: { type?: number; text?: string } }> };
+  const longSnap = snapFn({ data: { status: 'completed', fullConversationHeadersOnly: longHeaders, conversationMap: longMap } }, header);
+  assert.equal(longSnap.messages.length, 121);
+  assert.equal(longSnap.messages[0]?.id, 'u-long');
+  assert.equal(longSnap.messages[0]?.body?.type, 1);
+  assert.equal(longSnap.messages.at(-1)?.body?.text, 'FINAL_LONG_REPLY');
+});

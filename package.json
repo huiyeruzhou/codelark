@@ -49,6 +49,7 @@
     "real:feishu:e2e": "tsx scripts/real-feishu-e2e.ts",
     "real:feishu:attachments": "tsx scripts/real-feishu-attachments.ts",
     "real:feishu:streaming-whitespace": "tsx scripts/real-feishu-streaming-whitespace.ts",
+    "real:feishu:cursor-project-steer": "tsx scripts/real-feishu-cursor-project-steer.ts",
     "run": "node dist/cli.mjs run",
     "test": "node scripts/run-test-groups.js",
     "test:serial": "node scripts/run-tests.js",

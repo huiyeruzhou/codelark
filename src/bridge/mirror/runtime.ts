@@ -509,10 +509,12 @@ export function createMirrorRuntime(
           session,
         );
         if (!sourceSummary) {
-          subscription.missingThreadPolls += 1;
-          if (subscription.missingThreadPolls >= options.danglingThreadRetryLimit) {
-            clearDanglingMirrorThread(subscription, `${runtimeLabel} thread no longer exists locally`);
-            return 'processed';
+          if (!getState().activeTasks.has(subscription.sessionId)) {
+            subscription.missingThreadPolls += 1;
+            if (subscription.missingThreadPolls >= options.danglingThreadRetryLimit) {
+              clearDanglingMirrorThread(subscription, `${runtimeLabel} thread no longer exists locally`);
+              return 'processed';
+            }
           }
         } else {
           subscription.missingThreadPolls = 0;
@@ -537,6 +539,9 @@ export function createMirrorRuntime(
       }
 
       const sourceChanged = await mirrorSource.refresh?.(subscription.threadId, subscription.filePath!);
+      if (sourceChanged && subscription.filePath) {
+        snapshot = statMirrorSource(subscription.filePath) || snapshot;
+      }
       const unchanged = isMirrorSnapshotUnchanged(subscription, snapshot);
       if (unchanged && !sourceChanged && !deps.hasPendingMirrorWork(subscription) && !mirrorSource.readSupplementalDelta) {
         deps.syncMirrorSessionStateSafe(subscription.sessionId, 'mirror reconcile unchanged snapshot');
@@ -781,19 +786,24 @@ export function createMirrorRuntime(
   }
 
   function claimDirectMirrorTurn(sessionId: string, threadId: string, turnId: string, completed = false, replyTarget?: MirrorInputOrigin): boolean {
-    let claimed = false;
-    for (const subscription of getState().mirrorSubscriptions.values()) {
-      if (subscription.sessionId !== sessionId || subscription.threadId !== threadId) continue;
-      const ids = subscription.cursor.directTurnIds ??= [];
-      if (!ids.includes(turnId)) ids.push(turnId);
-      subscription.cursor.directActiveTurnId = completed ? undefined : turnId;
-      if (replyTarget) subscription.cursor.replyTarget = { ...replyTarget, turnId };
-      else if (subscription.cursor.replyTarget?.turnId !== turnId) subscription.cursor.replyTarget = undefined;
-      subscription.bufferedRecords = subscription.bufferedRecords.filter(record => record.turnId !== turnId);
-      claimed = true;
-    }
-    if (claimed) deps.syncMirrorSessionStateSafe(sessionId, 'native direct turn ownership');
-    return claimed;
+    const tryClaim = (): boolean => {
+      let claimed = false;
+      for (const subscription of getState().mirrorSubscriptions.values()) {
+        if (subscription.sessionId !== sessionId || subscription.threadId !== threadId) continue;
+        const ids = subscription.cursor.directTurnIds ??= [];
+        if (!ids.includes(turnId)) ids.push(turnId);
+        subscription.cursor.directActiveTurnId = completed ? undefined : turnId;
+        if (replyTarget) subscription.cursor.replyTarget = { ...replyTarget, turnId };
+        else if (subscription.cursor.replyTarget?.turnId !== turnId) subscription.cursor.replyTarget = undefined;
+        subscription.bufferedRecords = subscription.bufferedRecords.filter(record => record.turnId !== turnId);
+        claimed = true;
+      }
+      if (claimed) deps.syncMirrorSessionStateSafe(sessionId, 'native direct turn ownership');
+      return claimed;
+    };
+    if (tryClaim()) return true;
+    syncMirrorSubscriptionSet();
+    return tryClaim();
   }
 
   function updateDirectMirrorReplyTarget(sessionId: string, replyTarget: MirrorInputOrigin, expectedTurnId?: string): void {
