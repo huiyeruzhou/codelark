@@ -30,7 +30,6 @@ import {
   validateNewSessionName,
 } from './args.js';
 import { inheritSessionConfiguration } from './inherit-session-configuration.js';
-import { guardBindingChangeWhileRunning } from './status-guards.js';
 import { auditCommandBindingChange } from './thread-targets.js';
 import type { SessionCommandDeps, SessionCommandResult } from './types.js';
 
@@ -116,14 +115,6 @@ export async function handleNewSessionCommand(options: {
   markdown: boolean;
 }): Promise<SessionCommandResult> {
   const parsedArgs = parseForceFlag(options.args);
-  const blocked = guardBindingChangeWhileRunning(
-    options.store,
-    options.commandBinding,
-    parsedArgs.force,
-    options.deps,
-    options.markdown,
-  );
-  if (blocked) return { response: blocked };
   const newSessionArgs = parseNewSessionArgs(parsedArgs.args);
   if ('error' in newSessionArgs) return { response: newSessionArgs.error };
   let newSessionName = newSessionArgs.name;
@@ -312,10 +303,13 @@ export async function handleNewSessionCommand(options: {
     binding,
     parsedArgs.force ? 'forced' : undefined,
   );
+  const sourceHasActiveTask = Boolean(
+    options.commandBinding && options.deps.getActiveTask(options.commandBinding.bridgeSessionId),
+  );
   const notes = [
     '接下来直接发送文本即可继续。',
     ...NEW_SESSION_KEY_COMMAND_NOTES,
-    ...(parsedArgs.force
+    ...(parsedArgs.force || sourceHasActiveTask
       ? ['如果当前聊天里已有旧任务在运行，它不会被终止，仍会在后台继续执行并可能稍后回消息。']
       : []),
   ];

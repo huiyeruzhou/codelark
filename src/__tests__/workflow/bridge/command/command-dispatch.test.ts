@@ -3940,6 +3940,46 @@ enabled = true
     assert.equal(sent.at(-1)?.address.chatId, groupAddress.chatId);
   });
 
+  it('allows /new without --force while the current session has an active task and leaves the old binding untouched', async () => {
+    const store = initTestContext();
+    const sent: any[] = [];
+    const adapter = createGroupCapableAdapter({ sent });
+    const sourceAddress = { channelType: 'feishu', chatId: 'chat-new-while-running', userId: 'ou_user' } as const;
+    const sourceWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-new-running-src-'));
+    const nextWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-new-running-next-'));
+    const sourceBinding = router.createBinding(sourceAddress, sourceWorkDir);
+    const activeAbort = new AbortController();
+
+    await handleBridgeCommand(
+      adapter,
+      {
+        address: sourceAddress,
+        text: `/new running-child ${nextWorkDir}`,
+        messageId: 'incoming-new-while-running',
+      } as any,
+      `/new running-child ${nextWorkDir}`,
+      {
+        getActiveTask: (sessionId) => (
+          sessionId === sourceBinding.bridgeSessionId ? { abortController: activeAbort } : undefined
+        ),
+        diagnoseSessionHealth: async () => null,
+        diagnoseAllActiveSessions: async () => [],
+      },
+    );
+
+    assert.equal(activeAbort.signal.aborted, false);
+    assert.equal(store.getChannelChat(sourceAddress.channelType, sourceAddress.chatId)?.bridgeSessionId, sourceBinding.bridgeSessionId);
+    assert.equal(adapter.createdGroups.length, 1);
+    const newGroupChatId = adapter.createdGroups[0]!.chatId;
+    const newBinding = store.getChannelChat('feishu', newGroupChatId);
+    assert.ok(newBinding);
+    assert.notEqual(newBinding!.bridgeSessionId, sourceBinding.bridgeSessionId);
+    assert.equal(sent[0]?.address.chatId, newGroupChatId);
+    assert.match(sent[0]?.text || '', /已创建群聊会话/);
+    assert.match(sent[0]?.text || '', /旧任务在运行，它不会被终止/);
+    assert.doesNotMatch(sent[0]?.text || '', /当前会话仍在运行|强制切换/);
+  });
+
   it('opens the new-session form for bare /new and allows name-only creation from a draft session directory', async () => {
     const store = initTestContext();
     const sent: any[] = [];

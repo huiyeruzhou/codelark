@@ -4982,6 +4982,72 @@ describe('bridge-manager new session handling', () => {
     _testOnly.resetStateForTests();
   });
 
+  it('creates another IM session on /new without --force while the current task is running and keeps the old task active', async () => {
+    const sent: Array<{ chatId: string; text: string }> = [];
+    const createdGroups: Array<{ chatId: string; chatKind: 'group'; name: string }> = [];
+    const adapter: any = {
+      channelType: 'feishu',
+      send: async (message: { address: { chatId: string }; text: string }) => {
+        sent.push({ chatId: message.address.chatId, text: message.text });
+        return { ok: true, messageId: `msg-new-${sent.length}` };
+      },
+      createGroupChat: async (input: { name: string }) => {
+        const group = {
+          chatId: `chat-new-group-${createdGroups.length + 1}`,
+          chatKind: 'group' as const,
+          name: `[TestBot]${input.name}`,
+        };
+        createdGroups.push(group);
+        return group;
+      },
+    };
+    const address = { channelType: 'feishu', chatId: 'chat-new-plain-running', userId: 'ou-new-plain' } as const;
+    const oldWorkDir = path.join(os.tmpdir(), 'clk-old-session-plain');
+    const newWorkDir = path.join(os.tmpdir(), 'clk-new-session-plain');
+    const binding = router.createBinding(address, oldWorkDir);
+
+    const state = (globalThis as unknown as Record<string, any>).__bridge_manager__;
+    const abortController = new AbortController();
+    state.activeTasks.set(binding.bridgeSessionId, {
+      id: 'task-old-plain',
+      abortController,
+      adapter,
+      address,
+      requestMessageId: 'incoming-old-plain',
+      streamKey: 'stream-old-plain',
+      sessionId: binding.bridgeSessionId,
+      hasStreamingCards: false,
+      structuredStreamUiActive: false,
+      lastActivityAt: Date.now(),
+      streamFinalized: false,
+      uiEnded: false,
+      mirrorSuppressionId: null,
+    });
+
+    await _testOnly.handleMessage(adapter, {
+      messageId: 'incoming-new-plain',
+      address,
+      text: `/new ${newWorkDir}`,
+      timestamp: Date.now(),
+    });
+
+    const currentBinding = router.resolve(address);
+    const newGroupChatId = createdGroups[0]?.chatId || '';
+    const newGroupBinding = getBridgeContext().store.getChannelChat('feishu', newGroupChatId);
+    assert.equal(abortController.signal.aborted, false);
+    assert.equal(currentBinding.bridgeSessionId, binding.bridgeSessionId);
+    assert.ok(newGroupBinding);
+    assert.notEqual(newGroupBinding.bridgeSessionId, binding.bridgeSessionId);
+    assert.equal(state.activeTasks.get(binding.bridgeSessionId)?.id, 'task-old-plain');
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0]?.chatId, newGroupChatId);
+    assert.match(sent[0]?.text || '', /已创建群聊会话/);
+    assert.match(sent[0]?.text || '', /旧任务在运行，它不会被终止/);
+    assert.doesNotMatch(sent[0]?.text || '', /当前会话仍在运行|强制切换|--force/);
+    assert.equal(sent[1]?.chatId, newGroupChatId);
+    assert.match(sent[1]?.text || '', /当前会话/);
+  });
+
   it('keeps the current task running when /new --force creates another IM session', async () => {
     const sent: string[] = [];
     const createdGroups: Array<{ chatId: string; chatKind: 'group'; name: string }> = [];
