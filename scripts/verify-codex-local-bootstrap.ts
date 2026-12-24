@@ -1,14 +1,69 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { fixtureEnvironment, fixtureModel, startFixtureModel } from './fixtures/codex-app-server-lifecycle.js';
 
 // Real CLI regression: local thread creation must not call a configured model
 // service, and its temporary provider override must not leak into the resume.
-const execute = promisify(execFile);
+// Keep stdin closed ('ignore') because codex-cli >= 0.180.0 waits for stdin EOF
+// on `codex exec resume` whenever stdin is an open pipe.
+async function execute(
+  file: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; cwd?: string; timeout?: number; maxBuffer?: number } = {},
+): Promise<{ stdout: string; stderr: string }> {
+  const maxBuffer = options.maxBuffer ?? 2 * 1024 * 1024;
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, {
+      env: options.env,
+      cwd: options.cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: process.platform === 'win32',
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let totalBytes = 0;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (err) reject(err);
+      else resolve({ stdout, stderr });
+    };
+    const appendChunk = (target: 'stdout' | 'stderr', chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBuffer) {
+        child.kill('SIGKILL');
+        finish(new Error(`Command maxBuffer (${maxBuffer}) exceeded: ${file} ${args.join(' ')}\n${stderr}`));
+        return;
+      }
+      if (target === 'stdout') stdout += chunk.toString('utf8');
+      else stderr += chunk.toString('utf8');
+    };
+    child.stdout.on('data', (chunk: Buffer) => appendChunk('stdout', chunk));
+    child.stderr.on('data', (chunk: Buffer) => appendChunk('stderr', chunk));
+    child.on('error', (error) => finish(error));
+    const timeoutTimer = options.timeout
+      ? setTimeout(() => {
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => child.kill('SIGKILL'), 1_000);
+        finish(new Error(`Command timed out after ${options.timeout}ms: ${file} ${args.join(' ')}\n${stderr}`));
+      }, options.timeout)
+      : undefined;
+    child.on('close', (code, signal) => {
+      if (code === 0) {
+        finish();
+        return;
+      }
+      finish(new Error(`Command failed (${signal ? `signal ${signal}` : `exit ${code}`}): ${file} ${args.join(' ')}\n${stderr}`));
+    });
+  });
+}
 const args = process.argv.slice(2);
 const option = (name: string) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
 const executable = option('--cli');

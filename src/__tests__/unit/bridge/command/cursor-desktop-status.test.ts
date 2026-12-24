@@ -13,6 +13,12 @@ import { makeBridgeSettings, resetBridgeTestState } from '../../../helpers/bridg
 
 const THREAD_ID = '22222222-2222-4222-8222-222222222222';
 
+function makeBridgeSocketPath(root: string, filename: string): string {
+  return process.platform === 'win32'
+    ? String.raw`\\.\pipe\codelark-cursor-${randomUUID()}`
+    : path.join(root, filename);
+}
+
 describe('Cursor Desktop /tmux-screen status', () => {
   let root = '';
   let server: http.Server | undefined;
@@ -26,9 +32,7 @@ describe('Cursor Desktop /tmux-screen status', () => {
       process.env[name] = path.join(root, name.toLowerCase());
     }
     const bridgeDir = process.env.CURSOR_DESKTOP_BRIDGE_DIR!;
-    const socketPath = process.platform === 'win32'
-      ? String.raw`\\.\pipe\codelark-cursor-${randomUUID()}`
-      : path.join(root, 'bridge.sock');
+    const socketPath = makeBridgeSocketPath(root, 'bridge.sock');
     fs.mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
     fs.chmodSync(bridgeDir, 0o700);
     server = http.createServer((request, response) => {
@@ -107,7 +111,7 @@ describe('Cursor Desktop /tmux-screen status', () => {
     // Rebind mock bridge to protocol v4 with a cloud bc-* thread + getThreadModels
     if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
     const bridgeDir = process.env.CURSOR_DESKTOP_BRIDGE_DIR!;
-    const socketPath = path.join(root, 'bridge-cloud.sock');
+    const socketPath = makeBridgeSocketPath(root, 'bridge-cloud.sock');
     const cloudThreadId = 'bc-99999999-9999-4999-8999-999999999999';
     server = http.createServer((request, response) => {
       const chunks: Buffer[] = [];

@@ -19,6 +19,12 @@ interface BridgeSnapshotMessage {
   body: Record<string, unknown>;
 }
 
+function makeBridgeSocketPath(root: string): string {
+  return process.platform === 'win32'
+    ? String.raw`\\.\pipe\codelark-cursor-proj-${randomUUID()}`
+    : path.join(root, 'bridge.sock');
+}
+
 function sendMessageBubble(id: string, content: string, createdAt: string): BridgeSnapshotMessage {
   return {
     id,
@@ -77,9 +83,7 @@ it('steers a running Cursor Projects (cloud) session end-to-end through bridge-m
     db.close();
   }
 
-  const socketPath = process.platform === 'win32'
-    ? String.raw`\\.\pipe\codelark-cursor-proj-${randomUUID()}`
-    : path.join(root, 'bridge.sock');
+  const socketPath = makeBridgeSocketPath(root);
 
   const prevEnv = {
     CURSOR_DESKTOP_BRIDGE_DIR: process.env.CURSOR_DESKTOP_BRIDGE_DIR,
@@ -354,7 +358,7 @@ it('Local Cursor 3.34 chunked SQLite session: mid-turn steer hands over stream c
 
   let threadStatus: 'completed' | 'running' = 'completed';
   const sendRequests: Array<Record<string, unknown>> = [];
-  const socketPath = path.join(root, 'bridge.sock');
+  const socketPath = makeBridgeSocketPath(root);
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
@@ -512,7 +516,7 @@ it('Cursor Projects (bc-*): cold baseline fallback & early /stop before targetTu
   db.close();
 
   const token = 'c'.repeat(64);
-  const socketPath = path.join(root, 'bridge.sock');
+  const socketPath = makeBridgeSocketPath(root);
   let readCalls = 0;
   let stopCalled = 0;
   const state = { threadStatus: 'idle' as 'idle' | 'running' | 'completed' };
