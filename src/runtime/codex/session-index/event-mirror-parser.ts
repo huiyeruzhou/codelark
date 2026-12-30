@@ -105,14 +105,15 @@ function isIgnoredMirrorLineKind(line: SessionMessageLine | SessionEventLine | T
 
 function isGoalInternalContextText(text: string): boolean {
   const normalized = text.trim();
-  return normalized.startsWith('<codex_internal_context source="goal">')
-    || normalized.startsWith('<codex_internal_context source=\'goal\'>');
+  return /^<codex_internal_context\b[^>]*\bsource\s*=\s*["'](?:goal|user_goal)["'][^>]*>/i.test(normalized);
 }
 
 function extractThreadGoal(payload: SessionEventLine['payload']): {
   status: string;
   objective: string;
   turnId: string;
+  goalId?: string;
+  goalUpdatedAt?: number;
 } | null {
   const goal = payload?.goal;
   if (!goal || typeof goal !== 'object') return null;
@@ -124,7 +125,59 @@ function extractThreadGoal(payload: SessionEventLine['payload']): {
     status: status || 'active',
     objective,
     turnId: extractNormalizedFreeText(payload?.turnId ?? payload?.turn_id),
+    ...goalIdentity(goalRecord),
   };
+}
+
+function goalIdentity(goal: Record<string, unknown>): { goalId?: string; goalUpdatedAt?: number } {
+  const id = goal.id ?? goal.goalId ?? goal.goal_id ?? goal.createdAt ?? goal.created_at;
+  const updated = goal.updatedAt ?? goal.updated_at;
+  return {
+    ...(typeof id === 'string' || typeof id === 'number' ? { goalId: String(id) } : {}),
+    ...(typeof updated === 'number' && Number.isFinite(updated) ? { goalUpdatedAt: updated } : {}),
+  };
+}
+
+// Hosted goal tools report structured results instead of thread_goal_updated.
+// Only accept the goal envelope for this rollout's thread, never quoted prose.
+function goalRecordsFromToolOutput(
+  parsed: SessionMessageLine,
+  rawLine: string,
+  threadId: string | null,
+  turnId: string | null,
+): BridgeMirrorRecord[] {
+  if (!threadId || !isSessionMessageLine(parsed)
+    || !['function_call_output', 'custom_tool_call_output'].includes(parsed.payload?.type || '')
+    || parsed.payload?.is_error) return [];
+  const output = parsed.payload?.output;
+  const texts = typeof output === 'string' ? [output] : Array.isArray(output)
+    ? output.filter(item => item && ['input_text', 'output_text', 'text'].includes(item.type)
+      && typeof item.text === 'string').map(item => item.text as string) : [];
+  const records: BridgeMirrorRecord[] = [];
+  for (const [index, text] of texts.entries()) {
+    let value: unknown;
+    try { value = JSON.parse(text); } catch { continue; }
+    if (!value || typeof value !== 'object' || !('remainingTokens' in value)
+      || !('completionBudgetReport' in value) || !('goal' in value)) continue;
+    const goal = value.goal;
+    if (!goal || typeof goal !== 'object') continue;
+    const g = goal as Record<string, unknown>;
+    if (g.threadId !== threadId || typeof g.objective !== 'string' || typeof g.status !== 'string'
+      || !['active', 'complete', 'paused', 'blocked', 'budget_limited', 'usage_limited', 'cleared'].includes(g.status)
+      || typeof g.createdAt !== 'number' || !Number.isFinite(g.createdAt)
+      || typeof g.updatedAt !== 'number' || !Number.isFinite(g.updatedAt)) continue;
+    records.push({
+      signature: createCodexEventSignature(`${rawLine}:goal:${index}`),
+      type: 'goal_status',
+      content: g.objective,
+      timestamp: parsed.timestamp || '',
+      ...(turnId ? { turnId } : {}),
+      goalStatus: g.status,
+      goalObjective: g.objective,
+      ...goalIdentity(g),
+    });
+  }
+  return records;
 }
 
 function hasRecentDuplicateMessageRecord(
@@ -365,6 +418,8 @@ function pushCodexMirrorEventRecord(
       ...(goal.turnId || activeTurnId ? { turnId: goal.turnId || activeTurnId || undefined } : {}),
       goalStatus: goal.status,
       goalObjective: goal.objective,
+      ...(goal.goalId !== undefined ? { goalId: goal.goalId } : {}),
+      ...(goal.goalUpdatedAt !== undefined ? { goalUpdatedAt: goal.goalUpdatedAt } : {}),
     });
     return true;
   }
@@ -646,6 +701,7 @@ export function parseCodexMirrorRecordText(
   flushTrailingText = false,
   initialTurnId: string | null = null,
   initialSpecialCallIds: Iterable<string> = [],
+  expectedThreadId: string | null = null,
 ): BridgeMirrorRecordDelta {
   const combined = `${leadingText}${content}`;
   if (!combined) {
@@ -668,6 +724,7 @@ export function parseCodexMirrorRecordText(
   }
   const records: BridgeMirrorRecord[] = [];
   let activeTurnId = initialTurnId;
+  let threadId = expectedThreadId;
   const activeSpecialCallIds = new Set(initialSpecialCallIds);
   const unknownKinds = new Set<string>();
 
@@ -682,6 +739,12 @@ export function parseCodexMirrorRecordText(
       continue;
     }
 
+    if (parsed.type === 'session_meta') {
+      const id = (parsed.payload as { id?: unknown })?.id;
+      if (!threadId && typeof id === 'string') threadId = id;
+      continue;
+    }
+
     if (isTurnContextLine(parsed)) {
       activeTurnId = parsed.payload?.turn_id || activeTurnId;
       continue;
@@ -693,6 +756,7 @@ export function parseCodexMirrorRecordText(
     }
 
     const handled = pushCodexMirrorRecord(records, parsed, trimmed, activeTurnId, activeSpecialCallIds);
+    records.push(...goalRecordsFromToolOutput(parsed as SessionMessageLine, trimmed, threadId, activeTurnId));
     if (!handled) {
       const unknownKind = describeUnhandledMirrorLineKind(parsed);
       if (unknownKind) unknownKinds.add(unknownKind);

@@ -22,6 +22,7 @@ import type {
 } from '../../../domain/index.js';
 import type {
   BridgeApiProvider,
+  BridgeMirrorRecord,
   LLMProvider,
   MessageContentBlock,
   SSEEvent,
@@ -29,6 +30,7 @@ import type {
   TokenUsage,
   RuntimeTurnOutcome,
 } from '../../../runtime/contracts.js';
+import { readInputReceipt } from '../../../shared/accepted-input.js';
 import crypto from 'crypto';
 import {
   collectFinalResponseArtifacts,
@@ -185,6 +187,7 @@ export async function processMessage(
     onAnswerText?: OnPartialText;
     onContextUsage?: OnContextUsage;
     onRuntimeIdentity?: OnRuntimeIdentity;
+    onGoalStatus?: (record: BridgeMirrorRecord & { threadId: string }) => void;
     onNativeTurn?: (threadId: string, turnId: string, completed: boolean) => Promise<void>;
     onInputAccepted?: () => void;
     acpTurnContext?: StreamChatParams['acpTurnContext'];
@@ -263,7 +266,7 @@ export async function processMessage(
     }
     const { savedContent, llmFiles, persistedFileMeta } = prepareMessageAttachments({ text, files, workDir });
     if (!options?.reattachAcpTurnId) {
-      store.addMessage(sessionId, 'user', savedContent);
+      store.addMessage(sessionId, 'user', readInputReceipt(savedContent).text);
     }
 
     const promptText = buildConversationPromptText(text, persistedFileMeta);
@@ -461,6 +464,7 @@ async function consumeStream(
     onAnswerText?: OnPartialText;
     onContextUsage?: OnContextUsage;
     onRuntimeIdentity?: OnRuntimeIdentity;
+    onGoalStatus?: (record: BridgeMirrorRecord & { threadId: string }) => void;
     onNativeTurn?: (threadId: string, turnId: string, completed: boolean) => Promise<void>;
   },
   activeRuntime: RuntimeAgent = 'codex',
@@ -882,6 +886,15 @@ async function consumeStream(
               });
             }
           } catch { /* skip */ }
+          break;
+        }
+
+        case 'goal_status': {
+          const record = JSON.parse(event.data) as BridgeMirrorRecord & { threadId: string };
+          if (record.type !== 'goal_status' || !record.threadId || !record.signature) {
+            throw new Error('Invalid structured goal status event');
+          }
+          options?.onGoalStatus?.(record);
           break;
         }
 

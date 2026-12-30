@@ -66,6 +66,7 @@ export function readMirrorDeliverableRecords(
   let deliverableRecords: BridgeMirrorRecord[] = [];
   let unknownKinds: string[] = [];
   let recoveredStateRecords: BridgeMirrorRecord[] = [];
+  let notificationRecoveryRecords: BridgeMirrorRecord[] | undefined;
   let reset = false;
 
   const requiresFullRecover = !subscription.cursor.initialized
@@ -92,6 +93,7 @@ export function readMirrorDeliverableRecords(
       [],
       subscription.threadId,
     );
+    notificationRecoveryRecords = fullDelta.records;
     // A Cursor writer can expose an empty file between truncate and rewrite.
     // Preserve the last observed identity instead of turning the next snapshot
     // into a fresh history stream.
@@ -176,6 +178,7 @@ export function readMirrorDeliverableRecords(
     records: deliverableRecords,
     reset,
     recoveredStateRecords,
+    notificationRecoveryRecords,
     unknownKinds,
   };
 }

@@ -181,7 +181,7 @@ export type StreamingHistoryItem = (
   | {
       type: 'tool_panel';
       tools: ToolCallInfo[];
-    }) & { forkSource?: HistoryForkSource };
+    }) & { forkSource?: HistoryForkSource; inputMessageId?: string };
 
 export type TaskProgressStatus = 'in_progress' | 'pending' | 'completed';
 

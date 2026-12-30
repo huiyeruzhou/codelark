@@ -10,6 +10,8 @@ import { ensureScheduledTaskReplyTarget } from '../automation/task-reply-target.
 
 import { readClaudeTmuxSessionId } from '../../runtime/tmux/runtime.js';
 import { sendCursorDesktopMessage } from '../../runtime/cursor/desktop-bridge-client.js';
+import { formatAutomatedInput } from '../../shared/automated-input.js';
+import { humanInputMessageId, readInputReceipt, withInputReceipt } from '../../shared/accepted-input.js';
 import type {
   ChannelAddress,
   BridgeStatus,
@@ -339,6 +341,9 @@ import {
 } from '../control/urgent-rate-limiter.js';
 import { deliverManualInput } from '../control/service-discovery.js';
 import { claimAgentInputReceipt } from '../control/agent-input-receipts.js';
+import { notifyTurnCompleted, retryCompletionNotices } from '../turn/completion-notice.js';
+import { completionNotificationHooks, recoverCompletionNotifications } from '../mirror/completion-notifications.js';
+import { recordCompletionInput } from '../turn/completion-notification-state.js';
 import {
   formatAgentSourceXml,
   listDiscoveredBridgeSessions,
@@ -432,6 +437,13 @@ function tmuxSelectionUpdateExitProbeDelayMs(): number {
   if (raw === undefined || raw.trim() === '') return TMUX_SELECTION_UPDATE_EXIT_PROBE_DELAY_MS;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : TMUX_SELECTION_UPDATE_EXIT_PROBE_DELAY_MS;
+}
+
+function recordAcceptedHumanInput(msg: InboundMessage, prompt: string, sessionId: string): void {
+  const id = readInputReceipt(prompt).messageId;
+  if (id && id === humanInputMessageId(msg) && msg.address.userId) {
+    recordCompletionInput(sessionId, id, msg.address.userId);
+  }
 }
 
 function addQueuedWaitingReaction(adapter: BaseChannelAdapter, msg: InboundMessage): void {
@@ -2396,6 +2408,19 @@ const CODEX_TUI_DIAGNOSTICS = createCodexTuiDiagnostics({
 });
 
 const MIRROR_FEEDBACK = createMirrorFeedbackController({
+  onTurnSettled: async (subscription, turn, messageId) => {
+    const adapter = getState().adapters.get(subscription.channelType);
+    if (adapter) {
+      await notifyTurnCompleted(adapter, {
+        id: subscription.bindingId,
+        bridgeSessionId: subscription.sessionId,
+        channelType: subscription.channelType,
+        chatId: subscription.chatId,
+      }, turn.streamKey, messageId, {
+        inputMessageIds: turn.status === 'completed' ? turn.inputMessageIds : [],
+      });
+    }
+  },
   buildStopCallbackData: (sessionId) => buildCommandCallbackData('/stop', sessionId),
   getReplyToMessageId: (subscription, turn) => {
     const protocol = getCodexAppServerSession(subscription.sessionId);
@@ -2502,7 +2527,10 @@ async function deliverMirrorTurns(
   return MIRROR_FEEDBACK.deliverMirrorTurns(subscription, turns);
 }
 
-const MIRROR_TURN_HOOKS = MIRROR_FEEDBACK.hooks;
+const MIRROR_TURN_HOOKS = {
+  ...MIRROR_FEEDBACK.hooks,
+  ...completionNotificationHooks,
+};
 
 function consumeMirrorRecords(
   subscription: BridgeMirrorSubscription,
@@ -2549,6 +2577,7 @@ const MIRROR_RUNTIME = createMirrorRuntime(getState, {
   activeBindingWindowMs: MIRROR_ACTIVE_BINDING_WINDOW_MS,
   coldReconcileIntervalMs: MIRROR_COLD_RECONCILE_INTERVAL_MS,
 }, {
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2590,6 +2619,7 @@ const CLAUDE_MIRROR_RUNTIME = createMirrorRuntime(getClaudeMirrorState, {
 }, {
   mirrorSource: createClaudeMirrorJsonlSource(),
   runtimeLabel: 'Claude',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2639,6 +2669,7 @@ const KIMI_MIRROR_RUNTIME = createMirrorRuntime(getKimiMirrorState, {
 }, {
   mirrorSource: createKimiMirrorJsonlSource(),
   runtimeLabel: 'Kimi',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2689,6 +2720,7 @@ const CURSOR_MIRROR_RUNTIME = createMirrorRuntime(getCursorMirrorState, {
 }, {
   mirrorSource: CURSOR_MIRROR_SOURCE,
   runtimeLabel: 'Cursor',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2750,6 +2782,7 @@ const ZCODE_MIRROR_RUNTIME = createMirrorRuntime(getZcodeMirrorState, {
 }, {
   mirrorSource: createZcodeMirrorSqliteSource(),
   runtimeLabel: 'ZCode',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2913,6 +2946,10 @@ async function reconcileMirrorSubscriptions(): Promise<void> {
   await KIMI_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
   await cursorWork;
   await ZCODE_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
+  for (const binding of protocolBindings) {
+    const adapter = getState().adapters.get(binding.channelType);
+    if (adapter?.provider === 'feishu' && adapter.isRunning()) await retryCompletionNotices(adapter, binding);
+  }
   await CODEX_TUI_DIAGNOSTICS.ensureIdleScreenCheckpoints();
   const nowMs = Date.now();
   await Promise.allSettled(
@@ -4594,6 +4631,7 @@ async function sendAgentMessageToSession(options: {
 
   const address = agentMessageTaskAddress(options.task);
   const syntheticBinding = buildAgentMessageTaskBinding(options.source, options.task, options.session);
+  const prompt = formatAutomatedInput(options.source, options.prompt);
   let outputReplyToMessageId: string | undefined;
   try {
     outputReplyToMessageId = await ensureScheduledTaskReplyTarget({
@@ -4606,7 +4644,7 @@ async function sendAgentMessageToSession(options: {
   if (!inputAllowed()) return { ok: true, outcome: 'aborted' };
   const msg: InboundMessage = {
     address,
-    text: options.prompt,
+    text: prompt,
     messageId: options.messageId,
     outputReplyToMessageId,
     timestamp: Date.now(),
@@ -4620,7 +4658,7 @@ async function sendAgentMessageToSession(options: {
         void scheduleCodexAppServerView({ store: getBridgeContext().store, binding: syntheticBinding, session: options.session, handle: protocol,
           notify: (text) => { enqueueBridgeNotice(adapter, address, text); } });
         beforeInputSubmission();
-        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: options.prompt }],
+        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt }],
           codexAppServerTurnOptions(syntheticBinding, options.session),
           outputReplyToMessageId ? { channelType: address.channelType, chatId: address.chatId,
             messageId: outputReplyToMessageId, rootMessageId: outputReplyToMessageId } : undefined);
@@ -4630,7 +4668,7 @@ async function sendAgentMessageToSession(options: {
     }
   }
   if (effectiveRuntimeProvider?.provider === 'tmux' && resolveCursorTransport(options.session) !== 'desktop') {
-    await handleCommand(adapter, msg, `/tmux ${options.prompt}`, {
+    await handleCommand(adapter, msg, `/tmux ${prompt}`, {
       scopedBinding: syntheticBinding,
       tmuxProviderAutoForward: true,
       ...(options.source === 'loop' ? { loopTaskId: options.task.id, beforeInputSubmission } : {}),
@@ -4647,7 +4685,7 @@ async function sendAgentMessageToSession(options: {
 
   const displayService = new ThreadDisplayService(getBridgeContext().store);
   let terminal: Pick<SendAgentMessageToSessionResult, 'outcome' | 'detail'> = {};
-  const runInteractivePrompt = () => runInteractiveMessage(adapter, msg, options.prompt, undefined, {
+  const runInteractivePrompt = () => runInteractiveMessage(adapter, msg, prompt, undefined, {
     beforeInputSubmission,
     registerInteractiveTask: (taskState) => INTERACTIVE_RUNTIME.registerInteractiveTask(taskState),
     registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
@@ -5926,8 +5964,8 @@ async function handleMessage(
               if (hasAttachments && prepared.persistedFileMeta.length !== msg.attachments!.length) {
                 throw new Error('附件保存失败，消息尚未提交，请重试。');
               }
-              const prompt = sanitizeInput(buildConversationPromptText(appendModelContextText(
-                modelText || (hasAttachments ? '请查看用户发送的附件。' : ''), msg.contextText), prepared.persistedFileMeta)).text;
+              const prompt = withInputReceipt(sanitizeInput(buildConversationPromptText(appendModelContextText(
+                modelText || (hasAttachments ? '请查看用户发送的附件。' : ''), msg.contextText), prepared.persistedFileMeta)).text, msg);
               if (prompt) {
                 const replyToMessageId = msg.outputReplyToMessageId
                   || (msg.messageId.startsWith('manual:') ? undefined : msg.messageId);
@@ -5936,6 +5974,7 @@ async function handleMessage(
                     channelType: msg.address.channelType, chatId: msg.address.chatId, messageId: replyToMessageId,
                     rootMessageId: msg.outputReplyToMessageId || msg.threadRootMessageId || replyToMessageId,
                   } : undefined);
+                recordAcceptedHumanInput(msg, prompt, session.id);
                 addInboundGetReaction(adapter, msg, 'app_server_input_accepted', {
                   streamKey: buildMirrorStreamKey(session.id, turnId, '', binding.id),
                 });
@@ -6059,9 +6098,11 @@ async function handleMessage(
       const tmuxProviderForwardStartedAtMs = Date.now();
       try {
         const tmuxProviderCommandStartedAtMs = Date.now();
-        await handleCommand(adapter, msg, `/tmux ${text}`, {
+        const acceptedPrompt = withInputReceipt(text, msg);
+        await handleCommand(adapter, msg, `/tmux ${acceptedPrompt}`, {
           tmuxProviderAutoForward: true,
           onTmuxProviderAutoForwarded: () => {
+            recordAcceptedHumanInput(msg, acceptedPrompt, tmuxProviderBridgeSessionId);
             // 原生最终输出可能先于输入确认回调，使用提交时持有的任务身份。
             rememberCursorInputReplyTarget(msg, tmuxProviderActiveTask);
             // Get means the tmux input actions completed. It does not claim the
@@ -6139,7 +6180,8 @@ async function handleMessage(
     try {
       if (!threadId) throw new Error('当前 Cursor Desktop 会话没有绑定 thread，消息未发送。');
       const { text } = sanitizeInput(prepareTextAttachmentPrompt({ prompt: appendModelContextText(modelText, msg.contextText), files: msg.attachments, workingDirectory: getSessionWorkingDirectory(tmuxProviderSession) || path.join(CODELARK_HOME, 'uploads', tmuxProviderSession.id) }));
-      const sent = await sendCursorDesktopMessage(threadId, text, {
+      const acceptedPrompt = withInputReceipt(text, msg);
+      const sent = await sendCursorDesktopMessage(threadId, acceptedPrompt, {
         delivery: 'auto',
         isCurrentTarget: () => {
           const currentBinding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
@@ -6148,6 +6190,7 @@ async function handleMessage(
             && resolveCursorTransport(current) === 'desktop' && getSessionCursorSessionId(current) === threadId;
         },
       });
+      recordAcceptedHumanInput(msg, acceptedPrompt, tmuxProviderSession.id);
       addInboundGetReaction(adapter, msg, 'cursor_desktop_input_accepted');
       if (sent.status !== 'queued') rememberCursorInputReplyTarget(msg, tmuxProviderActiveTask);
       void (async () => {
@@ -6202,7 +6245,9 @@ async function handleMessage(
         summary: `[TRUNCATED] terminal provider append input truncated from ${promptText.length} chars`,
       });
     }
-    const appended = await injectPromptIntoClaudePtySession(terminalAppendBinding.bridgeSessionId, text);
+    const acceptedPrompt = withInputReceipt(text, msg);
+    const appended = await injectPromptIntoClaudePtySession(terminalAppendBinding.bridgeSessionId, acceptedPrompt);
+    if (appended) recordAcceptedHumanInput(msg, acceptedPrompt, terminalAppendBinding.bridgeSessionId);
     store.insertAuditLog({
       channelType: adapter.channelType,
       chatId: msg.address.chatId,
@@ -6268,6 +6313,7 @@ async function handleMessage(
   try {
     const displayService = new ThreadDisplayService(store);
     await runInteractiveMessage(adapter, msg, text, hasAttachments ? msg.attachments : undefined, {
+      onTurnSettled: (binding, streamKey, messageId, context) => notifyTurnCompleted(adapter, binding, streamKey, messageId, context),
       onInputAccepted: () => {
         const inputBinding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
         const task = inputBinding && getState().activeTasks.get(inputBinding.bridgeSessionId);
@@ -6468,6 +6514,8 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       address: {
         channelType: binding.channelType,
         chatId: binding.chatId,
+        ...(binding.chatKind ? { chatKind: binding.chatKind } : {}),
+        ...(binding.chatUserId ? { userId: binding.chatUserId } : {}),
       },
       text: turn.meta.userText || '',
       timestamp: turn.startedAt,
@@ -6490,6 +6538,8 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       binding.bridgeSessionId,
       async () => {
         await runInteractiveMessage(adapter, syntheticMsg, syntheticMsg.text, undefined, {
+          onTurnSettled: (targetBinding, targetStreamKey, messageId, context) =>
+            notifyTurnCompleted(adapter, targetBinding, targetStreamKey, messageId, context),
           registerInteractiveTask: (task) => INTERACTIVE_RUNTIME.registerInteractiveTask(task),
           registerBridgeTurn: (activeTurn) => TURN_COORDINATOR.registerInteractiveTurn(activeTurn),
           resetMirrorSessionForInteractiveRun,

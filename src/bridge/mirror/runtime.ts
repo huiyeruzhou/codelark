@@ -139,6 +139,7 @@ export interface CreateMirrorRuntimeDeps {
   syncMirrorSessionStateSafe(sessionId: string, context: string): void;
   filterSuppressedMirrorRecords(sessionId: string, records: BridgeMirrorRecord[]): BridgeMirrorRecord[];
   observeSessionHealthRecords(sessionId: string, threadId: string, records: BridgeMirrorRecord[]): void;
+  recoverCompletionNotifications?(subscription: BridgeMirrorSubscription, records: BridgeMirrorRecord[]): void;
   routeRuntimeRecords?(
     runtime: BridgeTurnRuntime,
     sessionId: string,
@@ -549,6 +550,9 @@ export function createMirrorRuntime(
       }
 
       const readResult = readMirrorDeliverableRecords(subscription, snapshot, mirrorSource);
+      if (readResult.notificationRecoveryRecords) {
+        deps.recoverCompletionNotifications?.(subscription, readResult.notificationRecoveryRecords);
+      }
       if (readResult.recoveredStateRecords.length > 0 && !getState().activeTasks.has(subscription.sessionId)) {
         deps.observeSessionHealthRecords(subscription.sessionId, subscription.threadId, readResult.recoveredStateRecords);
       }

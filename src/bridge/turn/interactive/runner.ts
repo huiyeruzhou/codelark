@@ -1,4 +1,5 @@
 import type {
+  ChannelChat,
   InboundMessage,
   OutboundAttachment,
   OutboundManualInput,
@@ -72,6 +73,9 @@ import {
 import { maskSecrets } from '../../../shared/logger.js';
 import { sanitizeInput } from '../../../shared/security/validators.js';
 import { formatUserPromptForDisplay } from '../../../shared/user-prompt-display.js';
+import { humanInputMessageId, readInputReceipt, withInputReceipt } from '../../../shared/accepted-input.js';
+import { observeCompletionGoal, recordCompletionInput } from '../completion-notification-state.js';
+import type { CompletionNoticeContext } from '../completion-notice.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
 function generateDraftId(): number {
@@ -199,6 +203,8 @@ export type ForwardPermissionRequest = (
 export type BuildStopCallbackData = (sessionId: string) => string;
 
 export interface RunInteractiveMessageDeps {
+  onTurnSettled?(binding: ChannelChat, streamKey: string, messageId?: string, context?: CompletionNoticeContext): Promise<void>;
+  onTurnCompleted?(binding: ChannelChat, streamKey: string, messageId?: string, context?: CompletionNoticeContext): Promise<void>;
   /** Recheck scheduled input after preparation, immediately before submission. */
   beforeInputSubmission?: () => void;
   registerInteractiveTask(task: InteractiveTaskState): void;
@@ -277,6 +283,12 @@ export async function runInteractiveMessage(
   const streamKey = deps.reattachAcpTurn?.streamKey || baseStreamKey;
   if (deps.reattachAcpTurn?.card) {
     adapter.adoptStreamingCardHandle?.(msg.address.chatId, streamKey, deps.reattachAcpTurn.card);
+  }
+  text = withInputReceipt(text || (attachments?.length ? DEFAULT_ATTACHMENT_PROMPT : ''), msg);
+  const inputId = readInputReceipt(text).messageId
+    || (deps.reattachAcpTurn ? humanInputMessageId(msg) : undefined);
+  if (!deps.reattachAcpTurn && inputId && inputId === humanInputMessageId(msg) && msg.address.userId) {
+    recordCompletionInput(binding.bridgeSessionId, inputId, msg.address.userId);
   }
   const nowMs = deps.nowMs ?? (() => Date.now());
   const setIntervalFn = deps.setIntervalFn ?? ((callback: () => void, intervalMs: number) => setInterval(callback, intervalMs));
@@ -618,9 +630,12 @@ export async function runInteractiveMessage(
   ): Promise<boolean> => {
     if (finalDeliveryCompletion) return finalDeliveryCompletion;
     const queued = enqueueDelivery(adapter, msg.address, async () => {
+      const ownsCompletion = !(isRuntimeMirrorTurn && runtimeMirrorActivated);
+      const completionMessageId = ownsCompletion && (deps.onTurnCompleted || deps.onTurnSettled)
+        ? await resolveStructuredStreamingUiMessageId({ adapter, chatId: msg.address.chatId, streamKey }) || undefined
+        : undefined;
       const cardFinalized = await streamUi.finalizeOnce(status, responseText);
-      if (!deliveryResponse) return { ok: true };
-      return deliverFinalResponse({
+      const result = !deliveryResponse ? { ok: true } : await deliverFinalResponse({
         adapter,
         address: msg.address,
         sessionId: binding.bridgeSessionId,
@@ -635,6 +650,18 @@ export async function runInteractiveMessage(
           Boolean(deliveryOptions?.skipTextWhenCardFinalized) && cardFinalized
         ),
       });
+      if (result.ok && ownsCompletion) {
+        const context: CompletionNoticeContext = {
+          inputMessageIds: status === 'completed' ? [
+            ...(inputId && inputId === humanInputMessageId(msg) ? [inputId] : []),
+            ...streamState.historyItems.flatMap(item => item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : []),
+          ] : [],
+        };
+        const messageId = completionMessageId || ('messageId' in result ? result.messageId : undefined);
+        if (status === 'completed') await deps.onTurnCompleted?.(binding, streamKey, messageId, context);
+        await deps.onTurnSettled?.(binding, streamKey, messageId, context);
+      }
+      return result;
     }, { queueClass: 'interactive' });
     finalDeliveryCompletion = queued.completion.then((result) => {
       endMessageUiOnce();
@@ -711,7 +738,8 @@ export async function runInteractiveMessage(
   try {
     const promptText = text || (attachments && attachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
     if (useInteractiveStreamUi && !isCursorTranscriptTurn && msg.text.trim()) {
-      applyUnifiedTurnHistoryUserText(streamState, formatUserPromptForDisplay(msg.text, msg.contextText));
+      const displayInput = formatUserPromptForDisplay(msg.text, msg.contextText);
+      applyUnifiedTurnHistoryUserText(streamState, withInputReceipt(displayInput, msg), msg.contextText);
       streamUi.feedback.pushHistory(streamState.historyItems);
     }
 
@@ -774,6 +802,7 @@ export async function runInteractiveMessage(
         onHistoryReplayComplete: () => adapter.onStreamHistoryReplayComplete?.(msg.address.chatId, streamKey),
         onAnswerText: streamingArtifacts?.observeAnswerText,
         onContextUsage: useInteractiveStreamUi ? sdkStreamEvents.onContextUsage : undefined,
+        onGoalStatus: (record) => observeCompletionGoal(binding.bridgeSessionId, record.threadId, streamKey, record),
         onRuntimeIdentity: async (identity) => {
           if (identity.model) {
             const metadata = buildCardMetadata();

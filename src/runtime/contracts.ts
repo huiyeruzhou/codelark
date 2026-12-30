@@ -43,6 +43,7 @@ export type SSEEventType =
   | 'tool_timeout'
   | 'status'
   | 'context_usage'
+  | 'goal_status'
   | 'result'
   | 'error'
   | 'permission_request'
@@ -171,6 +172,9 @@ export interface BridgeMirrorRecord {
   contextUsage?: ContextUsageInfo;
   goalStatus?: string;
   goalObjective?: string;
+  /** Native goal identity (or its creation timestamp), independent of its text. */
+  goalId?: string;
+  goalUpdatedAt?: number;
 }
 
 export interface BridgeMirrorRecordDelta {
