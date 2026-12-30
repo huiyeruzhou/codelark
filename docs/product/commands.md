@@ -59,6 +59,8 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 
 Codex thread 模式中，单独发送 `<C-c>`（也支持 `<Ctrl+C>`、`<Cmd+C>`）等同 `/stop`，请求中断当前轮次；没有运行中的轮次时只返回空闲提示。其他终端按键及组合序列（例如 `<Enter>`、`<Esc>`、`<C-c><Enter>`）直接返回不支持，不会提交给模型。`/tmux` 和 `/tmux-key` 使用同样规则；正文或代码块中的按键示例仍按普通消息发送。
 
+飞书群聊中，仅当本轮实际消费了 Bridge 已接受的真人消息，或持久化的原生 Goal 由 `active` 转为 `complete` 时，Agent 正常完成并交付结果后才会回复结果卡片发送一条 `@用户 已完成` / `@用户 Goal 已完成` 提醒。`/every`、`/then`、`/loop`、Agent 中继和自动推进的 active goal 轮次只更新卡片、不发送 `@` 提醒；若同轮消费了多个真人消息或同时触发 Goal 完成，合并为一条提醒。停止、失败、单聊、云文档及没有有效 `ou_...` 用户身份的会话不发送提醒；通知状态与失败重试队列按会话持久化，重启、重放或重试不会重复发送。
+
 IM 内 `/h` 的文案由 [src/bridge/command/help.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/command/help.ts) 生成。Web 工作台“命令说明”页面在 [src/operator-ui/shell.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/operator-ui/shell.ts) 中渲染。新增命令时需要同步这两处用户入口。
 
 模块边界：生产代码中只有 `bridge/host` 直接调用 `bridge/command`；通道、turn、runtime 等横向 owner 不直接 import command，command 也不反向 import `bridge/host/*`。跨 turn 和 command 共用的 agent question 回调协议位于 [src/bridge/callbacks/agent-question.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/callbacks/agent-question.ts)。命令需要的聊天绑定和 startup target 共享入口分别是 [src/bridge/session/channel-router.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/session/channel-router.ts) 和 [src/bridge/startup-notice-target.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/startup-notice-target.ts)。

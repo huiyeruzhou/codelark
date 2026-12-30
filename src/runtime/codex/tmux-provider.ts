@@ -1115,6 +1115,10 @@ export function enqueueCodexTuiRecordAsSse(
       }));
       break;
 
+    case 'goal_status':
+      controller.enqueue(sseEvent('goal_status', { ...record, threadId: context.threadId }));
+      break;
+
     case 'context_usage':
       if (record.contextUsage) {
         controller.enqueue(sseEvent('context_usage', record.contextUsage));

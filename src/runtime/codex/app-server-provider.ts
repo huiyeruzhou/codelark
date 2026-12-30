@@ -76,6 +76,7 @@ export function streamCodexAppServer(params: StreamChatParams, legacy: LLMProvid
             if (record.type === 'tool_finished') emit('tool_result', { tool_use_id: id, content: record.content, is_error: record.isError });
           } else if (record.type === 'context_usage') emit('context_usage', record.contextUsage);
           else if (record.type === 'plan_update') emit('task_update', { tasks: record.tasks || [], todos: record.tasks || [] });
+          else if (record.type === 'goal_status') emit('goal_status', { ...record, threadId });
           else if (record.type === 'task_complete' || record.type === 'task_aborted') {
             if (record.isError) emit('error', record.errorText || 'Codex 执行失败。');
             emit('result', {

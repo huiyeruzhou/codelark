@@ -21,6 +21,7 @@ import {
   applyUnifiedTurnContextUsage,
   applyUnifiedTurnHistoryModelTextSnapshot,
   applyUnifiedTurnHistoryMarkdown,
+  applyUnifiedTurnHistoryUserText,
   applyUnifiedTurnThinkingSummary,
   applyUnifiedTurnTasks,
   applyUnifiedTurnThinkingNote,
@@ -161,7 +162,9 @@ export function createInteractiveSdkStreamEventsController(
       if (!isCurrentTask()) return;
       const normalized = item.content.trim();
       if (!normalized) return;
-      if (item.variant === 'thinking_summary') {
+      if (item.role === 'user') {
+        applyUnifiedTurnHistoryUserText(params.streamState, normalized);
+      } else if (item.variant === 'thinking_summary') {
         applyUnifiedTurnThinkingSummary(params.streamState, normalized);
       } else {
         applyUnifiedTurnHistoryMarkdown(params.streamState, item.role, normalized, {

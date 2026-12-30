@@ -1,4 +1,5 @@
 import type { ContextUsageInfo } from '../../shared/progress/context-usage.js';
+import { readInputReceipt } from '../../shared/accepted-input.js';
 import { formatUserPromptForDisplay } from '../../shared/user-prompt-display.js';
 import type { RuntimeNoticeInfo, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
 import { buildMirrorStreamKey, formatMirrorUserText } from './formatters.js';
@@ -54,6 +55,7 @@ export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
 }
 
 export interface FinalizedBridgeMirrorTurn {
+  inputMessageIds?: string[];
   streamKey: string;
   userText: string | null;
   text: string;
@@ -89,6 +91,8 @@ export interface PendingMirrorDeliveryStateHolder {
 }
 
 export interface MirrorTurnHooks<TSubscription extends MirrorTurnStateHolder = MirrorTurnStateHolder> {
+  onTurnTerminal?: (subscription: TSubscription, record: BridgeMirrorRecord, turnState: BridgeMirrorTurnState) => void;
+  onGoalStatus?: (subscription: TSubscription, record: BridgeMirrorRecord, turnState: BridgeMirrorTurnState) => void;
   onTurnStarted?: (subscription: TSubscription, turnState: BridgeMirrorTurnState) => void;
   onStreamText?: (subscription: TSubscription, turnState: BridgeMirrorTurnState) => void;
   onHistoryCheckpoint?: (subscription: TSubscription, turnState: BridgeMirrorTurnState) => void;
@@ -140,7 +144,7 @@ export function appendMirrorUserText(
   turnState: BridgeMirrorTurnState,
   chunk: string,
 ): void {
-  const normalized = formatMirrorUserText(chunk);
+  const normalized = formatMirrorUserText(readInputReceipt(chunk).text);
   if (!normalized) return;
   if (!turnState.userText) {
     turnState.userText = normalized;
@@ -373,9 +377,13 @@ export function finalizeMirrorTurn<TSubscription extends MirrorTurnStateHolder>(
     return null;
   }
   resetEmptyGoalLoopCount(subscription);
+  const inputMessageIds = (pendingTurn.historyItems || []).flatMap(item =>
+    item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : [],
+  );
 
   return {
     streamKey: pendingTurn.streamKey,
+    ...(inputMessageIds.length ? { inputMessageIds } : {}),
     userText,
     text,
     ...(pendingTurn.contextUsage ? { contextUsage: pendingTurn.contextUsage } : {}),
@@ -435,6 +443,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         record.isError ? 'error' : 'completed',
         record.content || record.errorText,
       );
+      hooks.onTurnTerminal?.(subscription, record, pendingTurn);
       if (completed && record.isError) {
         completed.errorText = record.errorText || record.content || undefined;
       }
@@ -454,6 +463,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         isError ? 'error' : 'interrupted',
         isError ? record.errorText || record.content : undefined,
       );
+      hooks.onTurnTerminal?.(subscription, record, pendingTurn);
       if (interrupted && isError) {
         interrupted.errorText = record.errorText || record.content || undefined;
       }
@@ -465,8 +475,15 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
       const pendingTurn = ensureMirrorTurnState(subscription, record);
       const text = record.content.trim();
       if (text) {
-        appendMirrorUserText(pendingTurn, formatUserPromptForDisplay(text));
-        applyUnifiedTurnHistoryUserText(pendingTurn, formatUserPromptForDisplay((record.userPrompt || text).trim()));
+        const rawPrompt = (record.userPrompt || text).trim();
+        const receipt = readInputReceipt(rawPrompt);
+        const displayText = formatUserPromptForDisplay(readInputReceipt(text).text);
+        const displayPrompt = formatUserPromptForDisplay(receipt.text);
+        appendMirrorUserText(pendingTurn, displayText);
+        applyUnifiedTurnHistoryUserText(
+          pendingTurn,
+          receipt.messageId ? `${displayPrompt}\n<codelark_input message_id="${receipt.messageId}" />` : displayPrompt,
+        );
         stampHistoryForkSource(subscription, pendingTurn, record);
         hooks.onStreamText?.(subscription, pendingTurn);
       }
@@ -483,6 +500,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
 
     if (record.type === 'goal_status') {
       const pendingTurn = ensureMirrorTurnState(subscription, record);
+      hooks.onGoalStatus?.(subscription, record, pendingTurn);
       applyUnifiedTurnGoalStatus(pendingTurn, {
         status: record.goalStatus || 'active',
         objective: record.goalObjective || record.content || '',

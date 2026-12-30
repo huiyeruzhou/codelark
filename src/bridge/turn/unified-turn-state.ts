@@ -1,4 +1,6 @@
 import type { ContextUsageInfo } from '../../shared/progress/context-usage.js';
+import { automatedInputDisplay, scheduledAutomatedInputDisplay } from '../../shared/automated-input.js';
+import { readInputReceipt } from '../../shared/accepted-input.js';
 import type { StreamingHistoryItem, StreamingHistoryTextRole, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
 import {
   applyToolCallEventToTools,
@@ -135,8 +137,18 @@ function mergeToolCallInfo(previous: ToolCallInfo | undefined, next: ToolCallInf
 export function applyUnifiedTurnHistoryUserText(
   state: Pick<UnifiedTurnProgressState, 'historyItems'>,
   content: string,
+  contextText?: string,
 ): void {
-  appendHistoryMarkdown(state, 'user', content);
+  const receipt = readInputReceipt(content);
+  if (receipt.messageId && state.historyItems.some(item => item.inputMessageId === receipt.messageId)) return;
+  content = receipt.text;
+  const scheduled = scheduledAutomatedInputDisplay(content);
+  const isAutomated = scheduled !== null
+    || automatedInputDisplay(content) !== null
+    || Boolean(contextText && automatedInputDisplay(contextText) !== null);
+  appendHistoryMarkdown(state, scheduled !== null ? 'system' : 'user', scheduled ?? content);
+  const last = state.historyItems.at(-1);
+  if (receipt.messageId && !isAutomated && last?.type === 'markdown' && last.role === 'user') last.inputMessageId = receipt.messageId;
 }
 
 export function applyUnifiedTurnHistorySystemText(
